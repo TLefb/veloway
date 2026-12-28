@@ -1192,3 +1192,132 @@ async fn import_zwo_workout_persists_lists_and_runs_in_erg_mode() {
 
     server.shutdown();
 }
+
+#[tokio::test]
+async fn resistance_test_weekly_goal_clamping_and_history_deletion_api() {
+    let dir = tempdir().expect("tempdir");
+    let config = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        data_dir: dir.path().to_path_buf(),
+        simulator: true,
+        static_dir: None,
+        offline_seed: true,
+    };
+    let server = TestServer::start(config).await;
+    let client = reqwest::Client::new();
+    let base = server.base_url();
+
+    let mut profile: UserProfile = client
+        .get(format!("{base}/api/profile"))
+        .send()
+        .await
+        .expect("get profile")
+        .error_for_status()
+        .expect("profile ok")
+        .json()
+        .await
+        .expect("profile json");
+    assert_eq!(profile.weekly_goal_km, 80.0);
+
+    profile.weekly_goal_km = 999.0;
+    let clamped_high: UserProfile = client
+        .put(format!("{base}/api/profile"))
+        .json(&profile)
+        .send()
+        .await
+        .expect("put high goal")
+        .error_for_status()
+        .expect("put high ok")
+        .json()
+        .await
+        .expect("high json");
+    assert_eq!(clamped_high.weekly_goal_km, 500.0);
+
+    profile.weekly_goal_km = 2.0;
+    let clamped_low: UserProfile = client
+        .put(format!("{base}/api/profile"))
+        .json(&profile)
+        .send()
+        .await
+        .expect("put low goal")
+        .error_for_status()
+        .expect("put low ok")
+        .json()
+        .await
+        .expect("low json");
+    assert_eq!(clamped_low.weekly_goal_km, 10.0);
+
+    let tested: SensorState = client
+        .post(format!("{base}/api/sensors/test-resistance"))
+        .send()
+        .await
+        .expect("test resistance")
+        .error_for_status()
+        .expect("test resistance ok")
+        .json()
+        .await
+        .expect("test resistance json");
+    assert_eq!(tested.last_trainer_command.as_deref(), Some("Sim +6.0 %"));
+    assert!(tested.live_power_w > 0.0);
+    assert!(tested.live_cadence_rpm > 0.0);
+    assert!(tested.live_hr_bpm.is_some());
+
+    let _ = client
+        .post(format!("{base}/api/ride/start"))
+        .json(&json!({
+            "routeId": "alpe-dhuez-21-virages",
+            "ghost": { "mode": "none" }
+        }))
+        .send()
+        .await
+        .expect("start ride")
+        .error_for_status()
+        .expect("start ok");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let record: RideRecord = client
+        .post(format!("{base}/api/ride/finish"))
+        .send()
+        .await
+        .expect("finish ride")
+        .error_for_status()
+        .expect("finish ok")
+        .json()
+        .await
+        .expect("finish json");
+
+    let before_delete: Vec<RideRecord> = client
+        .get(format!("{base}/api/history"))
+        .send()
+        .await
+        .expect("history before")
+        .json()
+        .await
+        .expect("history before json");
+    assert_eq!(before_delete.len(), 1);
+    assert_eq!(before_delete[0].id, record.id);
+
+    let after_delete: Vec<RideRecord> = client
+        .delete(format!("{base}/api/history/{}", record.id))
+        .send()
+        .await
+        .expect("delete history")
+        .error_for_status()
+        .expect("delete history ok")
+        .json()
+        .await
+        .expect("delete history json");
+    assert!(after_delete.is_empty());
+
+    let persisted: Vec<RideRecord> = client
+        .get(format!("{base}/api/history"))
+        .send()
+        .await
+        .expect("history after")
+        .json()
+        .await
+        .expect("history after json");
+    assert!(persisted.is_empty());
+
+    server.shutdown();
+}

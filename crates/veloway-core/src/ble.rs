@@ -73,6 +73,7 @@ impl SensorHub {
                 scanning: false,
                 simulator_active: true,
                 last_error: None,
+                ..SensorState::default()
             }
         } else {
             SensorState::default()
@@ -98,11 +99,17 @@ impl SensorHub {
     }
 
     pub fn state(&self) -> SensorState {
-        self.inner
+        let mut state = self
+            .inner
             .state
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .clone();
+        let reading = self.reading();
+        state.live_power_w = reading.power_w;
+        state.live_cadence_rpm = reading.cadence_rpm;
+        state.live_hr_bpm = reading.heart_rate_bpm;
+        state
     }
 
     pub fn reading(&self) -> SensorReading {
@@ -218,6 +225,11 @@ impl SensorHub {
             .inner
             .trainer_cmd_tx
             .send(Some(TrainerCommand::SimGrade(grade_pct)));
+        let normalized = if grade_pct == 0.0 { 0.0 } else { grade_pct };
+        let label = format!("Sim {normalized:+.1} %");
+        self.update_state(|state| {
+            state.last_trainer_command = Some(label);
+        });
     }
 
     pub fn send_target_power(&self, watts: u16) {
@@ -225,6 +237,32 @@ impl SensorHub {
             .inner
             .trainer_cmd_tx
             .send(Some(TrainerCommand::ErgWatts(watts)));
+        let label = format!("ERG {watts} W");
+        self.update_state(|state| {
+            state.last_trainer_command = Some(label);
+        });
+    }
+
+    pub fn trigger_resistance_test(&self) -> SensorState {
+        self.send_simulation_grade(6.0);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let hub = self.clone();
+            handle.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                let still_test = hub
+                    .inner
+                    .state
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .last_trainer_command
+                    .as_deref()
+                    == Some("Sim +6.0 %");
+                if still_test {
+                    hub.send_simulation_grade(0.0);
+                }
+            });
+        }
+        self.state()
     }
 
     pub fn subscribe_state(&self) -> broadcast::Receiver<SensorState> {
@@ -247,11 +285,15 @@ impl SensorHub {
     where
         F: FnOnce(&mut SensorState),
     {
-        let snapshot = {
+        let mut snapshot = {
             let mut guard = self.inner.state.write().unwrap_or_else(|e| e.into_inner());
             f(&mut guard);
             guard.clone()
         };
+        let reading = self.reading();
+        snapshot.live_power_w = reading.power_w;
+        snapshot.live_cadence_rpm = reading.cadence_rpm;
+        snapshot.live_hr_bpm = reading.heart_rate_bpm;
         let _ = self.inner.state_tx.send(snapshot);
     }
 
@@ -681,7 +723,43 @@ mod tests {
         let rx = hub.inner.trainer_cmd_tx.subscribe();
         hub.send_simulation_grade(5.5);
         assert_eq!(*rx.borrow(), Some(TrainerCommand::SimGrade(5.5)));
+        assert_eq!(
+            hub.state().last_trainer_command.as_deref(),
+            Some("Sim +5.5 %")
+        );
         hub.send_target_power(245);
         assert_eq!(*rx.borrow(), Some(TrainerCommand::ErgWatts(245)));
+        assert_eq!(
+            hub.state().last_trainer_command.as_deref(),
+            Some("ERG 245 W")
+        );
+    }
+
+    #[test]
+    fn state_carries_live_simulator_readings_and_resistance_test() {
+        let hub = SensorHub::new(true);
+        hub.set_simulator_input(SimulatorInput {
+            power_w: 215.0,
+            cadence_rpm: 87.0,
+            heart_rate_bpm: Some(146),
+        });
+
+        let snapshot = hub.state();
+        assert_eq!(snapshot.live_power_w, 215.0);
+        assert_eq!(snapshot.live_cadence_rpm, 87.0);
+        assert_eq!(snapshot.live_hr_bpm, Some(146));
+        assert_eq!(snapshot.last_trainer_command, None);
+
+        let tested = hub.trigger_resistance_test();
+        assert_eq!(tested.last_trainer_command.as_deref(), Some("Sim +6.0 %"));
+        assert_eq!(tested.live_power_w, 215.0);
+        assert_eq!(tested.live_cadence_rpm, 87.0);
+        assert_eq!(tested.live_hr_bpm, Some(146));
+
+        hub.send_target_power(260);
+        assert_eq!(
+            hub.state().last_trainer_command.as_deref(),
+            Some("ERG 260 W")
+        );
     }
 }

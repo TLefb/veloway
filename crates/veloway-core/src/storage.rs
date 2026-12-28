@@ -115,6 +115,13 @@ impl Storage {
         Ok(records)
     }
 
+    pub fn delete_ride(&self, ride_id: &str) -> Result<Vec<RideRecord>> {
+        let mut records = self.load_history()?;
+        records.retain(|r| r.id != ride_id);
+        self.save_history(&records)?;
+        Ok(records)
+    }
+
     pub fn best_ride_for_route(
         &self,
         route_id: &str,
@@ -356,5 +363,54 @@ mod tests {
         assert_eq!(all[1].id, "zwo-mon-entrainement-zebra");
         assert!(crate::workout::find_workout_with_storage(&storage, "zwo-alpha-seuil").is_some());
         assert!(crate::workout::find_workout_with_storage(&storage, "endurance-30").is_some());
+    }
+
+    #[test]
+    fn delete_ride_removes_matching_entry_and_persists_atomically() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Storage::new(dir.path().to_path_buf());
+
+        let make_record = |id: &str| RideRecord {
+            id: id.to_string(),
+            route_id: "alpe-dhuez-21-virages".to_string(),
+            route_name: "Alpe d'Huez".to_string(),
+            started_at_iso: "2026-01-01T10:00:00Z".to_string(),
+            duration_sec: 1200.0,
+            distance_m: 13_800.0,
+            elevation_gain_m: 1120.0,
+            avg_speed_kmh: 18.0,
+            avg_power_w: 230.0,
+            max_power_w: 350.0,
+            avg_hr_bpm: Some(155.0),
+            max_hr_bpm: Some(172),
+            is_personal_best: false,
+            previous_best_sec: None,
+            samples: Vec::new(),
+            normalized_power_w: 235.0,
+            kilojoules: 276.0,
+            avg_cadence_rpm: 82.0,
+            hr_zone_sec: [0.0; 5],
+            workout_name: None,
+        };
+
+        storage
+            .append_ride(make_record("ride-1"))
+            .expect("append 1");
+        storage
+            .append_ride(make_record("ride-2"))
+            .expect("append 2");
+        assert_eq!(storage.load_history().expect("history").len(), 2);
+
+        let remaining = storage.delete_ride("ride-1").expect("delete ride-1");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "ride-2");
+
+        let reloaded = storage.load_history().expect("reload history");
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].id, "ride-2");
+
+        let unchanged = storage.delete_ride("non-existent").expect("delete missing");
+        assert_eq!(unchanged.len(), 1);
+        assert_eq!(unchanged[0].id, "ride-2");
     }
 }

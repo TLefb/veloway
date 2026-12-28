@@ -78,6 +78,10 @@ fn save_profile(
         profile.routes_dir = state.storage.routes_dir().to_string_lossy().into_owned();
     }
     profile.slope_intensity_pct = profile.slope_intensity_pct.clamp(0.0, 150.0);
+    if !profile.weekly_goal_km.is_finite() {
+        profile.weekly_goal_km = 80.0;
+    }
+    profile.weekly_goal_km = profile.weekly_goal_km.clamp(10.0, 500.0);
 
     state
         .storage
@@ -137,6 +141,11 @@ fn get_sensor_state(state: State<'_, AppState>) -> SensorState {
 #[tauri::command]
 fn scan_sensors(state: State<'_, AppState>) -> SensorState {
     state.sensors.trigger_scan()
+}
+
+#[tauri::command]
+fn test_trainer_resistance(state: State<'_, AppState>) -> SensorState {
+    state.sensors.trigger_resistance_test()
 }
 
 #[tauri::command]
@@ -443,6 +452,17 @@ fn list_history(state: State<'_, AppState>) -> Result<Vec<RideRecord>, String> {
 }
 
 #[tauri::command]
+fn delete_history_entry(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Vec<RideRecord>, String> {
+    let records = state.storage.delete_ride(&id).map_err(|e| e.to_string())?;
+    let _ = app.emit(EVENT_ROUTES_CHANGED, ());
+    Ok(records)
+}
+
+#[tauri::command]
 fn export_ride(
     state: State<'_, AppState>,
     ride_id: String,
@@ -620,20 +640,41 @@ pub fn run() {
             });
 
             let sensors_for_ble = sensors.clone();
+            let engine_for_sensors = engine.clone();
             let app_for_sensors = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 sensors_for_ble.spawn_background_loop();
                 let mut rx = sensors_for_ble.subscribe_state();
                 let _ = app_for_sensors.emit(EVENT_SENSORS, sensors_for_ble.state());
+                let mut ticker = tokio::time::interval_at(
+                    tokio::time::Instant::now() + Duration::from_secs(1),
+                    Duration::from_secs(1),
+                );
+                ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
                 loop {
-                    match rx.recv().await {
-                        Ok(sensor_state) => {
-                            let _ = app_for_sensors.emit(EVENT_SENSORS, sensor_state);
+                    tokio::select! {
+                        res = rx.recv() => {
+                            match res {
+                                Ok(sensor_state) => {
+                                    let _ = app_for_sensors.emit(EVENT_SENSORS, sensor_state);
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    let _ = app_for_sensors.emit(EVENT_SENSORS, sensors_for_ble.state());
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            }
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            let _ = app_for_sensors.emit(EVENT_SENSORS, sensors_for_ble.state());
+                        _ = ticker.tick() => {
+                            let is_running = {
+                                let guard = engine_for_sensors
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                guard.state() == RideState::Running
+                            };
+                            if !is_running {
+                                let _ = app_for_sensors.emit(EVENT_SENSORS, sensors_for_ble.state());
+                            }
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
             });
@@ -821,6 +862,7 @@ pub fn run() {
             save_profile,
             get_sensor_state,
             scan_sensors,
+            test_trainer_resistance,
             set_simulator_input,
             list_routes,
             get_route,
@@ -837,6 +879,7 @@ pub fn run() {
             finish_ride,
             get_telemetry,
             list_history,
+            delete_history_entry,
             export_ride,
             fetch_catalog,
             install_catalog_route,

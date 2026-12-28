@@ -9,7 +9,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
@@ -324,15 +324,35 @@ pub async fn build_server(config: &ServerConfig) -> Result<ServerRuntime> {
 fn spawn_sensor_event_bridge(state: SharedState) -> JoinHandle<()> {
     let mut rx = state.sensor_hub.subscribe_state();
     tokio::spawn(async move {
+        let mut ticker = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            match rx.recv().await {
-                Ok(sensor_state) => {
-                    let _ = state
-                        .event_tx
-                        .send(ServerEvent::Sensors { data: sensor_state });
+            tokio::select! {
+                res = rx.recv() => {
+                    match res {
+                        Ok(sensor_state) => {
+                            let _ = state
+                                .event_tx
+                                .send(ServerEvent::Sensors { data: sensor_state });
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
+                _ = ticker.tick() => {
+                    let is_running = {
+                        let engine = state.engine.lock().await;
+                        engine.state() == RideState::Running
+                    };
+                    if !is_running {
+                        let _ = state.event_tx.send(ServerEvent::Sensors {
+                            data: state.sensor_hub.state(),
+                        });
+                    }
+                }
             }
         }
     })
@@ -480,6 +500,10 @@ fn build_router(state: SharedState, static_dir: Option<&PathBuf>) -> Router {
         .route("/api/profile", get(get_profile).put(save_profile))
         .route("/api/sensors", get(get_sensors))
         .route("/api/sensors/scan", post(scan_sensors))
+        .route(
+            "/api/sensors/test-resistance",
+            post(test_trainer_resistance),
+        )
         .route("/api/simulator/input", post(set_simulator_input))
         .route("/api/routes", get(list_routes))
         .route("/api/routes/import-gpx", post(import_gpx))
@@ -496,6 +520,7 @@ fn build_router(state: SharedState, static_dir: Option<&PathBuf>) -> Router {
         .route("/api/ride/finish", post(finish_ride))
         .route("/api/ride/telemetry", get(get_telemetry))
         .route("/api/history", get(list_history))
+        .route("/api/history/{id}", delete(delete_history_entry))
         .route("/api/history/{id}/export", get(export_ride))
         .route("/api/catalog", get(get_catalog))
         .route("/api/catalog/install", post(install_catalog))
@@ -558,6 +583,11 @@ async fn save_profile(
     if profile.routes_dir.trim().is_empty() {
         profile.routes_dir = state.storage.routes_dir().to_string_lossy().into_owned();
     }
+    profile.slope_intensity_pct = profile.slope_intensity_pct.clamp(0.0, 150.0);
+    if !profile.weekly_goal_km.is_finite() {
+        profile.weekly_goal_km = 80.0;
+    }
+    profile.weekly_goal_km = profile.weekly_goal_km.clamp(10.0, 500.0);
     state.storage.save_profile(&profile)?;
     {
         let mut engine = state.engine.lock().await;
@@ -573,6 +603,10 @@ async fn get_sensors(State(state): State<SharedState>) -> Json<SensorState> {
 
 async fn scan_sensors(State(state): State<SharedState>) -> Json<SensorState> {
     Json(state.sensor_hub.trigger_scan())
+}
+
+async fn test_trainer_resistance(State(state): State<SharedState>) -> Json<SensorState> {
+    Json(state.sensor_hub.trigger_resistance_test())
 }
 
 async fn set_simulator_input(
@@ -791,6 +825,15 @@ async fn get_telemetry(State(state): State<SharedState>) -> Json<RideTelemetry> 
 
 async fn list_history(State(state): State<SharedState>) -> Result<Json<Vec<RideRecord>>, ApiError> {
     let records = state.storage.load_history()?;
+    Ok(Json(records))
+}
+
+async fn delete_history_entry(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Vec<RideRecord>>, ApiError> {
+    let records = state.storage.delete_ride(&id)?;
+    let _ = state.event_tx.send(ServerEvent::RoutesChanged);
     Ok(Json(records))
 }
 
