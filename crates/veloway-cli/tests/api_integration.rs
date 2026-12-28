@@ -14,9 +14,10 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use veloway_cli::commands::{cmd_import_gpx, cmd_import_rlv, cmd_list, cmd_seed_demo};
 use veloway_cli::server::{build_server, ServerConfig, ServerRuntime};
 use veloway_core::{
-    Difficulty, ExportedRideFile, GhostConfig, RideRecord, RideState, RideTelemetry, RouteDetail,
-    RouteLibrary, RouteManifest, RoutePoint, RouteSummary, SensorState, SimulatorInput, Storage,
-    SystemCapabilities, UpdateCheckResult, UserProfile, VisualMode, WorkoutPreset,
+    DebugLogSnapshot, Difficulty, ExportedRideFile, GhostConfig, RideRecord, RideState,
+    RideTelemetry, RouteDetail, RouteLibrary, RouteManifest, RoutePoint, RouteSummary, SensorState,
+    SimulatorInput, Storage, SystemCapabilities, UpdateCheckResult, UserProfile, VisualMode,
+    WorkoutPreset,
 };
 
 struct TestServer {
@@ -1550,5 +1551,62 @@ async fn system_capabilities_remote_stream_and_cache_video_api_work() {
     assert_eq!(detail.video_url.as_deref(), Some(expected_url));
 
     upstream_task.abort();
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn system_debug_log_endpoint_returns_log_and_file_path() {
+    let dir = tempdir().expect("tempdir");
+    let config = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        data_dir: dir.path().to_path_buf(),
+        simulator: true,
+        static_dir: None,
+        offline_seed: true,
+    };
+    let server = TestServer::start(config).await;
+    let client = reqwest::Client::new();
+    let base = server.base_url();
+
+    let resp = client
+        .get(format!("{base}/api/system/debug-log"))
+        .send()
+        .await
+        .expect("debug log request");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let snapshot: DebugLogSnapshot = resp.json().await.expect("debug log json");
+    assert!(snapshot.log.contains("Veloway v"));
+    assert!(snapshot
+        .file_path
+        .as_deref()
+        .is_some_and(|p| p.ends_with("debug-telemetry.log")));
+
+    let _ = client
+        .post(format!("{base}/api/ride/start"))
+        .json(&json!({
+            "routeId": "alpe-dhuez-21-virages",
+            "ghost": { "mode": "none" }
+        }))
+        .send()
+        .await
+        .expect("start ride")
+        .error_for_status()
+        .expect("start ride ok");
+
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    let after: DebugLogSnapshot = client
+        .get(format!("{base}/api/system/debug-log"))
+        .send()
+        .await
+        .expect("debug log after ride")
+        .error_for_status()
+        .expect("debug log after ride ok")
+        .json()
+        .await
+        .expect("debug log after ride json");
+    assert!(after.log.contains("RIDE state=Running"));
+
     server.shutdown();
 }

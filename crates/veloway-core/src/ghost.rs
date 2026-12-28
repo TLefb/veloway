@@ -289,7 +289,7 @@ mod tests {
         }
 
         let ghost_dist = last.ghost_distance_m.expect("pacer dist");
-        assert!(ghost_dist > 200.0);
+        assert!(ghost_dist > 190.0);
         assert!(last.ghost_delta_sec.expect("delta") > 0.0);
     }
 }

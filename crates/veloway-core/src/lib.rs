@@ -45,7 +45,7 @@ pub enum VelowayError {
 
 pub type Result<T> = std::result::Result<T, VelowayError>;
 
-pub use ble::{SensorHub, SensorReading, TrainerCommand};
+pub use ble::{format_ride_debug_line, SensorHub, SensorReading, TrainerCommand};
 pub use catalog::{
     curated_catalog_entries, fetch_catalog, install_catalog_entry, install_incyclist_api_route,
     INCYCLIST_PUBLIC_API, MEISTERLAMPE_API, VANGESTEL_CATALOG_URL,
@@ -77,9 +77,9 @@ pub use route::{
 };
 pub use storage::Storage;
 pub use types::{
-    ActiveWorkoutState, CatalogEntry, Difficulty, DownloadProgress, DownloadStatus,
-    ExportedRideFile, GhostConfig, ProfilePreviewPoint, RideRecord, RideSample, RideState,
-    RideTelemetry, RouteDetail, RoutePoint, RouteSummary, SensorState, SimulatorInput,
+    ActiveWorkoutState, CatalogEntry, DebugLogSnapshot, Difficulty, DownloadProgress,
+    DownloadStatus, ExportedRideFile, GhostConfig, ProfilePreviewPoint, RideRecord, RideSample,
+    RideState, RideTelemetry, RouteDetail, RoutePoint, RouteSummary, SensorState, SimulatorInput,
     StreetViewProvider, SystemCapabilities, UpdateCheckResult, UpdateProgress, UserProfile,
     VisualMode, WorkoutBlock, WorkoutPreset,
 };
