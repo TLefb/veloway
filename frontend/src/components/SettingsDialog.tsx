@@ -25,7 +25,6 @@ export function SettingsDialog({
   const bikeWeightId = useId();
   const maxHrId = useId();
   const slopeId = useId();
-  const googleKeyId = useId();
   const simToggleId = useId();
 
   const [draft, setDraft] = useState<UserProfile>(profile);
@@ -42,7 +41,11 @@ export function SettingsDialog({
     event.preventDefault();
     setErrorMsg(null);
     try {
-      await onSave(draft);
+      await onSave({
+        ...draft,
+        streetViewProvider: profile.streetViewProvider,
+        googleStreetViewApiKey: profile.googleStreetViewApiKey,
+      });
       onClose();
     } catch (err: unknown) {
       setErrorMsg(
@@ -67,7 +70,7 @@ export function SettingsDialog({
               Réglages
             </h1>
             <p className="modal-subtitle">
-              Profil cycliste, intensité du home-trainer et source vue rue.
+              Profil cycliste et intensité du home-trainer.
             </p>
           </div>
           <button
@@ -176,62 +179,6 @@ export function SettingsDialog({
                 />
               </div>
             </div>
-          </section>
-
-          <section className="settings-section">
-            <h2 className="settings-section-title">Vue rue</h2>
-            <div className="segmented-grid segmented-grid--two">
-              <button
-                type="button"
-                className={`choice-tile ${
-                  draft.streetViewProvider === "panoramax"
-                    ? "choice-tile--selected"
-                    : ""
-                }`}
-                aria-pressed={draft.streetViewProvider === "panoramax"}
-                onClick={() =>
-                  setDraft({ ...draft, streetViewProvider: "panoramax" })
-                }
-              >
-                <span className="choice-tile-title">Panoramax</span>
-                <span className="choice-tile-hint">Gratuit, sans clé</span>
-              </button>
-
-              <button
-                type="button"
-                className={`choice-tile ${
-                  draft.streetViewProvider === "google"
-                    ? "choice-tile--selected"
-                    : ""
-                }`}
-                aria-pressed={draft.streetViewProvider === "google"}
-                onClick={() =>
-                  setDraft({ ...draft, streetViewProvider: "google" })
-                }
-              >
-                <span className="choice-tile-title">Google Street View</span>
-                <span className="choice-tile-hint">Clé API personnelle</span>
-              </button>
-            </div>
-
-            {draft.streetViewProvider === "google" && (
-              <div className="form-field settings-apikey-field">
-                <label htmlFor={googleKeyId}>Clé API Google Street View</label>
-                <input
-                  id={googleKeyId}
-                  type="password"
-                  autoComplete="off"
-                  value={draft.googleStreetViewApiKey}
-                  onChange={(e) =>
-                    setDraft({
-                      ...draft,
-                      googleStreetViewApiKey: e.target.value,
-                    })
-                  }
-                  placeholder="AIza…"
-                />
-              </div>
-            )}
           </section>
 
           <section className="settings-section">

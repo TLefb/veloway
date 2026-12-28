@@ -1,11 +1,9 @@
 import {
   useEffect,
   useId,
+  useMemo,
   useRef,
   useState,
-  type ChangeEvent,
-  type DragEvent,
-  type FormEvent,
   type KeyboardEvent,
 } from "react";
 import { velowayApi } from "../api/client";
@@ -15,8 +13,9 @@ import {
   formatDifficultyLabel,
   formatDistanceKm,
   formatElevation,
+  formatRouteLocation,
 } from "../utils/format";
-import { CheckIcon, CloseIcon, UploadIcon } from "./Icons";
+import { CheckIcon, CloseIcon, CopyIcon } from "./Icons";
 
 interface CatalogDialogProps {
   open: boolean;
@@ -25,7 +24,95 @@ interface CatalogDialogProps {
   onRouteAdded: (route: RouteSummary) => void;
 }
 
-type CatalogTab = "catalog" | "gpx";
+type CatalogTab = "catalog" | "add-video";
+
+type CatalogFilter =
+  | "tous"
+  | "streaming"
+  | "france"
+  | "montagne"
+  | "local";
+
+const CATALOG_FILTERS: { id: CatalogFilter; label: string }[] = [
+  { id: "tous", label: "Tous" },
+  { id: "streaming", label: "Streaming HD" },
+  { id: "france", label: "France" },
+  { id: "montagne", label: "Montagne" },
+  { id: "local", label: "Téléchargement local" },
+];
+
+interface GuideSnippet {
+  id: string;
+  title: string;
+  badge?: string;
+  featured?: boolean;
+  description: string;
+  copyLabel: string;
+  text: string;
+}
+
+const GUIDE_SNIPPETS: GuideSnippet[] = [
+  {
+    id: "antigravity-prompt",
+    title: "Demander à Antigravity",
+    badge: "Recommandé",
+    featured: true,
+    description:
+      "Ajoutez n'importe quel col mythique (Alpe d'Huez, Mont Ventoux, Col du Galibier, Col du Tourmalet…) en une phrase. Antigravity trouve une vraie vidéo cyclisme HD stabilisée et la synchronise sur le dénivelé réel.",
+    copyLabel: "Copier l'exemple de demande pour Antigravity",
+    text: "Ajoute le col du Tourmalet dans Veloway",
+  },
+  {
+    id: "cli-from-youtube",
+    title: "Depuis une vidéo YouTube POV + trace GPX",
+    description:
+      "Télécharge une vidéo cyclisme POV en 1080p H.264 et synchronise automatiquement chaque seconde de film avec la pente lissée du GPX.",
+    copyLabel: "Copier la commande veloway-cli from-youtube",
+    text: 'veloway-cli from-youtube --url "https://www.youtube.com/watch?v=..." --gpx "col-du-tourmalet.gpx" --name "Col du Tourmalet" --region "Hautes-Pyrénées" --country "FR"',
+  },
+  {
+    id: "cli-import-rlv",
+    title: "Depuis un dossier RLV local",
+    description:
+      "Importe un parcours filmé déjà sur votre ordinateur (MP4 + GPX ou EPM) avec conversion H.264 matérielle optionnelle.",
+    copyLabel: "Copier la commande veloway-cli import-rlv",
+    text: 'veloway-cli import-rlv --dir "./alpe-dhuez-rlv" --name "Alpe d\'Huez" --region "Isère" --country "FR" --transcode-h264',
+  },
+];
+
+function isStreamingEntry(entry: CatalogEntry): boolean {
+  const codec = entry.codec.toLowerCase();
+  const size = entry.sizeLabel.toLowerCase();
+  return codec.includes("streaming") || size.includes("streaming");
+}
+
+function isFranceEntry(entry: CatalogEntry): boolean {
+  const country = entry.country.trim().toLowerCase();
+  return country === "france" || country === "fr";
+}
+
+function matchesCatalogFilter(
+  entry: CatalogEntry,
+  filter: CatalogFilter
+): boolean {
+  switch (filter) {
+    case "tous":
+      return true;
+    case "streaming":
+      return isStreamingEntry(entry);
+    case "france":
+      return isFranceEntry(entry);
+    case "montagne":
+      return entry.difficulty === "montagne";
+    case "local":
+      return !isStreamingEntry(entry);
+  }
+}
+
+interface CopyState {
+  status: "copied" | "failed";
+  message: string;
+}
 
 export function CatalogDialog({
   open,
@@ -36,27 +123,27 @@ export function CatalogDialog({
   const { dialogRef, dialogProps } = useModalDialog({ open, onClose });
   const titleId = useId();
   const catalogTabId = useId();
-  const gpxTabId = useId();
-  const nameInputId = useId();
-  const regionInputId = useId();
-  const fileInputId = useId();
+  const addVideoTabId = useId();
 
   const catalogTabRef = useRef<HTMLButtonElement | null>(null);
-  const gpxTabRef = useRef<HTMLButtonElement | null>(null);
+  const addVideoTabRef = useRef<HTMLButtonElement | null>(null);
+  const copyTimersRef = useRef<Record<string, number>>({});
+  const lastAnnouncementRef = useRef<string>("");
 
   const [activeTab, setActiveTab] = useState<CatalogTab>("catalog");
+  const [catalogFilter, setCatalogFilter] = useState<CatalogFilter>("tous");
   const [entries, setEntries] = useState<CatalogEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [installingIds, setInstallingIds] = useState<Record<string, boolean>>({});
+  const [copyStates, setCopyStates] = useState<Record<string, CopyState>>({});
 
-  const [gpxName, setGpxName] = useState("");
-  const [gpxRegion, setGpxRegion] = useState("");
-  const [gpxFileName, setGpxFileName] = useState<string | null>(null);
-  const [gpxContent, setGpxContent] = useState<string>("");
-  const [dragging, setDragging] = useState(false);
-  const [importing, setImporting] = useState(false);
-  const [importError, setImportError] = useState<string | null>(null);
+  useEffect(() => {
+    const timers = copyTimersRef.current;
+    return () => {
+      Object.values(timers).forEach((timerId) => window.clearTimeout(timerId));
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) {
@@ -65,6 +152,7 @@ export function CatalogDialog({
     let cancelled = false;
     setLoading(true);
     setErrorMsg(null);
+    setCatalogFilter("tous");
 
     velowayApi
       .fetchCatalog()
@@ -93,6 +181,11 @@ export function CatalogDialog({
     };
   }, [open]);
 
+  const filteredEntries = useMemo(
+    () => entries.filter((entry) => matchesCatalogFilter(entry, catalogFilter)),
+    [entries, catalogFilter]
+  );
+
   const handleTabKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (
       event.key === "ArrowRight" ||
@@ -105,15 +198,15 @@ export function CatalogDialog({
         event.key === "Home"
           ? "catalog"
           : event.key === "End"
-            ? "gpx"
+            ? "add-video"
             : activeTab === "catalog"
-              ? "gpx"
+              ? "add-video"
               : "catalog";
       setActiveTab(next);
       if (next === "catalog") {
         catalogTabRef.current?.focus();
       } else {
-        gpxTabRef.current?.focus();
+        addVideoTabRef.current?.focus();
       }
     }
   };
@@ -140,74 +233,41 @@ export function CatalogDialog({
     }
   };
 
-  const readGpxFile = async (file: File) => {
-    setImportError(null);
-    const text = await file.text();
-    if (!text.includes("<gpx") && !text.includes("<trkpt")) {
-      setImportError("Ce fichier ne semble pas contenir de trace GPX valide.");
-      return;
-    }
-    setGpxFileName(file.name);
-    setGpxContent(text);
-    if (!gpxName.trim()) {
-      const cleanName = file.name
-        .replace(/\.gpx$/i, "")
-        .replace(/[-_]+/g, " ")
-        .trim();
-      setGpxName(cleanName);
-    }
-  };
-
-  const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    if (file) {
-      void readGpxFile(file);
-    }
-  };
-
-  const handleDrop = (event: DragEvent<HTMLLabelElement>) => {
-    event.preventDefault();
-    setDragging(false);
-    const file = event.dataTransfer.files?.[0];
-    if (file) {
-      void readGpxFile(file);
-    }
-  };
-
-  const handleImportSubmit = async (event: FormEvent) => {
-    event.preventDefault();
-    if (!gpxContent) {
-      setImportError("Sélectionnez un fichier GPX avant d'importer.");
-      return;
-    }
-    if (!gpxName.trim()) {
-      setImportError("Indiquez un nom pour ce parcours.");
-      return;
+  const handleCopySnippet = async (snippetId: string, text: string) => {
+    const existingTimer = copyTimersRef.current[snippetId];
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer);
     }
 
-    setImporting(true);
-    setImportError(null);
+    let ok = false;
     try {
-      const created = await velowayApi.importGpxStreetView(
-        gpxName.trim(),
-        gpxRegion.trim() || "France",
-        gpxContent
-      );
-      onRouteAdded(created);
-      setGpxName("");
-      setGpxRegion("");
-      setGpxFileName(null);
-      setGpxContent("");
-      onClose();
-    } catch (err: unknown) {
-      setImportError(
-        err instanceof Error
-          ? err.message
-          : "L'import du fichier GPX a échoué."
-      );
-    } finally {
-      setImporting(false);
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      }
+    } catch {
+      ok = false;
     }
+
+    let message = ok ? "Copié" : "Copie impossible";
+    if (message === lastAnnouncementRef.current) {
+      message += "\u00A0";
+    }
+    lastAnnouncementRef.current = message;
+
+    setCopyStates((prev) => ({
+      ...prev,
+      [snippetId]: { status: ok ? "copied" : "failed", message },
+    }));
+
+    copyTimersRef.current[snippetId] = window.setTimeout(() => {
+      setCopyStates((prev) => {
+        const next = { ...prev };
+        delete next[snippetId];
+        return next;
+      });
+      delete copyTimersRef.current[snippetId];
+    }, 2000);
   };
 
   const getCodecBadge = (codec: string) => {
@@ -221,7 +281,7 @@ export function CatalogDialog({
     if (normalized.includes("av1")) {
       return { label: "AV1 logiciel", tone: "codec-badge--warn" };
     }
-    return { label: codec || "Vidéo", tone: "codec-badge--neutral" };
+    return { label: codec || "Vidéo HD", tone: "codec-badge--neutral" };
   };
 
   return (
@@ -238,7 +298,7 @@ export function CatalogDialog({
               Ajouter des parcours
             </h1>
             <p className="modal-subtitle">
-              Téléchargez un parcours vidéo gratuit ou importez une trace GPX en vue rue.
+              Parcours vidéo HD gratuits en streaming direct ou téléchargement local.
             </p>
           </div>
           <button
@@ -271,16 +331,16 @@ export function CatalogDialog({
             Catalogue gratuit
           </button>
           <button
-            ref={gpxTabRef}
-            id={gpxTabId}
+            ref={addVideoTabRef}
+            id={addVideoTabId}
             type="button"
             role="tab"
-            aria-selected={activeTab === "gpx"}
-            tabIndex={activeTab === "gpx" ? 0 : -1}
+            aria-selected={activeTab === "add-video"}
+            tabIndex={activeTab === "add-video" ? 0 : -1}
             className="modal-tab"
-            onClick={() => setActiveTab("gpx")}
+            onClick={() => setActiveTab("add-video")}
           >
-            Importer un GPX
+            Ajouter une vidéo
           </button>
         </div>
 
@@ -307,158 +367,206 @@ export function CatalogDialog({
                   <p>Aucun parcours disponible dans le catalogue pour le moment.</p>
                 </div>
               ) : (
-                <ul className="catalog-list">
-                  {entries.map((entry) => {
-                    const progress = downloads[entry.id];
-                    const isBusy =
-                      installingIds[entry.id] ||
-                      progress?.status === "downloading" ||
-                      progress?.status === "extracting";
-                    const isInstalled =
-                      entry.installed || progress?.status === "ready";
-                    const codecInfo = getCodecBadge(entry.codec);
+                <>
+                  <div
+                    className="catalog-filter-bar"
+                    role="group"
+                    aria-label="Filtrer le catalogue vidéo"
+                  >
+                    {CATALOG_FILTERS.map((item) => {
+                      const count = entries.filter((entry) =>
+                        matchesCatalogFilter(entry, item.id)
+                      ).length;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          className={`filter-pill filter-pill--compact ${
+                            catalogFilter === item.id
+                              ? "filter-pill--active"
+                              : ""
+                          }`}
+                          aria-pressed={catalogFilter === item.id}
+                          onClick={() => setCatalogFilter(item.id)}
+                        >
+                          <span>{item.label}</span>
+                          <span className="filter-pill-count tabular">
+                            {count}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
 
-                    return (
-                      <li key={entry.id} className="catalog-row">
-                        <div className="catalog-row-main">
-                          <div className="catalog-row-title-line">
-                            <h2 className="catalog-row-title">{entry.name}</h2>
-                            <span className={`codec-badge ${codecInfo.tone}`}>
-                              {codecInfo.label}
-                            </span>
-                          </div>
-                          <p className="catalog-row-region">
-                            {entry.region.toLowerCase() === entry.country.toLowerCase()
-                              ? entry.country
-                              : `${entry.region}, ${entry.country}`}{" "}
-                            — {entry.sourceName}
-                          </p>
-                          <div className="catalog-row-stats">
-                            <span className="tabular">
-                              {formatDistanceKm(entry.distanceM)} km
-                            </span>
-                            <span className="tabular">
-                              +{formatElevation(entry.elevationGainM)}
-                            </span>
-                            <span>{formatDifficultyLabel(entry.difficulty)}</span>
-                            <span className="tabular">{entry.sizeLabel}</span>
-                          </div>
+                  {filteredEntries.length === 0 ? (
+                    <div className="empty-state">
+                      <p>Aucun parcours ne correspond à ce filtre.</p>
+                      <button
+                        type="button"
+                        className="btn btn--secondary btn--compact"
+                        onClick={() => setCatalogFilter("tous")}
+                      >
+                        Afficher tous les parcours
+                      </button>
+                    </div>
+                  ) : (
+                    <ul className="catalog-list">
+                      {filteredEntries.map((entry) => {
+                        const progress = downloads[entry.id];
+                        const isBusy =
+                          installingIds[entry.id] ||
+                          progress?.status === "downloading" ||
+                          progress?.status === "extracting";
+                        const isInstalled =
+                          entry.installed || progress?.status === "ready";
+                        const codecInfo = getCodecBadge(entry.codec);
 
-                          {progress && progress.status !== "ready" && (
-                            <div className="catalog-progress">
-                              <progress
-                                value={progress.progressPct}
-                                max={100}
-                                aria-label={`Progression pour ${entry.name}`}
-                              />
-                              <span className="catalog-progress-text tabular">
-                                {progress.message || `${Math.round(progress.progressPct)} %`}
-                              </span>
+                        return (
+                          <li key={entry.id} className="catalog-row">
+                            <div className="catalog-row-main">
+                              <div className="catalog-row-title-line">
+                                <h2 className="catalog-row-title">
+                                  {entry.name}
+                                </h2>
+                                <span
+                                  className={`codec-badge ${codecInfo.tone}`}
+                                >
+                                  {codecInfo.label}
+                                </span>
+                              </div>
+                              <p className="catalog-row-region">
+                                {formatRouteLocation(
+                                  entry.region,
+                                  entry.country
+                                )}{" "}
+                                — {entry.sourceName}
+                              </p>
+                              <div className="catalog-row-stats">
+                                <span className="tabular">
+                                  {formatDistanceKm(entry.distanceM)} km
+                                </span>
+                                <span className="tabular">
+                                  +{formatElevation(entry.elevationGainM)}
+                                </span>
+                                <span>
+                                  {formatDifficultyLabel(entry.difficulty)}
+                                </span>
+                                <span className="tabular">
+                                  {entry.sizeLabel}
+                                </span>
+                              </div>
+
+                              {progress && progress.status !== "ready" && (
+                                <div className="catalog-progress">
+                                  <progress
+                                    value={progress.progressPct}
+                                    max={100}
+                                    aria-label={`Progression pour ${entry.name}`}
+                                  />
+                                  <span className="catalog-progress-text tabular">
+                                    {progress.message ||
+                                      `${Math.round(progress.progressPct)} %`}
+                                  </span>
+                                </div>
+                              )}
                             </div>
-                          )}
-                        </div>
 
-                        <div className="catalog-row-action">
-                          {isInstalled ? (
-                            <span className="installed-pill">
-                              <CheckIcon size={15} />
-                              Installé
-                            </span>
-                          ) : (
-                            <button
-                              type="button"
-                              className="btn btn--primary"
-                              disabled={isBusy}
-                              onClick={() => void handleInstall(entry)}
-                            >
-                              {isBusy ? "Installation…" : "Installer"}
-                            </button>
-                          )}
-                        </div>
-                      </li>
-                    );
-                  })}
-                </ul>
+                            <div className="catalog-row-action">
+                              {isInstalled ? (
+                                <span className="installed-pill">
+                                  <CheckIcon size={15} />
+                                  Installé
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="btn btn--primary"
+                                  disabled={isBusy}
+                                  onClick={() => void handleInstall(entry)}
+                                >
+                                  {isBusy ? "Installation…" : "Installer"}
+                                </button>
+                              )}
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </>
               )}
             </div>
           </div>
 
           <div
             role="tabpanel"
-            aria-labelledby={gpxTabId}
-            hidden={activeTab !== "gpx"}
+            aria-labelledby={addVideoTabId}
+            hidden={activeTab !== "add-video"}
           >
             <div className="tabpanel-inner">
-              <form className="gpx-form" onSubmit={(e) => void handleImportSubmit(e)}>
-                {importError && (
-                  <div role="alert" className="inline-alert">
-                    {importError}
-                  </div>
-                )}
+              <div className="video-guide">
+                {GUIDE_SNIPPETS.map((snippet) => {
+                  const copyState = copyStates[snippet.id];
+                  const isCopied = copyState?.status === "copied";
+                  const isFailed = copyState?.status === "failed";
 
-                <label
-                  htmlFor={fileInputId}
-                  className={`gpx-dropzone ${dragging ? "gpx-dropzone--active" : ""}`}
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    setDragging(true);
-                  }}
-                  onDragLeave={() => setDragging(false)}
-                  onDrop={handleDrop}
-                >
-                  <UploadIcon size={26} />
-                  <span className="gpx-dropzone-title">
-                    {gpxFileName
-                      ? gpxFileName
-                      : "Déposez un fichier .gpx ici ou cliquez pour parcourir"}
-                  </span>
-                  <span className="gpx-dropzone-hint">
-                    Prêt à rouler immédiatement avec Panoramax en vue rue.
-                  </span>
-                  <input
-                    id={fileInputId}
-                    type="file"
-                    accept=".gpx,application/gpx+xml,text/xml"
-                    className="visually-hidden"
-                    onChange={handleFileChange}
-                  />
-                </label>
+                  return (
+                    <section
+                      key={snippet.id}
+                      className={`guide-card ${
+                        snippet.featured ? "guide-card--featured" : ""
+                      }`}
+                    >
+                      <div className="guide-card-header">
+                        <h2 className="guide-card-title">{snippet.title}</h2>
+                        {snippet.badge && (
+                          <span className="tag-chip tag-chip--gold">
+                            {snippet.badge}
+                          </span>
+                        )}
+                      </div>
+                      <p className="guide-card-desc">{snippet.description}</p>
+                      <div className="code-snippet-box">
+                        <pre className="code-snippet-pre" tabIndex={0}>
+                          <code>{snippet.text}</code>
+                        </pre>
+                        <span className="copy-control">
+                          <button
+                            type="button"
+                            className="copy-btn"
+                            aria-label={snippet.copyLabel}
+                            title={snippet.copyLabel}
+                            data-copied={isCopied ? "" : undefined}
+                            data-failed={isFailed ? "" : undefined}
+                            onClick={() =>
+                              void handleCopySnippet(snippet.id, snippet.text)
+                            }
+                          >
+                            {isCopied ? (
+                              <CheckIcon size={16} />
+                            ) : (
+                              <CopyIcon size={16} />
+                            )}
+                          </button>
+                          <span
+                            className={`copy-status-tip ${
+                              copyState ? "copy-status-tip--visible" : ""
+                            }`}
+                            role="status"
+                          >
+                            {copyState?.message ?? ""}
+                          </span>
+                        </span>
+                      </div>
+                    </section>
+                  );
+                })}
 
-                <div className="form-grid">
-                  <div className="form-field">
-                    <label htmlFor={nameInputId}>Nom du parcours</label>
-                    <input
-                      id={nameInputId}
-                      type="text"
-                      value={gpxName}
-                      onChange={(e) => setGpxName(e.target.value)}
-                      placeholder="Col du Galibier par Valloire"
-                      required
-                    />
-                  </div>
-
-                  <div className="form-field">
-                    <label htmlFor={regionInputId}>Région ou massif</label>
-                    <input
-                      id={regionInputId}
-                      type="text"
-                      value={gpxRegion}
-                      onChange={(e) => setGpxRegion(e.target.value)}
-                      placeholder="Savoie"
-                    />
-                  </div>
-                </div>
-
-                <div className="gpx-form-actions">
-                  <button
-                    type="submit"
-                    className="btn btn--primary"
-                    disabled={importing || !gpxContent}
-                  >
-                    {importing ? "Création en cours…" : "Importer un GPX"}
-                  </button>
-                </div>
-              </form>
+                <p className="guide-footnote">
+                  Chaque parcours vidéo ajouté apparaît automatiquement sur
+                  l'écran d'accueil de Veloway sans redémarrage.
+                </p>
+              </div>
             </div>
           </div>
         </div>

@@ -20,7 +20,9 @@ import {
   formatElevation,
   formatGrade,
   formatMinutesEstimate,
+  formatRouteLocation,
   formatSpeed,
+  formatVisualModeLabel,
 } from "../utils/format";
 
 interface HomeScreenProps {
@@ -54,6 +56,25 @@ const FILTERS: { id: HomeFilter; label: string }[] = [
   { id: "historique", label: "Historique" },
 ];
 
+function isFrenchRoute(route: RouteSummary): boolean {
+  const country = route.country.trim().toLowerCase();
+  return country === "france" || country === "fr";
+}
+
+function compareRoutes(a: RouteSummary, b: RouteSummary): number {
+  if (a.favorite !== b.favorite) {
+    return a.favorite ? -1 : 1;
+  }
+  const aVideo = a.visualMode === "video" ? 0 : 1;
+  const bVideo = b.visualMode === "video" ? 0 : 1;
+  if (aVideo !== bVideo) {
+    return aVideo - bVideo;
+  }
+  const aFrench = isFrenchRoute(a) ? 0 : 1;
+  const bFrench = isFrenchRoute(b) ? 0 : 1;
+  return aFrench - bFrench;
+}
+
 export function HomeScreen({
   routes,
   history,
@@ -69,49 +90,29 @@ export function HomeScreen({
 }: HomeScreenProps) {
   const [filter, setFilter] = useState<HomeFilter>("tous");
 
-  const featuredRoute = useMemo(() => {
-    if (routes.length === 0) {
-      return null;
-    }
-    return (
-      routes.find((r) => r.favorite && r.visualMode === "video") ??
-      routes.find((r) => r.favorite) ??
-      routes.find((r) => r.visualMode === "video") ??
-      routes[0] ??
-      null
-    );
-  }, [routes]);
+  const sortedRoutes = useMemo(
+    () => [...routes].sort(compareRoutes),
+    [routes]
+  );
+
+  const featuredRoute = sortedRoutes[0] ?? null;
 
   const filteredRoutes = useMemo(() => {
-    let base: RouteSummary[];
     switch (filter) {
       case "plat":
-        base = routes.filter((r) => r.difficulty === "plat");
-        break;
+        return sortedRoutes.filter((r) => r.difficulty === "plat");
       case "vallonne":
-        base = routes.filter((r) => r.difficulty === "vallonne");
-        break;
+        return sortedRoutes.filter((r) => r.difficulty === "vallonne");
       case "montagne":
-        base = routes.filter((r) => r.difficulty === "montagne");
-        break;
+        return sortedRoutes.filter((r) => r.difficulty === "montagne");
       case "favoris":
-        base = routes.filter((r) => r.favorite);
-        break;
+        return sortedRoutes.filter((r) => r.favorite);
       case "tous":
-        base = routes;
-        break;
+        return sortedRoutes;
       case "historique":
         return [];
     }
-    return [...base].sort((a, b) => {
-      if (a.favorite !== b.favorite) {
-        return a.favorite ? -1 : 1;
-      }
-      const aVideo = a.visualMode === "video" ? 0 : 1;
-      const bVideo = b.visualMode === "video" ? 0 : 1;
-      return aVideo - bVideo;
-    });
-  }, [routes, filter]);
+  }, [sortedRoutes, filter]);
 
   const featuredThumb = featuredRoute
     ? resolveMediaUrl(featuredRoute.thumbnailUrl)
@@ -203,7 +204,10 @@ export function HomeScreen({
                 <div className="hero-title-block">
                   <h1 className="hero-title">{featuredRoute.name}</h1>
                   <p className="hero-location">
-                    {featuredRoute.region}, {featuredRoute.country}
+                    {formatRouteLocation(
+                      featuredRoute.region,
+                      featuredRoute.country
+                    )}
                   </p>
                 </div>
 
@@ -213,9 +217,7 @@ export function HomeScreen({
                   </span>
                   <span className="tag-chip tag-chip--dark">
                     <RoadIcon size={14} />
-                    {featuredRoute.visualMode === "video"
-                      ? "Vidéo HD"
-                      : "Vue rue · Photos"}
+                    {formatVisualModeLabel(featuredRoute.visualMode)}
                   </span>
                 </div>
               </div>
@@ -398,7 +400,7 @@ export function HomeScreen({
             </h2>
             <p>
               {routes.length === 0
-                ? "Téléchargez un col depuis le catalogue gratuit ou importez une trace GPX pour commencer."
+                ? "Installez un parcours vidéo HD depuis le catalogue gratuit pour commencer."
                 : "Essayez un autre filtre ou ajoutez de nouveaux parcours."}
             </p>
             <button
@@ -434,9 +436,7 @@ export function HomeScreen({
                     </div>
                     <div className="route-card-top-badges">
                       <span className="tag-chip tag-chip--dark">
-                        {route.visualMode === "video"
-                          ? "Vidéo HD"
-                          : "Vue rue · Photos"}
+                        {formatVisualModeLabel(route.visualMode)}
                       </span>
                       <button
                         type="button"
@@ -464,7 +464,7 @@ export function HomeScreen({
                     <div className="route-card-head">
                       <h2 className="route-card-title">{route.name}</h2>
                       <p className="route-card-region">
-                        {route.region}, {route.country}
+                        {formatRouteLocation(route.region, route.country)}
                       </p>
                     </div>
 

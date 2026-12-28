@@ -8,6 +8,8 @@ import {
   formatElevation,
   formatGrade,
   formatMinutesEstimate,
+  formatRouteLocation,
+  formatVisualModeLabel,
 } from "../utils/format";
 import { ElevationProfile } from "./ElevationProfile";
 import { CloseIcon, PlayIcon, RoadIcon, TrophyIcon } from "./Icons";
@@ -84,7 +86,7 @@ export function StartRideDialog({
                 {route.name}
               </h1>
               <p className="modal-subtitle">
-                {route.region}, {route.country}
+                {formatRouteLocation(route.region, route.country)}
               </p>
             </div>
             <button
@@ -139,7 +141,7 @@ export function StartRideDialog({
               </span>
               <span className="tag-chip">
                 <RoadIcon size={14} />
-                {route.visualMode === "video" ? "Vidéo HD" : "Vue rue · Photos"}
+                {formatVisualModeLabel(route.visualMode)}
               </span>
               {route.bestTimeSec !== null && (
                 <span className="tag-chip tag-chip--gold">
