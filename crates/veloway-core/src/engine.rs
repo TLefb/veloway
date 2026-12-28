@@ -533,9 +533,27 @@ impl RideEngine {
             return (self.last_telemetry.clone(), None);
         };
 
+        let is_pedaling = reading.power_w >= 5.0 || reading.cadence_rpm >= 5.0;
+        if !self.has_pedaled {
+            if !is_pedaling {
+                self.speed_mps = 0.0;
+                self.video_playback_rate = 0.0;
+                self.last_telemetry.speed_kmh = 0.0;
+                self.last_telemetry.power_w = reading.power_w.max(0.0);
+                self.last_telemetry.cadence_rpm = reading.cadence_rpm.max(0.0);
+                self.last_telemetry.heart_rate_bpm = reading.heart_rate_bpm;
+                self.last_telemetry.hr_zone = reading
+                    .heart_rate_bpm
+                    .map(|bpm| heart_rate_zone(bpm, self.profile.max_hr, self.profile.resting_hr));
+                self.last_telemetry.video_playback_rate = 0.0;
+                self.last_telemetry.auto_paused = false;
+                return (self.last_telemetry.clone(), None);
+            }
+            self.has_pedaled = true;
+        }
+
         if self.profile.auto_pause {
-            if reading.power_w >= 5.0 || reading.cadence_rpm >= 5.0 {
-                self.has_pedaled = true;
+            if is_pedaling {
                 self.idle_zero_sec = 0.0;
                 if self.auto_paused {
                     self.commit_pending_pause();
@@ -545,7 +563,7 @@ impl RideEngine {
                         self.workout_force_erg_send = true;
                     }
                 }
-            } else if self.has_pedaled {
+            } else {
                 let was_auto_paused = self.auto_paused;
                 self.idle_zero_sec += dt_sec;
                 if self.idle_zero_sec >= AUTO_PAUSE_DELAY_SEC {
@@ -1475,5 +1493,92 @@ mod tests {
         let record = engine.finish_ride().expect("finish ride");
         assert!((record.paused_sec - 4.0).abs() < 1e-6);
         assert_eq!(record.pause_count, 1);
+    }
+
+    #[test]
+    fn waiting_at_start_line_with_zero_power_never_advances_even_downhill() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Storage::new(dir.path().to_path_buf());
+        let library = RouteLibrary::new(storage.routes_dir());
+
+        let points: Vec<RoutePoint> = (0..=10)
+            .map(|i| {
+                let dist_m = f64::from(i) * 50.0;
+                let alt_m = 800.0 - f64::from(i) * 3.0;
+                RoutePoint {
+                    dist_m,
+                    lat: 45.0 + f64::from(i) * 0.0004,
+                    lon: 6.0,
+                    alt_m,
+                    grade_pct: -6.0,
+                    bearing_deg: 0.0,
+                    video_sec: Some(f64::from(i) * 6.0),
+                    pano_url: None,
+                }
+            })
+            .collect();
+
+        let manifest = RouteManifest {
+            id: "downhill-start".to_string(),
+            name: "Downhill Start".to_string(),
+            region: "Alpes".to_string(),
+            country: "France".to_string(),
+            visual_mode: VisualMode::Video,
+            distance_m: 500.0,
+            elevation_gain_m: 0.0,
+            max_grade_pct: -6.0,
+            avg_grade_pct: -6.0,
+            difficulty: crate::types::Difficulty::Plat,
+            video_file: None,
+            video_url: None,
+            thumbnail_file: None,
+            thumbnail_url: None,
+            points,
+        };
+        library.save_manifest(&manifest).expect("save downhill");
+
+        let mut profile = storage.load_profile().expect("load profile");
+        profile.auto_pause = false;
+        storage.save_profile(&profile).expect("save profile");
+
+        let mut engine = RideEngine::new(storage, library).expect("engine");
+        let _ = engine
+            .start_ride("downhill-start", GhostConfig::None)
+            .expect("start ride");
+
+        let zero_reading = SensorReading {
+            power_w: 0.0,
+            cadence_rpm: 0.0,
+            heart_rate_bpm: Some(74),
+            trainer_speed_kmh: 0.0,
+        };
+
+        for _ in 0..50 {
+            let (tel, cmd) = engine.tick(0.2, &zero_reading);
+            assert_eq!(tel.distance_m, 0.0);
+            assert_eq!(tel.elapsed_sec, 0.0);
+            assert_eq!(tel.speed_kmh, 0.0);
+            assert_eq!(tel.video_playback_rate, 0.0);
+            assert_eq!(tel.heart_rate_bpm, Some(74));
+            assert!(tel.hr_zone.is_some());
+            assert!(cmd.is_none());
+        }
+
+        let pedaling = SensorReading {
+            power_w: 150.0,
+            cadence_rpm: 80.0,
+            heart_rate_bpm: Some(125),
+            trainer_speed_kmh: 0.0,
+        };
+
+        for _ in 0..20 {
+            let _ = engine.tick(0.2, &pedaling);
+        }
+
+        let active_tel = engine.telemetry();
+        assert!(active_tel.distance_m > 0.0);
+        assert!(active_tel.elapsed_sec > 0.0);
+        assert!(active_tel.speed_kmh > 0.0);
+        assert!(active_tel.video_playback_rate > 0.0);
     }
 }
