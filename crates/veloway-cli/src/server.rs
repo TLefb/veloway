@@ -21,13 +21,13 @@ use tower_http::services::{ServeDir, ServeFile};
 use tracing::{info, warn};
 use veloway_core::catalog::{curated_catalog_entries, fetch_catalog, install_catalog_entry};
 use veloway_core::{
-    ensure_demo_routes, CatalogEntry, DownloadProgress, GhostConfig, RideEngine, RideRecord,
-    RideState, RideTelemetry, RouteDetail, RouteLibrary, RouteManifest, RouteSummary, SensorHub,
-    SensorState, SimulatorInput, Storage, UserProfile, VelowayError,
+    ensure_demo_routes, ensure_starter_routes, CatalogEntry, DownloadProgress, GhostConfig,
+    PanoramaxClient, RideEngine, RideRecord, RideState, RideTelemetry, RouteDetail, RouteLibrary,
+    RouteManifest, RoutePoint, RouteSummary, SensorHub, SensorState, SimulatorInput, Storage,
+    UserProfile, VelowayError, VisualMode,
 };
 
 use crate::media::serve_media;
-use crate::video::{ffmpeg_available, generate_alpine_demo_video};
 
 const DEFAULT_SIM_POWER_W: f64 = 185.0;
 const DEFAULT_SIM_CADENCE_RPM: f64 = 82.0;
@@ -40,7 +40,7 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     pub simulator: bool,
     pub static_dir: Option<PathBuf>,
-    pub generate_demo_video: bool,
+    pub offline_seed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -58,6 +58,7 @@ pub struct AppState {
     pub sensor_hub: SensorHub,
     pub engine: Arc<Mutex<RideEngine>>,
     pub event_tx: broadcast::Sender<ServerEvent>,
+    pub offline_seed: bool,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -115,29 +116,13 @@ struct ImportGpxRequest {
     country: Option<String>,
 }
 
-fn rewrite_media_url(library: &RouteLibrary, route_id: &str, file: Option<&str>) -> Option<String> {
-    let filename = file?;
-    if filename.starts_with("http://") || filename.starts_with("https://") {
-        return Some(filename.to_string());
-    }
-    let full_path = library.route_dir(route_id).join(filename);
-    if full_path.is_file() {
-        Some(format!("/media/{route_id}/{filename}"))
-    } else {
-        None
-    }
-}
-
 fn build_route_summary(
     library: &RouteLibrary,
     manifest: &RouteManifest,
     favorites: &HashSet<String>,
     history: &[RideRecord],
 ) -> RouteSummary {
-    let mut summary = library.build_summary(manifest, favorites, history, Some("/media"));
-    summary.thumbnail_url =
-        rewrite_media_url(library, &manifest.id, manifest.thumbnail_file.as_deref());
-    summary
+    library.build_summary(manifest, favorites, history, Some("/media"))
 }
 
 fn build_route_detail(
@@ -146,11 +131,53 @@ fn build_route_detail(
     favorites: &HashSet<String>,
     history: &[RideRecord],
 ) -> RouteDetail {
-    let mut detail = library.build_detail(manifest, favorites, history, Some("/media"));
-    detail.summary.thumbnail_url =
-        rewrite_media_url(library, &manifest.id, manifest.thumbnail_file.as_deref());
-    detail.video_url = rewrite_media_url(library, &manifest.id, manifest.video_file.as_deref());
-    detail
+    library.build_detail(manifest, favorites, history, Some("/media"))
+}
+
+fn has_pano_in_window(points: &[RoutePoint], start_dist_m: f64, end_dist_m: f64) -> bool {
+    points
+        .iter()
+        .any(|p| p.dist_m >= start_dist_m && p.dist_m <= end_dist_m && p.pano_url.is_some())
+}
+
+fn window_needs_panoramas(
+    points: &[RoutePoint],
+    start_dist_m: f64,
+    end_dist_m: f64,
+    step_m: f64,
+) -> bool {
+    let spacing = step_m.max(20.0);
+    let mut last_covered_dist: Option<f64> = None;
+    for p in points {
+        if p.dist_m < start_dist_m || p.dist_m > end_dist_m {
+            continue;
+        }
+        if p.pano_url.is_some() {
+            last_covered_dist = Some(p.dist_m);
+            continue;
+        }
+        if last_covered_dist.is_none_or(|d| p.dist_m - d >= spacing) {
+            return true;
+        }
+    }
+    false
+}
+
+fn persist_panorama_updates(library: &RouteLibrary, route_id: &str, updates: &[(usize, String)]) {
+    if updates.is_empty() {
+        return;
+    }
+    if let Ok(mut manifest) = library.load_manifest(route_id) {
+        for (idx, url) in updates {
+            if let Some(point) = manifest.points.get_mut(*idx) {
+                point.pano_url = Some(url.clone());
+            }
+        }
+        if manifest.thumbnail_url.is_none() {
+            manifest.thumbnail_url = manifest.points.iter().find_map(|p| p.pano_url.clone());
+        }
+        let _ = library.save_manifest(&manifest);
+    }
 }
 
 pub struct ServerRuntime {
@@ -168,15 +195,27 @@ impl ServerRuntime {
     }
 }
 
-pub fn build_server(config: &ServerConfig) -> Result<ServerRuntime> {
+pub async fn build_server(config: &ServerConfig) -> Result<ServerRuntime> {
     let storage = Storage::new(config.data_dir.clone());
     let library = RouteLibrary::new(storage.routes_dir());
     std::fs::create_dir_all(library.routes_dir())?;
 
-    let _ = ensure_demo_routes(&library)?;
-    if config.simulator && config.generate_demo_video && ffmpeg_available() {
-        if let Err(err) = generate_alpine_demo_video(&library, "alpe-dhuez-21-virages") {
-            warn!("Impossible de générer la vidéo de démonstration : {err}");
+    if config.offline_seed {
+        let _ = ensure_demo_routes(&library)?;
+    } else {
+        match tokio::time::timeout(Duration::from_secs(25), ensure_starter_routes(&library)).await {
+            Ok(Ok(manifests)) if !manifests.is_empty() => {}
+            Ok(Ok(_)) => {
+                let _ = ensure_demo_routes(&library)?;
+            }
+            Ok(Err(err)) => {
+                warn!("Échec de l'installation des parcours de démarrage : {err}");
+                let _ = ensure_demo_routes(&library)?;
+            }
+            Err(_) => {
+                warn!("Délai dépassé lors de l'installation des parcours de démarrage");
+                let _ = ensure_demo_routes(&library)?;
+            }
         }
     }
 
@@ -208,12 +247,16 @@ pub fn build_server(config: &ServerConfig) -> Result<ServerRuntime> {
         sensor_hub,
         engine,
         event_tx,
+        offline_seed: config.offline_seed,
     });
 
     let mut tasks = Vec::new();
     tasks.push(state.sensor_hub.spawn_background_loop());
     tasks.push(spawn_sensor_event_bridge(state.clone()));
     tasks.push(spawn_engine_loop(state.clone()));
+    if !config.offline_seed {
+        tasks.push(spawn_panoramax_lookahead(state.clone()));
+    }
 
     let (watcher, watcher_task) = spawn_routes_watcher(state.clone());
     if let Some(task) = watcher_task {
@@ -274,6 +317,63 @@ fn spawn_engine_loop(state: SharedState) -> JoinHandle<()> {
                 let _ = state.event_tx.send(ServerEvent::Telemetry {
                     data: Box::new(telemetry),
                 });
+            }
+        }
+    })
+}
+
+fn spawn_panoramax_lookahead(state: SharedState) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let panoramax = PanoramaxClient::new();
+        let mut interval = tokio::time::interval(Duration::from_millis(2500));
+        let mut attempted_up_to: Option<(String, f64)> = None;
+
+        loop {
+            interval.tick().await;
+            let context = {
+                let engine = state.engine.lock().await;
+                engine.active_route_context()
+            };
+
+            let Some((route_id, VisualMode::StreetView, dist_m, mut points)) = context else {
+                attempted_up_to = None;
+                continue;
+            };
+
+            let window_end = dist_m + 2000.0;
+            let fetch_start = match &attempted_up_to {
+                Some((prev_id, prev_end)) if prev_id == &route_id => {
+                    if window_end < *prev_end + 250.0 {
+                        continue;
+                    }
+                    dist_m.max(*prev_end - 60.0)
+                }
+                _ => dist_m,
+            };
+
+            if !window_needs_panoramas(&points, fetch_start, window_end, 60.0) {
+                attempted_up_to = Some((route_id, window_end));
+                continue;
+            }
+
+            if let Ok(updates) = tokio::time::timeout(
+                Duration::from_secs(12),
+                panoramax.populate_window(&mut points, fetch_start, window_end, 60.0),
+            )
+            .await
+            {
+                attempted_up_to = Some((route_id.clone(), window_end));
+                if !updates.is_empty() {
+                    persist_panorama_updates(&state.library, &route_id, &updates);
+                    let telemetry = {
+                        let mut engine = state.engine.lock().await;
+                        engine.apply_panoramas(&route_id, &updates);
+                        engine.telemetry()
+                    };
+                    let _ = state.event_tx.send(ServerEvent::Telemetry {
+                        data: Box::new(telemetry),
+                    });
+                }
             }
         }
     })
@@ -354,7 +454,7 @@ fn build_router(state: SharedState, static_dir: Option<&PathBuf>) -> Router {
 }
 
 pub async fn run_server(config: ServerConfig) -> Result<()> {
-    let runtime = build_server(&config)?;
+    let runtime = build_server(&config).await?;
     let addr: SocketAddr = format!("{}:{}", config.host, config.port)
         .parse()
         .with_context(|| {
@@ -468,10 +568,34 @@ async fn start_ride(
     State(state): State<SharedState>,
     Json(req): Json<StartRideRequest>,
 ) -> Result<Json<RideTelemetry>, ApiError> {
-    let telemetry = {
+    let (mut telemetry, context) = {
         let mut engine = state.engine.lock().await;
-        engine.start_ride(&req.route_id, req.ghost)?
+        let tel = engine.start_ride(&req.route_id, req.ghost)?;
+        let ctx = engine.active_route_context();
+        (tel, ctx)
     };
+
+    if !state.offline_seed {
+        if let Some((active_id, VisualMode::StreetView, _, mut points)) = context {
+            if !has_pano_in_window(&points, 0.0, 900.0) {
+                let panoramax = PanoramaxClient::new();
+                if let Ok(updates) = tokio::time::timeout(
+                    Duration::from_secs(4),
+                    panoramax.populate_window(&mut points, 0.0, 900.0, 60.0),
+                )
+                .await
+                {
+                    if !updates.is_empty() {
+                        persist_panorama_updates(&state.library, &active_id, &updates);
+                        let mut engine = state.engine.lock().await;
+                        engine.apply_panoramas(&active_id, &updates);
+                        telemetry = engine.telemetry();
+                    }
+                }
+            }
+        }
+    }
+
     let _ = state.event_tx.send(ServerEvent::Telemetry {
         data: Box::new(telemetry.clone()),
     });

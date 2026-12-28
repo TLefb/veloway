@@ -12,10 +12,10 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Notify;
 use tokio::time::MissedTickBehavior;
 use veloway_core::{
-    ensure_demo_routes, fetch_catalog as fetch_remote_catalog, install_catalog_entry, CatalogEntry,
-    GhostConfig, PanoramaxClient, RideEngine, RideRecord, RideState, RideTelemetry, RouteDetail,
-    RouteLibrary, RouteSummary, SensorHub, SensorState, SimulatorInput, Storage, UserProfile,
-    VelowayError,
+    ensure_demo_routes, ensure_starter_routes, fetch_catalog as fetch_remote_catalog,
+    install_catalog_entry, CatalogEntry, GhostConfig, PanoramaxClient, RideEngine, RideRecord,
+    RideState, RideTelemetry, RouteDetail, RouteLibrary, RoutePoint, RouteSummary, SensorHub,
+    SensorState, SimulatorInput, Storage, UserProfile, VelowayError, VisualMode,
 };
 
 const EVENT_TELEMETRY: &str = "veloway:telemetry";
@@ -212,19 +212,88 @@ fn delete_route(app: AppHandle, state: State<'_, AppState>, id: String) -> Resul
     Ok(())
 }
 
+fn has_pano_in_window(points: &[RoutePoint], start_dist_m: f64, end_dist_m: f64) -> bool {
+    points
+        .iter()
+        .any(|p| p.dist_m >= start_dist_m && p.dist_m <= end_dist_m && p.pano_url.is_some())
+}
+
+fn window_needs_panoramas(
+    points: &[RoutePoint],
+    start_dist_m: f64,
+    end_dist_m: f64,
+    step_m: f64,
+) -> bool {
+    let spacing = step_m.max(20.0);
+    let mut last_covered_dist: Option<f64> = None;
+    for p in points {
+        if p.dist_m < start_dist_m || p.dist_m > end_dist_m {
+            continue;
+        }
+        if p.pano_url.is_some() {
+            last_covered_dist = Some(p.dist_m);
+            continue;
+        }
+        if last_covered_dist.is_none_or(|d| p.dist_m - d >= spacing) {
+            return true;
+        }
+    }
+    false
+}
+
+fn persist_panorama_updates(library: &RouteLibrary, route_id: &str, updates: &[(usize, String)]) {
+    if updates.is_empty() {
+        return;
+    }
+    if let Ok(mut manifest) = library.load_manifest(route_id) {
+        for (idx, url) in updates {
+            if let Some(point) = manifest.points.get_mut(*idx) {
+                point.pano_url = Some(url.clone());
+            }
+        }
+        if manifest.thumbnail_url.is_none() {
+            manifest.thumbnail_url = manifest.points.iter().find_map(|p| p.pano_url.clone());
+        }
+        let _ = library.save_manifest(&manifest);
+    }
+}
+
 #[tauri::command]
-fn start_ride(
+async fn start_ride(
     app: AppHandle,
     state: State<'_, AppState>,
     route_id: String,
     ghost: GhostConfig,
 ) -> Result<RideTelemetry, String> {
-    let telemetry = {
+    let (mut telemetry, context) = {
         let mut engine = state.engine.lock().unwrap_or_else(|e| e.into_inner());
-        engine
+        let tel = engine
             .start_ride(&route_id, ghost)
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        let ctx = engine.active_route_context();
+        (tel, ctx)
     };
+
+    if let Some((active_id, VisualMode::StreetView, _, mut points)) = context {
+        if !has_pano_in_window(&points, 0.0, 900.0) {
+            let panoramax = PanoramaxClient::new();
+            if let Ok(updates) = tokio::time::timeout(
+                Duration::from_secs(4),
+                panoramax.populate_window(&mut points, 0.0, 900.0, 60.0),
+            )
+            .await
+            {
+                if !updates.is_empty() {
+                    let library = state.current_library();
+                    persist_panorama_updates(&library, &active_id, &updates);
+                    let mut engine = state.engine.lock().unwrap_or_else(|e| e.into_inner());
+                    engine.apply_panoramas(&active_id, &updates);
+                    telemetry = engine.telemetry();
+                }
+            }
+        }
+    }
+
     let _ = app.emit(EVENT_TELEMETRY, telemetry.clone());
     Ok(telemetry)
 }
@@ -515,6 +584,88 @@ pub fn run() {
                         }
                     }
                     let _ = app_for_watcher.emit(EVENT_ROUTES_CHANGED, ());
+                }
+            });
+
+            let routes_dir_for_seed = shared_routes_dir.clone();
+            let app_for_seed = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let dir = routes_dir_for_seed
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let seed_library = RouteLibrary::new(dir);
+                let seeded = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    ensure_starter_routes(&seed_library),
+                )
+                .await;
+                if matches!(seeded, Ok(Ok(_))) {
+                    let _ = app_for_seed.emit(EVENT_ROUTES_CHANGED, ());
+                }
+            });
+
+            let engine_for_pano = engine.clone();
+            let routes_dir_for_pano = shared_routes_dir.clone();
+            let app_for_pano = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let panoramax = PanoramaxClient::new();
+                let mut interval = tokio::time::interval(Duration::from_millis(2500));
+                interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                let mut attempted_up_to: Option<(String, f64)> = None;
+
+                loop {
+                    interval.tick().await;
+                    let context = {
+                        let guard = engine_for_pano.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.active_route_context()
+                    };
+
+                    let Some((route_id, VisualMode::StreetView, dist_m, mut points)) = context
+                    else {
+                        attempted_up_to = None;
+                        continue;
+                    };
+
+                    let window_end = dist_m + 2000.0;
+                    let fetch_start = match &attempted_up_to {
+                        Some((prev_id, prev_end)) if prev_id == &route_id => {
+                            if window_end < *prev_end + 250.0 {
+                                continue;
+                            }
+                            dist_m.max(*prev_end - 60.0)
+                        }
+                        _ => dist_m,
+                    };
+
+                    if !window_needs_panoramas(&points, fetch_start, window_end, 60.0) {
+                        attempted_up_to = Some((route_id, window_end));
+                        continue;
+                    }
+
+                    if let Ok(updates) = tokio::time::timeout(
+                        Duration::from_secs(12),
+                        panoramax.populate_window(&mut points, fetch_start, window_end, 60.0),
+                    )
+                    .await
+                    {
+                        attempted_up_to = Some((route_id.clone(), window_end));
+                        if !updates.is_empty() {
+                            let dir = routes_dir_for_pano
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            let library = RouteLibrary::new(dir);
+                            persist_panorama_updates(&library, &route_id, &updates);
+                            let telemetry = {
+                                let mut guard =
+                                    engine_for_pano.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.apply_panoramas(&route_id, &updates);
+                                guard.telemetry()
+                            };
+                            let _ = app_for_pano.emit(EVENT_TELEMETRY, telemetry);
+                        }
+                    }
                 }
             });
 

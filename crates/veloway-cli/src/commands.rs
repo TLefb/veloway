@@ -5,13 +5,13 @@ use anyhow::{bail, Context, Result};
 use veloway_core::catalog::{curated_catalog_entries, fetch_catalog, install_catalog_entry};
 use veloway_core::{
     assign_slope_weighted_video_times, compute_grades_and_gain, ensure_demo_routes,
-    generate_route_thumbnail_svg, parse_epm_or_rlv_xml, parse_gpx, slugify, PanoramaxClient,
-    RouteLibrary, RouteManifest, Storage, VisualMode,
+    ensure_starter_routes, generate_route_thumbnail_svg, parse_epm_or_rlv_xml, parse_gpx, slugify,
+    PanoramaxClient, RouteLibrary, RouteManifest, Storage, VisualMode,
 };
 
 use crate::video::{
-    download_youtube_h264, extract_thumbnail_jpg, generate_alpine_demo_video, probe_video_codec,
-    probe_video_duration_sec, transcode_to_h264,
+    download_youtube_h264, extract_thumbnail_jpg, probe_video_codec, probe_video_duration_sec,
+    transcode_to_h264,
 };
 
 pub fn cmd_list(data_dir: &Path) -> Result<()> {
@@ -50,32 +50,19 @@ pub fn cmd_list(data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn cmd_seed_demo(data_dir: &Path, with_video: bool) -> Result<()> {
+pub async fn cmd_seed_demo(data_dir: &Path, offline: bool) -> Result<()> {
     let storage = Storage::new(data_dir.to_path_buf());
     let library = RouteLibrary::new(storage.routes_dir());
-    let demos = ensure_demo_routes(&library)?;
+    let routes = if offline {
+        ensure_demo_routes(&library)?
+    } else {
+        ensure_starter_routes(&library).await?
+    };
     println!(
-        "{} parcours de démonstration disponibles dans {}",
-        demos.len(),
+        "{} parcours disponibles dans {}",
+        routes.len(),
         library.routes_dir().display()
     );
-
-    if with_video {
-        match generate_alpine_demo_video(&library, "alpe-dhuez-21-virages")? {
-            Some(path) => {
-                println!(
-                    "Vidéo de démonstration H.264 générée pour alpe-dhuez-21-virages : {}",
-                    path.display()
-                );
-            }
-            None => {
-                println!(
-                    "ffmpeg introuvable : vidéo de démonstration ignorée (mode Vue rue conservé)."
-                );
-            }
-        }
-    }
-
     Ok(())
 }
 
@@ -115,7 +102,9 @@ pub async fn cmd_import_gpx(
         avg_grade_pct: stats.avg_grade_pct,
         difficulty: stats.difficulty,
         video_file: None,
+        video_url: None,
         thumbnail_file: Some("thumb.svg".to_string()),
+        thumbnail_url: None,
         points,
     };
 
@@ -266,7 +255,9 @@ pub fn cmd_import_rlv(
         avg_grade_pct: stats.avg_grade_pct,
         difficulty: stats.difficulty,
         video_file: Some("video.mp4".to_string()),
+        video_url: None,
         thumbnail_file: thumbnail_file.clone(),
+        thumbnail_url: None,
         points,
     };
 
@@ -334,7 +325,9 @@ pub fn cmd_from_youtube(
         avg_grade_pct: stats.avg_grade_pct,
         difficulty: stats.difficulty,
         video_file: Some("video.mp4".to_string()),
+        video_url: None,
         thumbnail_file: thumbnail_file.clone(),
+        thumbnail_url: None,
         points,
     };
 
