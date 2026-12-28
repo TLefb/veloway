@@ -21,10 +21,12 @@ const MIN_VIDEO_RATE: f64 = 0.25;
 const MAX_VIDEO_RATE: f64 = 2.5;
 const PLAYBACK_RATE_EMA_ALPHA: f64 = 0.12;
 const FTMS_INTERVAL_SEC: f64 = 1.0;
+const FTMS_KEEPALIVE_SEC: f64 = 8.0;
+const FTMS_GRADE_EPSILON_PCT: f64 = 0.2;
 const SAMPLE_INTERVAL_SEC: f64 = 1.0;
 const LIVE_GAIN_HYSTERESIS_M: f64 = 1.5;
 const DOWNHILL_COAST_GRADE_PCT: f64 = -1.0;
-const DOWNHILL_COAST_GRACE_SEC: f64 = 10.0;
+const DOWNHILL_COAST_GRACE_SEC: f64 = 4.0;
 const FLAT_BRAKE_START_SEC: f64 = 2.0;
 const VIRTUAL_BRAKE_DECEL_MPS2: f64 = 2.2;
 const AUTO_PAUSE_STOP_SPEED_MPS: f64 = 0.28;
@@ -121,8 +123,11 @@ pub struct RideEngine {
     last_gain_ref_alt_m: Option<f64>,
     video_playback_rate: f64,
     ftms_accum_sec: f64,
+    ftms_since_last_tx_sec: f64,
     ftms_initialized: bool,
     sent_grade_pct: f64,
+    last_tx_grade_pct: Option<f64>,
+    last_tx_erg_watts: Option<u16>,
     sample_accum_sec: f64,
     samples: Vec<RideSample>,
     power_sum_w_s: f64,
@@ -178,8 +183,11 @@ impl RideEngine {
             last_gain_ref_alt_m: None,
             video_playback_rate: 0.0,
             ftms_accum_sec: 0.0,
+            ftms_since_last_tx_sec: 0.0,
             ftms_initialized: false,
             sent_grade_pct: 0.0,
+            last_tx_grade_pct: None,
+            last_tx_erg_watts: None,
             sample_accum_sec: 0.0,
             samples: Vec::new(),
             power_sum_w_s: 0.0,
@@ -347,8 +355,11 @@ impl RideEngine {
         self.last_gain_ref_alt_m = Some(initial_alt);
         self.video_playback_rate = 0.0;
         self.ftms_accum_sec = 0.0;
+        self.ftms_since_last_tx_sec = 0.0;
         self.ftms_initialized = false;
         self.sent_grade_pct = 0.0;
+        self.last_tx_grade_pct = None;
+        self.last_tx_erg_watts = None;
         self.sample_accum_sec = 0.0;
         self.samples.clear();
         self.power_sum_w_s = 0.0;
@@ -519,6 +530,9 @@ impl RideEngine {
         self.idle_zero_sec = 0.0;
         self.braking_active = false;
         self.ftms_initialized = false;
+        self.ftms_since_last_tx_sec = 0.0;
+        self.last_tx_grade_pct = None;
+        self.last_tx_erg_watts = None;
         if self.workout.as_ref().is_some_and(|w| !w.is_completed()) {
             self.workout_force_erg_send = true;
         }
@@ -589,6 +603,9 @@ impl RideEngine {
                     self.commit_pending_pause();
                     self.auto_paused = false;
                     self.ftms_initialized = false;
+                    self.ftms_since_last_tx_sec = 0.0;
+                    self.last_tx_grade_pct = None;
+                    self.last_tx_erg_watts = None;
                     if self.workout.as_ref().is_some_and(|w| !w.is_completed()) {
                         self.workout_force_erg_send = true;
                     }
@@ -703,6 +720,7 @@ impl RideEngine {
         }
 
         self.ftms_accum_sec += dt_sec;
+        self.ftms_since_last_tx_sec += dt_sec;
         let active_erg_watts = self
             .workout
             .as_ref()
@@ -713,11 +731,16 @@ impl RideEngine {
             if !self.ftms_initialized
                 || self.workout_force_erg_send
                 || workout_changed
-                || self.ftms_accum_sec >= FTMS_INTERVAL_SEC
+                || (self.ftms_accum_sec >= FTMS_INTERVAL_SEC
+                    && (self.last_tx_erg_watts != Some(watts)
+                        || self.ftms_since_last_tx_sec >= FTMS_KEEPALIVE_SEC))
             {
                 self.ftms_initialized = true;
                 self.workout_force_erg_send = false;
                 self.ftms_accum_sec = 0.0;
+                self.ftms_since_last_tx_sec = 0.0;
+                self.last_tx_erg_watts = Some(watts);
+                self.last_tx_grade_pct = None;
                 Some(TrainerCommand::ErgWatts(watts))
             } else {
                 None
@@ -726,13 +749,27 @@ impl RideEngine {
             self.ftms_initialized = true;
             self.workout_force_erg_send = false;
             self.ftms_accum_sec = 0.0;
+            self.ftms_since_last_tx_sec = 0.0;
             self.sent_grade_pct = self.slope_limiter.update(grade_pct, 1.0);
+            self.last_tx_grade_pct = Some(self.sent_grade_pct);
+            self.last_tx_erg_watts = None;
             Some(TrainerCommand::SimGrade(self.sent_grade_pct))
         } else if self.ftms_accum_sec >= FTMS_INTERVAL_SEC || workout_changed {
             let step_dt = self.ftms_accum_sec.max(0.1);
             self.ftms_accum_sec = 0.0;
             self.sent_grade_pct = self.slope_limiter.update(grade_pct, step_dt);
-            Some(TrainerCommand::SimGrade(self.sent_grade_pct))
+            let grade_changed = self
+                .last_tx_grade_pct
+                .is_none_or(|prev| (self.sent_grade_pct - prev).abs() >= FTMS_GRADE_EPSILON_PCT);
+            if workout_changed || grade_changed || self.ftms_since_last_tx_sec >= FTMS_KEEPALIVE_SEC
+            {
+                self.ftms_since_last_tx_sec = 0.0;
+                self.last_tx_grade_pct = Some(self.sent_grade_pct);
+                self.last_tx_erg_watts = None;
+                Some(TrainerCommand::SimGrade(self.sent_grade_pct))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -1684,7 +1721,7 @@ mod tests {
         assert!(prev_speed_kmh > 25.0);
 
         let idle = SensorReading::default();
-        for _ in 0..50 {
+        for _ in 0..35 {
             let (tel, _) = engine.tick(0.1, &idle);
             assert!(!tel.auto_paused);
             assert!((tel.speed_kmh - prev_speed_kmh).abs() <= 5.0);
@@ -1778,7 +1815,7 @@ mod tests {
             heart_rate_bpm: Some(150),
             trainer_speed_kmh: 0.0,
         };
-        while engine.telemetry().distance_m < 900.0 {
+        while engine.telemetry().distance_m < 930.0 {
             let _ = engine.tick(0.1, &pedaling);
         }
         let mut prev_speed_kmh = engine.telemetry().speed_kmh;
@@ -1802,7 +1839,7 @@ mod tests {
             prev_speed_kmh = tel.speed_kmh;
             if !crossed_to_flat && tel.grade_pct > DOWNHILL_COAST_GRADE_PCT {
                 crossed_to_flat = true;
-                assert!(downhill_coast_sec >= 6.0);
+                assert!(downhill_coast_sec >= 2.2);
                 assert!(!tel.auto_paused);
                 assert!(tel.speed_kmh > 30.0);
             } else if !crossed_to_flat {
@@ -1889,7 +1926,7 @@ mod tests {
         assert!(prev_speed_kmh >= 65.0);
 
         let idle = SensorReading::default();
-        for _ in 0..95 {
+        for _ in 0..35 {
             let (tel, _) = engine.tick(0.1, &idle);
             assert!(!tel.auto_paused);
             assert!(prev_speed_kmh - tel.speed_kmh <= 3.0);
@@ -1987,5 +2024,75 @@ mod tests {
         }
         let speed_after_brief_coast = engine.telemetry().speed_kmh;
         assert!(speed_before_coast - speed_after_brief_coast < 5.0);
+    }
+
+    #[test]
+    fn ftms_sim_grade_deduplicates_steady_grade_until_change_or_keepalive() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Storage::new(dir.path().to_path_buf());
+        let library = RouteLibrary::new(storage.routes_dir());
+
+        let points: Vec<RoutePoint> = (0..=40)
+            .map(|i| {
+                let dist_m = f64::from(i) * 50.0;
+                RoutePoint {
+                    dist_m,
+                    lat: 45.0 + f64::from(i) * 0.0004,
+                    lon: 6.0,
+                    alt_m: 500.0 - dist_m * 0.05,
+                    grade_pct: -5.0,
+                    bearing_deg: 0.0,
+                    video_sec: None,
+                    pano_url: None,
+                }
+            })
+            .collect();
+
+        let manifest = RouteManifest {
+            id: "steady-grade-dedup-test".to_string(),
+            name: "Steady Grade Dedup Test".to_string(),
+            region: "Alpes".to_string(),
+            country: "France".to_string(),
+            visual_mode: VisualMode::Video,
+            distance_m: 2000.0,
+            elevation_gain_m: 0.0,
+            max_grade_pct: -5.0,
+            avg_grade_pct: -5.0,
+            difficulty: crate::types::Difficulty::Plat,
+            video_file: None,
+            video_url: None,
+            thumbnail_file: None,
+            thumbnail_url: None,
+            points,
+        };
+        library.save_manifest(&manifest).expect("save steady route");
+
+        let mut engine = RideEngine::new(storage, library).expect("engine");
+        let _ = engine
+            .start_ride("steady-grade-dedup-test", GhostConfig::None)
+            .expect("start ride");
+
+        let pedaling = SensorReading {
+            power_w: 150.0,
+            cadence_rpm: 80.0,
+            heart_rate_bpm: Some(130),
+            trainer_speed_kmh: 0.0,
+        };
+
+        for _ in 0..60 {
+            let _ = engine.tick(0.1, &pedaling);
+        }
+
+        let mut tx_count = 0;
+        for _ in 0..200 {
+            let (_, cmd) = engine.tick(0.1, &pedaling);
+            if cmd.is_some() {
+                tx_count += 1;
+            }
+        }
+        assert!(
+            (2..=4).contains(&tx_count),
+            "expected keepalive-only FTMS TX (2..=4 over 20s), got {tx_count}"
+        );
     }
 }
