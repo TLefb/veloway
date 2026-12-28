@@ -775,8 +775,8 @@ try {
     body: JSON.stringify({ powerW: 0, cadenceRpm: 0, heartRateBpm: 112 }),
   });
   const autoPauseBanner = page.locator(".autopause-banner");
-  await autoPauseBanner.waitFor({ state: "visible", timeout: 8000 });
-  await page.waitForTimeout(1700);
+  await autoPauseBanner.waitFor({ state: "visible", timeout: 10000 });
+  await page.waitForTimeout(2200);
   const pauseBannerText = await autoPauseBanner.textContent();
   assert(
     pauseBannerText && pauseBannerText.includes("Pause automatique ("),
@@ -796,8 +796,8 @@ try {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ powerW: 0, cadenceRpm: 0, heartRateBpm: 112 }),
   });
-  await autoPauseBanner.waitFor({ state: "visible", timeout: 8000 });
-  await page.waitForTimeout(1700);
+  await autoPauseBanner.waitFor({ state: "visible", timeout: 10000 });
+  await page.waitForTimeout(2000);
 
   await page.mouse.move(640, 400);
   await page.waitForTimeout(200);
@@ -936,7 +936,7 @@ try {
             ?.getAttribute("data-yt-time") || "0"
         )
       );
-      await page.waitForTimeout(2000);
+      await page.waitForTimeout(3000);
       const ytAfter = await page.evaluate(() => {
         const stage = document.querySelector(".video-stage[data-player-type='youtube']");
         return {

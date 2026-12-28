@@ -2592,9 +2592,14 @@
   left: 50%;
   width: max(100%, 177.78vh);
   height: max(100%, 56.25vw);
-  transform: translate(-50%, -50%) scale(1.18);
+  transform: translate(-50%, -50%);
+  transition: transform 0.2s ease;
   border: 0;
   pointer-events: none;
+}
+
+.youtube-stage-wrapper--paused iframe {
+  transform: translate(-50%, -50%) scale(1.18);
 }
 
 .stage-sky {
