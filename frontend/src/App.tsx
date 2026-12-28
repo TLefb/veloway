@@ -443,6 +443,25 @@ export function App() {
     });
   };
 
+  const handleDeleteRoute = async (route: RouteSummary) => {
+    await velowayApi.deleteRoute(route.id);
+    setRoutes((prev) => prev.filter((item) => item.id !== route.id));
+    await velowayApi.listRoutes().then(setRoutes).catch(() => undefined);
+  };
+
+  const handleWorkoutImported = (created: WorkoutPreset) => {
+    setWorkouts((prev) => {
+      const exists = prev.some((item) => item.id === created.id);
+      return exists
+        ? prev.map((item) => (item.id === created.id ? created : item))
+        : [...prev, created];
+    });
+    void velowayApi
+      .listWorkouts()
+      .then(setWorkouts)
+      .catch(() => undefined);
+  };
+
   const handleSelectHistory = (record: RideRecord) => {
     setSummaryRecord(record);
     setScreen("summary");
@@ -524,6 +543,7 @@ export function App() {
         onStart={(route, ghost, pct, options) =>
           void handleStartRide(route, ghost, pct, options)
         }
+        onDeleteRoute={handleDeleteRoute}
       />
 
       <CatalogDialog
@@ -531,6 +551,7 @@ export function App() {
         downloads={downloads}
         onClose={() => setCatalogOpen(false)}
         onRouteAdded={handleRouteAdded}
+        onWorkoutImported={handleWorkoutImported}
       />
 
       <SettingsDialog

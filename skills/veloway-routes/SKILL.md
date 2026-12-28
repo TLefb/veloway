@@ -19,14 +19,14 @@ Dès qu'un nouveau dossier contenant `route.json` y est ajouté, Veloway l'affic
 
 Quand l'utilisateur demande un parcours (ex. *« Ajoute le col du Tourmalet dans Veloway »*, *« Je veux monter l'Alpe d'Huez »*, *« Trouve-moi un beau col alpin en vidéo »*) :
 
-### 1. Vérifier d'abord le catalogue RLV & Vidéo HD gratuit (75 parcours en France, 88+ au total)
+### 1. Vérifier d'abord le catalogue RLV & Vidéo HD gratuit (102 entrées France, 115+ au total)
 Lancer :
 ```bash
 veloway-cli catalog list
 ```
 Le catalogue rassemble une large bibliothèque française et européenne de **vrais parcours vidéo filmés** :
-- **7 parcours français en streaming direct H.264** (+ routes européennes en streaming HD instantané, sans téléchargement lourd),
-- **49 cols mythiques et régions de France en Vidéo HD YouTube** (Ventoux, Galibier, Tourmalet, Alpe d'Huez, Verdon, Vercors, Alsace, Corse… — installation instantanée en ~2 s, zéro Go téléchargé, lecture synchronisée via le lecteur officiel YouTube IFrame HD),
+- **7 flux H.264 directs en France** (+ routes européennes en streaming HD instantané, sans téléchargement lourd),
+- **76 cols et régions mythiques de France en Vidéo HD YouTube** (Alpes, Pyrénées, Provence & Verdon, Vercors & Drôme, Alsace & Jura, Corse & Côte d'Azur… — installation instantanée en ~2 s, zéro Go téléchargé, lecture synchronisée via le lecteur officiel YouTube IFrame HD),
 - **19 archives locales Van Gestel RLV (Vercors / Drôme)** (plus archives européennes, avec transcodage automatique H.264 disponible pour un décodage matériel fluide).
 
 Si un parcours correspond à la demande :
@@ -61,6 +61,29 @@ veloway-cli import-rlv \
   --transcode-h264
 ```
 L'option `--transcode-h264` garantit une lecture fluide par décodage matériel si la source est en AV1 ou HEVC.
+
+## Séances structurées `.zwo` (mode ERG)
+
+Antigravity peut aussi créer des séances structurées sur mesure au format standard Zwift `.zwo` et les déposer directement dans le dossier des séances Veloway :
+- **Windows** : `%LOCALAPPDATA%\Veloway\workouts\`
+- **Linux** : `~/.local/share/veloway/workouts/`
+
+L'utilisateur peut également importer n'importe quel fichier `.zwo` directement depuis l'interface via **Ajouter des parcours → Séances (.zwo)**. Chaque séance importée apparaît immédiatement dans **Mode de sortie → Séance guidée (ERG)**.
+
+Exemple minimal de fichier `.zwo` valide :
+```xml
+<workout_file>
+  <name>Endurance Vallonnée 45 min</name>
+  <description>Échauffement progressif suivi de 4 répétitions au tempo et récupération.</description>
+  <sportType>bike</sportType>
+  <workout>
+    <Warmup Duration="600" PowerLow="0.50" PowerHigh="0.65" />
+    <IntervalsT Repeat="4" OnDuration="240" OffDuration="180" OnPower="0.85" OffPower="0.58" Cadence="85" />
+    <SteadyState Duration="300" Power="0.72" />
+    <Cooldown Duration="300" PowerLow="0.60" PowerHigh="0.45" />
+  </workout>
+</workout_file>
+```
 
 ## Vérification qualité avant de confirmer à l'utilisateur
 

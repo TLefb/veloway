@@ -73,13 +73,13 @@ try {
 
   const routes = await fetch(`${baseUrl}/api/routes`).then((r) => r.json());
   assert(
-    routes.length >= 22,
-    `Expected >= 22 starter HD video routes, got ${routes.length}`
+    routes.length >= 26,
+    `Expected >= 26 starter HD video routes, got ${routes.length}`
   );
   const franceStarterCount = routes.filter((r) => r.country === "France").length;
   assert(
-    franceStarterCount >= 14,
-    `Expected >= 14 starter French HD video routes, got ${franceStarterCount}`
+    franceStarterCount >= 16,
+    `Expected >= 16 starter French HD video routes, got ${franceStarterCount}`
   );
   const nonVideo = routes.filter((r) => r.visualMode !== "video");
   assert.equal(
@@ -160,24 +160,40 @@ try {
   await page.waitForTimeout(1200);
   const catalogCount = await page.locator("dialog[open] li.catalog-row").count();
   assert(
-    catalogCount >= 80,
-    `Expected >= 80 real video routes in catalog, got ${catalogCount}`
+    catalogCount >= 110,
+    `Expected >= 110 real video routes in catalog, got ${catalogCount}`
   );
   await page.locator("dialog[open]").getByRole("button", { name: /^France\b/i }).click();
   await page.waitForTimeout(200);
   const franceCatalogCount = await page.locator("dialog[open] li.catalog-row").count();
   assert(
-    franceCatalogCount >= 65,
-    `Expected >= 65 French video routes in catalog, got ${franceCatalogCount}`
+    franceCatalogCount >= 98,
+    `Expected >= 98 French video routes in catalog, got ${franceCatalogCount}`
   );
   await page.screenshot({ path: path.join(screenshotDir, "03-catalog-dialog.png") });
+  await page.locator("dialog[open]").getByRole("button", { name: /^Pyrénées\b/i }).click();
+  await page.waitForTimeout(200);
+  const pyreneesCount = await page.locator("dialog[open] li.catalog-row").count();
+  assert(
+    pyreneesCount >= 10,
+    `Expected >= 10 Pyrenean routes on massif filter, got ${pyreneesCount}`
+  );
+  await page.locator("dialog[open]").getByRole("button", { name: /^Provence & Verdon\b/i }).click();
+  await page.waitForTimeout(200);
+  const provenceCount = await page.locator("dialog[open] li.catalog-row").count();
+  assert(
+    provenceCount >= 10,
+    `Expected >= 10 Provence & Verdon routes on massif filter, got ${provenceCount}`
+  );
+  await page.locator("dialog[open]").getByRole("button", { name: /^Tous massifs\b/i }).click();
+  await page.waitForTimeout(150);
   const searchInput = page.locator("dialog[open] input[type='search']");
   await searchInput.fill("Ventoux");
   await page.waitForTimeout(200);
   const ventouxCount = await page.locator("dialog[open] li.catalog-row").count();
   assert(
-    ventouxCount >= 3,
-    `Expected >= 3 Mont Ventoux routes on search, got ${ventouxCount}`
+    ventouxCount >= 5,
+    `Expected >= 5 Mont Ventoux routes on search, got ${ventouxCount}`
   );
   await searchInput.fill("");
   await page.waitForTimeout(150);
@@ -188,12 +204,26 @@ try {
     localCount >= 18,
     `Expected >= 18 downloadable Van Gestel RLV video routes, got ${localCount}`
   );
+  await page.locator("dialog[open]").getByRole("tab", { name: /Séances \(\.zwo\)/i }).click();
+  await page.waitForTimeout(200);
+  const zwoXml = `<workout_file><name>Prépa Ventoux</name><description>Test ZWO</description><category>Montagne</category><workout><Warmup Duration="300" PowerLow="0.50" PowerHigh="0.70"/><SteadyState Duration="600" Power="0.85" Cadence="80"/><Cooldown Duration="300" PowerLow="0.65" PowerHigh="0.45"/></workout></workout_file>`;
+  const zwoRes = await fetch(`${baseUrl}/api/workouts/import-zwo`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ filename: "prepa-ventoux.zwo", zwoContent: zwoXml }),
+  });
+  assert.equal(zwoRes.status, 200, "ZWO workout import must return 200");
+  const allWorkouts = await fetch(`${baseUrl}/api/workouts`).then((r) => r.json());
+  assert(
+    allWorkouts.some((w) => w.name === "Prépa Ventoux"),
+    "Imported ZWO workout must appear in /api/workouts"
+  );
   await page.locator("dialog[open]").getByRole("tab", { name: /Ajouter une vidéo/i }).click();
   await page.waitForTimeout(200);
   await page.keyboard.press("Escape");
   await page.waitForTimeout(200);
   console.log(
-    `CATALOG_OK: ${catalogCount} total real video routes (${franceCatalogCount} in France, ${localCount} downloadable Van Gestel RLVs)`
+    `CATALOG_OK: ${catalogCount} total real video routes (${franceCatalogCount} in France, Pyrénées=${pyreneesCount}, Provence=${provenceCount}, ${localCount} Van Gestel RLVs, ${allWorkouts.length} workouts)`
   );
 
   await page
@@ -466,15 +496,14 @@ try {
 
   await page.getByRole("button", { name: /Augmenter la cible ERG/i }).click();
   await page.waitForTimeout(250);
+  await page.keyboard.press("ArrowUp");
+  await page.waitForTimeout(250);
   await page.getByRole("button", { name: /Bloc suivant/i }).click();
   await page.waitForTimeout(300);
-  const zoomBtn = page.getByRole("button", { name: /Zoom 3 km/i });
-  if (await zoomBtn.isVisible()) {
-    await zoomBtn.click();
-    await page.waitForTimeout(250);
-  }
+  await page.keyboard.press("z");
+  await page.waitForTimeout(250);
   const ergTelAfter = await fetch(`${baseUrl}/api/ride/telemetry`).then((r) => r.json());
-  assert.equal(ergTelAfter.workout.biasPct, 105, "Expected ERG bias +5% to reach 105%");
+  assert.equal(ergTelAfter.workout.biasPct, 110, "Expected ERG bias +5% then ArrowUp to reach 110%");
   assert.equal(ergTelAfter.workout.blockIndex, 1, "Expected skip block to advance to block 1");
   await page.screenshot({ path: path.join(screenshotDir, "13-ride-erg-cockpit.png") });
   console.log(

@@ -27,6 +27,7 @@ interface StartRideDialogProps {
     slopeIntensityPct: number,
     options: { startDistanceM: number; workoutId: string | null }
   ) => void;
+  onDeleteRoute?: (route: RouteSummary) => Promise<void>;
 }
 
 type GhostMode = "none" | "personalBest" | "pacer";
@@ -73,6 +74,7 @@ export function StartRideDialog({
   starting,
   onClose,
   onStart,
+  onDeleteRoute,
 }: StartRideDialogProps) {
   const open = route !== null;
   const { dialogRef, dialogProps } = useModalDialog({ open, onClose });
@@ -90,6 +92,9 @@ export function StartRideDialog({
   const [selectedWorkoutId, setSelectedWorkoutId] = useState<string | null>(
     null
   );
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!route) {
@@ -100,6 +105,9 @@ export function StartRideDialog({
     setStartDistanceM(0);
     setRideMode("free");
     setSelectedWorkoutId(workouts[0]?.id ?? null);
+    setConfirmDelete(false);
+    setDeleting(false);
+    setDeleteError(null);
   }, [route, defaultSlopeIntensityPct, workouts]);
 
   const safeFtp = ftpWatts > 0 ? ftpWatts : 200;
@@ -131,6 +139,27 @@ export function StartRideDialog({
       startDistanceM,
       workoutId,
     });
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!route || !onDeleteRoute || deleting) {
+      return;
+    }
+    setDeleting(true);
+    setDeleteError(null);
+    try {
+      await onDeleteRoute(route);
+      setConfirmDelete(false);
+      onClose();
+    } catch (err: unknown) {
+      setDeleteError(
+        err instanceof Error
+          ? err.message
+          : "Impossible de retirer ce parcours."
+      );
+    } finally {
+      setDeleting(false);
+    }
   };
 
   return (
@@ -471,22 +500,77 @@ export function StartRideDialog({
                 </div>
               </fieldset>
             )}
+            {deleteError && (
+              <div role="alert" className="inline-alert">
+                {deleteError}
+              </div>
+            )}
           </div>
 
-          <div className="modal-footer">
-            <button type="button" className="btn btn--secondary" onClick={onClose}>
-              Annuler
-            </button>
-            <button
-              type="button"
-              className="btn btn--primary btn--large"
-              onClick={handleConfirm}
-              disabled={starting}
-              autoFocus
-            >
-              <PlayIcon size={18} />
-              <span>{starting ? "Préparation…" : "Démarrer la sortie"}</span>
-            </button>
+          <div
+            className={`modal-footer ${
+              onDeleteRoute ? "modal-footer--split" : ""
+            }`}
+          >
+            {onDeleteRoute && (
+              <div className="modal-footer-danger">
+                {confirmDelete ? (
+                  <div className="delete-confirm-inline">
+                    <button
+                      type="button"
+                      className="btn btn--danger btn--compact"
+                      disabled={deleting}
+                      onClick={() => void handleConfirmDelete()}
+                    >
+                      {deleting ? "Suppression…" : "Confirmer la suppression"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn--ghost btn--compact"
+                      disabled={deleting}
+                      onClick={() => {
+                        setConfirmDelete(false);
+                        setDeleteError(null);
+                      }}
+                    >
+                      Annuler
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn-text-danger"
+                    disabled={starting}
+                    onClick={() => {
+                      setDeleteError(null);
+                      setConfirmDelete(true);
+                    }}
+                  >
+                    Retirer ce parcours
+                  </button>
+                )}
+              </div>
+            )}
+            <div className="modal-footer-actions">
+              <button
+                type="button"
+                className="btn btn--secondary"
+                onClick={onClose}
+                disabled={deleting}
+              >
+                Annuler
+              </button>
+              <button
+                type="button"
+                className="btn btn--primary btn--large"
+                onClick={handleConfirm}
+                disabled={starting || deleting}
+                autoFocus
+              >
+                <PlayIcon size={18} />
+                <span>{starting ? "Préparation…" : "Démarrer la sortie"}</span>
+              </button>
+            </div>
           </div>
         </div>
       )}

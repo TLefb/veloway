@@ -16,6 +16,8 @@ interface ElevationProfileProps {
   ghostDeltaSec?: number | null;
   samples?: RideSample[];
   className?: string;
+  zoomed3km?: boolean;
+  onToggleZoom?: () => void;
 }
 
 interface ProjectedPoint {
@@ -105,9 +107,19 @@ export function ElevationProfile({
   ghostDeltaSec = null,
   samples = [],
   className = "",
+  zoomed3km,
+  onToggleZoom,
 }: ElevationProfileProps) {
   const uid = useId().replace(/:/g, "");
-  const [zoomed, setZoomed] = useState(false);
+  const [internalZoomed, setInternalZoomed] = useState(false);
+  const zoomed = zoomed3km ?? internalZoomed;
+  const handleToggleZoom = () => {
+    if (onToggleZoom) {
+      onToggleZoom();
+    } else {
+      setInternalZoomed((prev) => !prev);
+    }
+  };
 
   const sourcePoints: ProfilePreviewPoint[] =
     points.length >= 2
@@ -291,7 +303,7 @@ export function ElevationProfile({
                 zoomed ? "elevation-zoom-btn--active" : ""
               }`}
               aria-pressed={zoomed}
-              onClick={() => setZoomed((prev) => !prev)}
+              onClick={handleToggleZoom}
             >
               {zoomed ? "Parcours complet" : "Zoom 3 km"}
             </button>
