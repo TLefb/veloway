@@ -7,7 +7,9 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::types::{RideRecord, UserProfile};
+use crate::route::slugify;
+use crate::types::{RideRecord, UserProfile, WorkoutPreset};
+use crate::workout::parse_zwo_workout;
 use crate::Result;
 
 #[derive(Debug, Clone)]
@@ -26,6 +28,10 @@ impl Storage {
 
     pub fn routes_dir(&self) -> PathBuf {
         self.data_dir.join("routes")
+    }
+
+    pub fn workouts_dir(&self) -> PathBuf {
+        self.data_dir.join("workouts")
     }
 
     fn profile_path(&self) -> PathBuf {
@@ -156,6 +162,66 @@ impl Storage {
         }
         Ok(())
     }
+
+    pub fn load_custom_workouts(&self) -> Vec<WorkoutPreset> {
+        let dir = self.workouts_dir();
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut workouts = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let is_zwo = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("zwo"));
+            if !is_zwo {
+                continue;
+            }
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            let id = format!("zwo-{}", slugify(stem));
+            if let Ok(xml) = fs::read_to_string(&path) {
+                if let Ok(preset) = parse_zwo_workout(&id, &xml) {
+                    workouts.push(preset);
+                }
+            }
+        }
+        workouts.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        workouts
+    }
+
+    pub fn save_zwo_workout(&self, filename: &str, xml: &str) -> Result<WorkoutPreset> {
+        let raw_stem = Path::new(filename)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(filename);
+        let stem = slugify(raw_stem);
+        let id = format!("zwo-{stem}");
+        let preset = parse_zwo_workout(&id, xml)?;
+
+        let dir = self.workouts_dir();
+        fs::create_dir_all(&dir)?;
+        let target_path = dir.join(format!("{stem}.zwo"));
+        let tmp_path = dir.join(format!(".{stem}.zwo.{}.tmp", Uuid::new_v4()));
+        {
+            let mut file = fs::File::create(&tmp_path)?;
+            file.write_all(xml.as_bytes())?;
+            file.sync_all()?;
+        }
+        fs::rename(&tmp_path, &target_path)?;
+        Ok(preset)
+    }
 }
 
 pub fn select_best_ride(
@@ -250,5 +316,45 @@ mod tests {
             .load_checkpoints()
             .expect("reloaded checkpoints")
             .contains_key("alpe-dhuez"));
+    }
+
+    #[test]
+    fn custom_zwo_workouts_save_load_and_skip_invalid_files() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Storage::new(dir.path().to_path_buf());
+
+        assert!(storage.load_custom_workouts().is_empty());
+
+        let xml_a = r#"<workout_file><name>Zebra Tempo</name><workout><SteadyState Duration="300" Power="0.82"/></workout></workout_file>"#;
+        let xml_b = r#"<workout_file><name>Alpha Seuil</name><workout><SteadyState Duration="600" Power="0.95"/></workout></workout_file>"#;
+
+        let saved_a = storage
+            .save_zwo_workout("../Mon Entraînement Zebra.zwo", xml_a)
+            .expect("save zwo a");
+        assert_eq!(saved_a.id, "zwo-mon-entrainement-zebra");
+        assert!(storage
+            .workouts_dir()
+            .join("mon-entrainement-zebra.zwo")
+            .exists());
+
+        let saved_b = storage
+            .save_zwo_workout("alpha_seuil.ZWO", xml_b)
+            .expect("save zwo b");
+        assert_eq!(saved_b.id, "zwo-alpha-seuil");
+
+        fs::write(storage.workouts_dir().join("corrupt.zwo"), "<broken").expect("corrupt zwo");
+        fs::write(storage.workouts_dir().join("notes.txt"), "ignored").expect("notes txt");
+
+        let loaded = storage.load_custom_workouts();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].name, "Alpha Seuil");
+        assert_eq!(loaded[1].name, "Zebra Tempo");
+
+        let all = crate::workout::all_workouts(&storage);
+        assert_eq!(all.len(), 8);
+        assert_eq!(all[0].id, "zwo-alpha-seuil");
+        assert_eq!(all[1].id, "zwo-mon-entrainement-zebra");
+        assert!(crate::workout::find_workout_with_storage(&storage, "zwo-alpha-seuil").is_some());
+        assert!(crate::workout::find_workout_with_storage(&storage, "endurance-30").is_some());
     }
 }

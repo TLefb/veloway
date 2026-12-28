@@ -1095,3 +1095,100 @@ async fn workouts_start_distance_checkpoints_and_gpx_tcx_export_api() {
 
     server.shutdown();
 }
+
+#[tokio::test]
+async fn import_zwo_workout_persists_lists_and_runs_in_erg_mode() {
+    let dir = tempdir().expect("tempdir");
+    let config = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        data_dir: dir.path().to_path_buf(),
+        simulator: true,
+        static_dir: None,
+        offline_seed: true,
+    };
+    let server = TestServer::start(config).await;
+    let client = reqwest::Client::new();
+    let base = server.base_url();
+
+    let zwo_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<workout_file>
+  <name>Sweet Spot Custom</name>
+  <description>Import Zwift test</description>
+  <workout>
+    <Warmup Duration="180" PowerLow="0.50" PowerHigh="0.70"/>
+    <SteadyState Duration="300" Power="0.88" Cadence="90"/>
+    <Cooldown Duration="180" PowerLow="0.65" PowerHigh="0.45"/>
+  </workout>
+</workout_file>"#;
+
+    let imported: WorkoutPreset = client
+        .post(format!("{base}/api/workouts/import-zwo"))
+        .json(&json!({
+            "filename": "Sweet Spot Custom.zwo",
+            "zwoContent": zwo_xml
+        }))
+        .send()
+        .await
+        .expect("import zwo")
+        .error_for_status()
+        .expect("import zwo ok")
+        .json()
+        .await
+        .expect("imported zwo json");
+    assert_eq!(imported.id, "zwo-sweet-spot-custom");
+    assert_eq!(imported.name, "Sweet Spot Custom");
+    assert_eq!(imported.category, "Personnalisé");
+    assert_eq!(imported.total_duration_sec, 660);
+    assert_eq!(imported.blocks.len(), 7);
+
+    let workouts: Vec<WorkoutPreset> = client
+        .get(format!("{base}/api/workouts"))
+        .send()
+        .await
+        .expect("list workouts")
+        .error_for_status()
+        .expect("list workouts ok")
+        .json()
+        .await
+        .expect("workouts json");
+    assert_eq!(workouts.len(), 7);
+    assert_eq!(workouts[0].id, "zwo-sweet-spot-custom");
+
+    let started: RideTelemetry = client
+        .post(format!("{base}/api/ride/start"))
+        .json(&json!({
+            "routeId": "alpe-dhuez-21-virages",
+            "ghost": { "mode": "none" },
+            "workoutId": "zwo-sweet-spot-custom"
+        }))
+        .send()
+        .await
+        .expect("start custom zwo ride")
+        .error_for_status()
+        .expect("start custom zwo ok")
+        .json()
+        .await
+        .expect("start custom zwo json");
+    assert_eq!(
+        started.workout.as_ref().map(|w| w.workout_id.as_str()),
+        Some("zwo-sweet-spot-custom")
+    );
+    assert_eq!(
+        started.workout.as_ref().map(|w| w.workout_name.as_str()),
+        Some("Sweet Spot Custom")
+    );
+
+    let invalid_resp = client
+        .post(format!("{base}/api/workouts/import-zwo"))
+        .json(&json!({
+            "filename": "empty.zwo",
+            "zwoContent": "<workout_file><workout></workout></workout_file>"
+        }))
+        .send()
+        .await
+        .expect("invalid zwo");
+    assert_eq!(invalid_resp.status(), StatusCode::BAD_REQUEST);
+
+    server.shutdown();
+}

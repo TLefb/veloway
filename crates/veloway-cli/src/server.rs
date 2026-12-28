@@ -21,7 +21,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use tracing::{info, warn};
 use veloway_core::catalog::{curated_catalog_entries, fetch_catalog, install_catalog_entry};
 use veloway_core::{
-    builtin_workouts, ensure_demo_routes, ensure_starter_routes, export_ride_gpx, export_ride_tcx,
+    all_workouts, ensure_demo_routes, ensure_starter_routes, export_ride_gpx, export_ride_tcx,
     french_youtube_catalog_entries, CatalogEntry, DownloadProgress, ExportedRideFile, GhostConfig,
     PanoramaxClient, RideEngine, RideRecord, RideState, RideTelemetry, RouteDetail, RouteLibrary,
     RouteManifest, RoutePoint, RouteSummary, SensorHub, SensorState, SimulatorInput, Storage,
@@ -132,6 +132,13 @@ struct ImportGpxRequest {
     gpx_content: String,
     #[serde(default)]
     country: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportZwoRequest {
+    filename: String,
+    zwo_content: String,
 }
 
 fn build_route_summary(
@@ -479,6 +486,7 @@ fn build_router(state: SharedState, static_dir: Option<&PathBuf>) -> Router {
         .route("/api/routes/{id}", get(get_route).delete(delete_route))
         .route("/api/routes/{id}/favorite", post(toggle_favorite))
         .route("/api/workouts", get(list_workouts))
+        .route("/api/workouts/import-zwo", post(import_zwo_workout))
         .route("/api/ride/start", post(start_ride))
         .route("/api/ride/pause", post(pause_ride))
         .route("/api/ride/resume", post(resume_ride))
@@ -626,8 +634,18 @@ async fn toggle_favorite(
     Ok(Json(summary))
 }
 
-async fn list_workouts() -> Json<Vec<WorkoutPreset>> {
-    Json(builtin_workouts())
+async fn list_workouts(State(state): State<SharedState>) -> Json<Vec<WorkoutPreset>> {
+    Json(all_workouts(&state.storage))
+}
+
+async fn import_zwo_workout(
+    State(state): State<SharedState>,
+    Json(req): Json<ImportZwoRequest>,
+) -> Result<Json<WorkoutPreset>, ApiError> {
+    let preset = state
+        .storage
+        .save_zwo_workout(&req.filename, &req.zwo_content)?;
+    Ok(Json(preset))
 }
 
 async fn delete_route(

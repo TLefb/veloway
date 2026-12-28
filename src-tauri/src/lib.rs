@@ -12,7 +12,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Notify;
 use tokio::time::MissedTickBehavior;
 use veloway_core::{
-    builtin_workouts, curated_catalog_entries, ensure_demo_routes, ensure_starter_routes,
+    all_workouts, curated_catalog_entries, ensure_demo_routes, ensure_starter_routes,
     export_ride_gpx, export_ride_tcx, fetch_catalog as fetch_remote_catalog,
     french_youtube_catalog_entries, install_catalog_entry, CatalogEntry, ExportedRideFile,
     GhostConfig, PanoramaxClient, RideEngine, RideRecord, RideState, RideTelemetry, RouteDetail,
@@ -227,8 +227,20 @@ fn toggle_favorite(
 }
 
 #[tauri::command]
-fn list_workouts() -> Vec<WorkoutPreset> {
-    builtin_workouts()
+fn list_workouts(state: State<'_, AppState>) -> Vec<WorkoutPreset> {
+    all_workouts(&state.storage)
+}
+
+#[tauri::command]
+fn import_zwo_workout(
+    state: State<'_, AppState>,
+    filename: String,
+    zwo_content: String,
+) -> Result<WorkoutPreset, String> {
+    state
+        .storage
+        .save_zwo_workout(&filename, &zwo_content)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -815,6 +827,7 @@ pub fn run() {
             toggle_favorite,
             delete_route,
             list_workouts,
+            import_zwo_workout,
             start_ride,
             pause_ride,
             resume_ride,

@@ -13,7 +13,7 @@ use crate::types::{
     GhostConfig, RideRecord, RideSample, RideState, RideTelemetry, RoutePoint, StreetViewProvider,
     UserProfile, VisualMode,
 };
-use crate::workout::{find_workout, WorkoutRunner};
+use crate::workout::{find_workout_with_storage, WorkoutRunner};
 use crate::{Result, VelowayError};
 
 const STOPPED_SPEED_KMH: f64 = 0.5;
@@ -254,7 +254,7 @@ impl RideEngine {
         let workout = workout_id
             .map(str::trim)
             .filter(|id| !id.is_empty())
-            .and_then(find_workout)
+            .and_then(|wid| find_workout_with_storage(&self.storage, wid))
             .map(WorkoutRunner::new);
         let workout_snapshot = workout
             .as_ref()
