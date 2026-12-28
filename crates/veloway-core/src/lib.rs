@@ -1,0 +1,68 @@
+pub mod ble;
+pub mod catalog;
+pub mod demo;
+pub mod elevation;
+pub mod engine;
+pub mod ftms;
+pub mod ghost;
+pub mod physics;
+pub mod route;
+pub mod storage;
+pub mod types;
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum VelowayError {
+    #[error("erreur d'entrée/sortie : {0}")]
+    Io(#[from] std::io::Error),
+    #[error("erreur JSON : {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("erreur réseau : {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("erreur XML : {0}")]
+    Xml(String),
+    #[error("erreur d'archive ZIP : {0}")]
+    Zip(#[from] zip::result::ZipError),
+    #[error("erreur de protocole Bluetooth : {0}")]
+    Protocol(String),
+    #[error("erreur Bluetooth : {0}")]
+    Bluetooth(String),
+    #[error("parcours introuvable : {0}")]
+    RouteNotFound(String),
+    #[error("entrée de catalogue introuvable : {0}")]
+    CatalogNotFound(String),
+    #[error("données de parcours invalides : {0}")]
+    InvalidRoute(String),
+    #[error("état de sortie invalide : {0}")]
+    InvalidState(String),
+}
+
+pub type Result<T> = std::result::Result<T, VelowayError>;
+
+pub use ble::{SensorHub, SensorReading};
+pub use catalog::{curated_catalog_entries, fetch_catalog, install_catalog_entry};
+pub use demo::{ensure_demo_routes, ensure_demo_video_if_ffmpeg, generate_route_thumbnail_svg};
+pub use elevation::{
+    assign_slope_weighted_video_times, bearing_deg, compute_grades_and_gain, haversine_distance_m,
+    resample_track, smooth_elevation_savgol, ElevationStats, RawTrackPoint, SlopeRateLimiter,
+};
+pub use engine::RideEngine;
+pub use ftms::{
+    encode_indoor_bike_simulation, encode_request_control, encode_reset, encode_start_resume,
+    encode_stop_pause, parse_heart_rate_measurement, parse_indoor_bike_data, IndoorBikeSample,
+    FTMS_CONTROL_POINT, FTMS_SERVICE, HEART_RATE_MEASUREMENT, HRS_SERVICE, INDOOR_BIKE_DATA,
+};
+pub use ghost::{GhostStatus, GhostTracker};
+pub use physics::{heart_rate_zone, CyclingPhysics};
+pub use route::{
+    build_profile_preview, estimate_minutes, google_street_view_url, parse_epm_or_rlv_xml,
+    parse_gpx, sample_at_distance, slugify, PanoramaxClient, RouteLibrary, RouteManifest,
+    SampledPoint,
+};
+pub use storage::Storage;
+pub use types::{
+    CatalogEntry, Difficulty, DownloadProgress, DownloadStatus, GhostConfig, ProfilePreviewPoint,
+    RideRecord, RideSample, RideState, RideTelemetry, RouteDetail, RoutePoint, RouteSummary,
+    SensorState, SimulatorInput, StreetViewProvider, UserProfile, VisualMode,
+};

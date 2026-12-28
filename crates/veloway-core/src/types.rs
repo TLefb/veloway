@@ -1,0 +1,291 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StreetViewProvider {
+    #[default]
+    Panoramax,
+    Google,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserProfile {
+    pub rider_name: String,
+    pub weight_kg: f64,
+    pub bike_weight_kg: f64,
+    pub max_hr: u16,
+    pub resting_hr: u16,
+    pub slope_intensity_pct: f64,
+    pub google_street_view_api_key: String,
+    pub street_view_provider: StreetViewProvider,
+    pub use_simulator: bool,
+    pub routes_dir: String,
+}
+
+impl Default for UserProfile {
+    fn default() -> Self {
+        Self {
+            rider_name: "Cycliste".to_string(),
+            weight_kg: 75.0,
+            bike_weight_kg: 9.0,
+            max_hr: 175,
+            resting_hr: 60,
+            slope_intensity_pct: 100.0,
+            google_street_view_api_key: String::new(),
+            street_view_provider: StreetViewProvider::Panoramax,
+            use_simulator: false,
+            routes_dir: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SensorState {
+    pub trainer_connected: bool,
+    pub trainer_name: Option<String>,
+    pub hr_connected: bool,
+    pub hr_name: Option<String>,
+    pub scanning: bool,
+    pub simulator_active: bool,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VisualMode {
+    Video,
+    #[default]
+    #[serde(rename = "streetview")]
+    StreetView,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Difficulty {
+    #[default]
+    Plat,
+    Vallonne,
+    Montagne,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfilePreviewPoint {
+    pub dist_m: f64,
+    pub alt_m: f64,
+    pub grade_pct: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteSummary {
+    pub id: String,
+    pub name: String,
+    pub region: String,
+    pub country: String,
+    pub visual_mode: VisualMode,
+    pub distance_m: f64,
+    pub elevation_gain_m: f64,
+    pub max_grade_pct: f64,
+    pub avg_grade_pct: f64,
+    pub difficulty: Difficulty,
+    pub estimated_minutes: u32,
+    pub favorite: bool,
+    pub thumbnail_url: Option<String>,
+    pub best_time_sec: Option<f64>,
+    pub ride_count: u32,
+    pub profile_preview: Vec<ProfilePreviewPoint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutePoint {
+    pub dist_m: f64,
+    pub lat: f64,
+    pub lon: f64,
+    pub alt_m: f64,
+    pub grade_pct: f64,
+    pub bearing_deg: f64,
+    pub video_sec: Option<f64>,
+    pub pano_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteDetail {
+    #[serde(flatten)]
+    pub summary: RouteSummary,
+    pub video_url: Option<String>,
+    pub points: Vec<RoutePoint>,
+    pub last_ride_best: Option<RideRecord>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "camelCase")]
+pub enum GhostConfig {
+    #[default]
+    None,
+    PersonalBest,
+    #[serde(rename_all = "camelCase")]
+    Pacer {
+        target_watts: f64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RideState {
+    #[default]
+    Idle,
+    Running,
+    Paused,
+    Finished,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RideTelemetry {
+    pub state: RideState,
+    pub route_id: Option<String>,
+    pub elapsed_sec: f64,
+    pub distance_m: f64,
+    pub remaining_m: f64,
+    pub progress_pct: f64,
+    pub speed_kmh: f64,
+    pub power_w: f64,
+    pub cadence_rpm: f64,
+    pub heart_rate_bpm: Option<u16>,
+    pub hr_zone: Option<u8>,
+    pub grade_pct: f64,
+    pub sent_grade_pct: f64,
+    pub altitude_m: f64,
+    pub elevation_gain_so_far_m: f64,
+    pub lat: f64,
+    pub lon: f64,
+    pub bearing_deg: f64,
+    pub video_target_sec: Option<f64>,
+    pub video_playback_rate: f64,
+    pub current_pano_url: Option<String>,
+    pub next_pano_urls: Vec<String>,
+    pub ghost_distance_m: Option<f64>,
+    pub ghost_delta_sec: Option<f64>,
+    pub avg_speed_kmh: f64,
+    pub avg_power_w: f64,
+    pub avg_hr_bpm: Option<f64>,
+    pub max_hr_bpm: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RideSample {
+    pub elapsed_sec: f64,
+    pub distance_m: f64,
+    pub speed_kmh: f64,
+    pub power_w: f64,
+    pub cadence_rpm: f64,
+    pub heart_rate_bpm: Option<u16>,
+    pub grade_pct: f64,
+    pub altitude_m: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RideRecord {
+    pub id: String,
+    pub route_id: String,
+    pub route_name: String,
+    pub started_at_iso: String,
+    pub duration_sec: f64,
+    pub distance_m: f64,
+    pub elevation_gain_m: f64,
+    pub avg_speed_kmh: f64,
+    pub avg_power_w: f64,
+    pub max_power_w: f64,
+    pub avg_hr_bpm: Option<f64>,
+    pub max_hr_bpm: Option<u16>,
+    pub is_personal_best: bool,
+    pub previous_best_sec: Option<f64>,
+    pub samples: Vec<RideSample>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogEntry {
+    pub id: String,
+    pub name: String,
+    pub region: String,
+    pub country: String,
+    pub distance_m: f64,
+    pub elevation_gain_m: f64,
+    pub difficulty: Difficulty,
+    pub codec: String,
+    pub size_label: String,
+    pub source_name: String,
+    pub page_url: String,
+    pub download_url: Option<String>,
+    pub installed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DownloadStatus {
+    Downloading,
+    Extracting,
+    Ready,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadProgress {
+    pub catalog_id: String,
+    pub status: DownloadStatus,
+    pub progress_pct: f64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimulatorInput {
+    pub power_w: f64,
+    pub cadence_rpm: f64,
+    pub heart_rate_bpm: Option<u16>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ghost_config_serializes_as_contract() {
+        let none_json = serde_json::to_string(&GhostConfig::None).expect("serialize none");
+        assert_eq!(none_json, r#"{"mode":"none"}"#);
+
+        let pb_json = serde_json::to_string(&GhostConfig::PersonalBest).expect("serialize pb");
+        assert_eq!(pb_json, r#"{"mode":"personalBest"}"#);
+
+        let pacer_json = serde_json::to_string(&GhostConfig::Pacer {
+            target_watts: 220.0,
+        })
+        .expect("pacer");
+        assert_eq!(pacer_json, r#"{"mode":"pacer","targetWatts":220.0}"#);
+    }
+
+    #[test]
+    fn visual_mode_and_difficulty_serialize_as_contract() {
+        assert_eq!(
+            serde_json::to_string(&VisualMode::StreetView).expect("streetview"),
+            r#""streetview""#
+        );
+        assert_eq!(
+            serde_json::to_string(&VisualMode::Video).expect("video"),
+            r#""video""#
+        );
+        assert_eq!(
+            serde_json::to_string(&Difficulty::Vallonne).expect("vallonne"),
+            r#""vallonne""#
+        );
+    }
+}
