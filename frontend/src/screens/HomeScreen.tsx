@@ -1,11 +1,13 @@
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import { resolveMediaUrl } from "../api/client";
 import { ElevationProfile } from "../components/ElevationProfile";
 import {
+  CloseIcon,
   MountainIcon,
   PlayIcon,
   PlusIcon,
   RoadIcon,
+  SearchIcon,
   SettingsIcon,
   StarIcon,
   TrophyIcon,
@@ -47,6 +49,8 @@ type HomeFilter =
   | "favoris"
   | "historique";
 
+type TerritoryFilter = "all" | "france" | "europe";
+
 const FILTERS: { id: HomeFilter; label: string }[] = [
   { id: "tous", label: "Tous" },
   { id: "plat", label: "Plat" },
@@ -56,9 +60,23 @@ const FILTERS: { id: HomeFilter; label: string }[] = [
   { id: "historique", label: "Historique" },
 ];
 
+const TERRITORY_FILTERS: { id: TerritoryFilter; label: string }[] = [
+  { id: "all", label: "Partout" },
+  { id: "france", label: "France" },
+  { id: "europe", label: "Europe" },
+];
+
 function isFrenchRoute(route: RouteSummary): boolean {
   const country = route.country.trim().toLowerCase();
   return country === "france" || country === "fr";
+}
+
+function normalizeSearchText(value: string): string {
+  return value
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
 }
 
 function compareRoutes(a: RouteSummary, b: RouteSummary): number {
@@ -88,7 +106,10 @@ export function HomeScreen({
   onToggleFavorite,
   onSelectHistory,
 }: HomeScreenProps) {
+  const searchInputId = useId();
   const [filter, setFilter] = useState<HomeFilter>("tous");
+  const [territory, setTerritory] = useState<TerritoryFilter>("all");
+  const [searchQuery, setSearchQuery] = useState("");
 
   const sortedRoutes = useMemo(
     () => [...routes].sort(compareRoutes),
@@ -97,26 +118,62 @@ export function HomeScreen({
 
   const featuredRoute = sortedRoutes[0] ?? null;
 
+  const territoryCounts = useMemo(() => {
+    const france = sortedRoutes.filter(isFrenchRoute).length;
+    return {
+      all: sortedRoutes.length,
+      france,
+      europe: sortedRoutes.length - france,
+    };
+  }, [sortedRoutes]);
+
+  const searchTokens = useMemo(() => {
+    const normalized = normalizeSearchText(searchQuery);
+    return normalized ? normalized.split(/\s+/).filter(Boolean) : [];
+  }, [searchQuery]);
+
   const filteredRoutes = useMemo(() => {
-    switch (filter) {
-      case "plat":
-        return sortedRoutes.filter((r) => r.difficulty === "plat");
-      case "vallonne":
-        return sortedRoutes.filter((r) => r.difficulty === "vallonne");
-      case "montagne":
-        return sortedRoutes.filter((r) => r.difficulty === "montagne");
-      case "favoris":
-        return sortedRoutes.filter((r) => r.favorite);
-      case "tous":
-        return sortedRoutes;
-      case "historique":
-        return [];
+    if (filter === "historique") {
+      return [];
     }
-  }, [sortedRoutes, filter]);
+
+    return sortedRoutes.filter((route) => {
+      if (filter === "plat" && route.difficulty !== "plat") {
+        return false;
+      }
+      if (filter === "vallonne" && route.difficulty !== "vallonne") {
+        return false;
+      }
+      if (filter === "montagne" && route.difficulty !== "montagne") {
+        return false;
+      }
+      if (filter === "favoris" && !route.favorite) {
+        return false;
+      }
+      if (territory === "france" && !isFrenchRoute(route)) {
+        return false;
+      }
+      if (territory === "europe" && isFrenchRoute(route)) {
+        return false;
+      }
+      if (searchTokens.length > 0) {
+        const haystack = normalizeSearchText(
+          `${route.name} ${route.region} ${route.country}`
+        );
+        if (!searchTokens.every((token) => haystack.includes(token))) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }, [sortedRoutes, filter, territory, searchTokens]);
 
   const featuredThumb = featuredRoute
     ? resolveMediaUrl(featuredRoute.thumbnailUrl)
     : null;
+
+  const hasActiveSubfilter =
+    territory !== "all" || searchQuery.trim().length > 0 || filter !== "tous";
 
   return (
     <div className="home-layout">
@@ -292,33 +349,89 @@ export function HomeScreen({
           </div>
         )}
 
-        <nav className="filter-bar" aria-label="Filtres des parcours">
-          {FILTERS.map((item) => {
-            const count =
-              item.id === "historique"
-                ? history.length
-                : item.id === "favoris"
-                  ? routes.filter((r) => r.favorite).length
-                  : item.id === "tous"
-                    ? routes.length
-                    : routes.filter((r) => r.difficulty === item.id).length;
+        <div className="home-filter-stack">
+          <nav className="filter-bar" aria-label="Filtres des parcours">
+            {FILTERS.map((item) => {
+              const count =
+                item.id === "historique"
+                  ? history.length
+                  : item.id === "favoris"
+                    ? routes.filter((r) => r.favorite).length
+                    : item.id === "tous"
+                      ? routes.length
+                      : routes.filter((r) => r.difficulty === item.id).length;
 
-            return (
-              <button
-                key={item.id}
-                type="button"
-                className={`filter-pill ${
-                  filter === item.id ? "filter-pill--active" : ""
-                }`}
-                aria-pressed={filter === item.id}
-                onClick={() => setFilter(item.id)}
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`filter-pill ${
+                    filter === item.id ? "filter-pill--active" : ""
+                  }`}
+                  aria-pressed={filter === item.id}
+                  onClick={() => setFilter(item.id)}
+                >
+                  <span>{item.label}</span>
+                  <span className="filter-pill-count tabular">{count}</span>
+                </button>
+              );
+            })}
+          </nav>
+
+          {filter !== "historique" && routes.length > 0 && (
+            <div className="home-subfilters">
+              <div
+                className="territory-filter-group"
+                role="group"
+                aria-label="Filtrer par territoire"
               >
-                <span>{item.label}</span>
-                <span className="filter-pill-count tabular">{count}</span>
-              </button>
-            );
-          })}
-        </nav>
+                {TERRITORY_FILTERS.map((item) => {
+                  const count = territoryCounts[item.id];
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={`filter-pill filter-pill--compact ${
+                        territory === item.id ? "filter-pill--active" : ""
+                      }`}
+                      aria-pressed={territory === item.id}
+                      onClick={() => setTerritory(item.id)}
+                    >
+                      <span>{item.label}</span>
+                      <span className="filter-pill-count tabular">{count}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="search-field search-field--home">
+                <SearchIcon size={17} className="search-field-icon" />
+                <label htmlFor={searchInputId} className="visually-hidden">
+                  Rechercher parmi vos parcours
+                </label>
+                <input
+                  id={searchInputId}
+                  type="search"
+                  className="search-field-input"
+                  value={searchQuery}
+                  onChange={(event) => setSearchQuery(event.target.value)}
+                  placeholder="Rechercher un col, une région…"
+                  autoComplete="off"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    className="search-field-clear"
+                    onClick={() => setSearchQuery("")}
+                    aria-label="Effacer la recherche"
+                  >
+                    <CloseIcon size={15} />
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
 
         {loading ? (
           <div className="empty-panel">
@@ -396,21 +509,36 @@ export function HomeScreen({
             <h2>
               {routes.length === 0
                 ? "Aucun parcours installé"
-                : "Aucun parcours dans cette catégorie"}
+                : "Aucun parcours dans cette sélection"}
             </h2>
             <p>
               {routes.length === 0
                 ? "Installez un parcours vidéo HD depuis le catalogue gratuit pour commencer."
-                : "Essayez un autre filtre ou ajoutez de nouveaux parcours."}
+                : "Essayez un autre filtre ou ajoutez de nouveaux parcours depuis le catalogue."}
             </p>
-            <button
-              type="button"
-              className="btn btn--primary"
-              onClick={onOpenCatalog}
-            >
-              <PlusIcon size={17} />
-              <span>Ajouter des parcours</span>
-            </button>
+            <div className="empty-panel-actions">
+              {routes.length > 0 && hasActiveSubfilter && (
+                <button
+                  type="button"
+                  className="btn btn--secondary"
+                  onClick={() => {
+                    setFilter("tous");
+                    setTerritory("all");
+                    setSearchQuery("");
+                  }}
+                >
+                  Afficher tous les parcours
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn--primary"
+                onClick={onOpenCatalog}
+              >
+                <PlusIcon size={17} />
+                <span>Ajouter des parcours</span>
+              </button>
+            </div>
           </div>
         ) : (
           <ul className="route-grid">

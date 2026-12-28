@@ -14,8 +14,200 @@ interface VideoStageProps {
   paused: boolean;
 }
 
-export function VideoStage({
-  videoUrl,
+interface StageFallbackProps {
+  routeName: string;
+  region: string;
+  speedKmh: number;
+  gradePct: number;
+  altitudeM: number;
+  paused: boolean;
+}
+
+interface YouTubePlayer {
+  playVideo(): void;
+  pauseVideo(): void;
+  mute(): void;
+  seekTo(seconds: number, allowSeekAhead?: boolean): void;
+  setPlaybackRate(suggestedRate: number): void;
+  getPlaybackRate(): number;
+  getCurrentTime(): number;
+  getDuration(): number;
+  getPlayerState(): number;
+  unloadModule?(moduleName: string): void;
+  destroy(): void;
+}
+
+interface YouTubePlayerEvent {
+  target: YouTubePlayer;
+  data?: number;
+}
+
+interface YouTubeNamespace {
+  Player: new (
+    element: HTMLElement,
+    options: {
+      width: string | number;
+      height: string | number;
+      videoId: string;
+      playerVars: Record<string, string | number>;
+      events: {
+        onReady?: (event: YouTubePlayerEvent) => void;
+        onStateChange?: (event: YouTubePlayerEvent) => void;
+        onError?: (event: YouTubePlayerEvent) => void;
+      };
+    }
+  ) => YouTubePlayer;
+}
+
+interface WindowWithYouTube extends Window {
+  YT?: YouTubeNamespace;
+  onYouTubeIframeAPIReady?: () => void;
+}
+
+const YT_RATES = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2] as const;
+
+let ytApiPromise: Promise<YouTubeNamespace> | null = null;
+
+function loadYouTubeIframeApi(): Promise<YouTubeNamespace> {
+  if (typeof window === "undefined") {
+    return Promise.reject(new Error("YouTube API unavailable"));
+  }
+  const win = window as WindowWithYouTube;
+  if (win.YT?.Player) {
+    return Promise.resolve(win.YT);
+  }
+  if (ytApiPromise) {
+    return ytApiPromise;
+  }
+
+  ytApiPromise = new Promise<YouTubeNamespace>((resolve, reject) => {
+    const prevReady = win.onYouTubeIframeAPIReady;
+    win.onYouTubeIframeAPIReady = () => {
+      prevReady?.();
+      if (win.YT?.Player) {
+        resolve(win.YT);
+      } else {
+        ytApiPromise = null;
+        reject(new Error("YouTube IFrame API failed to initialize"));
+      }
+    };
+
+    const existing = document.querySelector<HTMLScriptElement>(
+      'script[src="https://www.youtube.com/iframe_api"]'
+    );
+    if (!existing) {
+      const script = document.createElement("script");
+      script.src = "https://www.youtube.com/iframe_api";
+      script.async = true;
+      script.onerror = () => {
+        ytApiPromise = null;
+        reject(new Error("Failed to load YouTube IFrame API"));
+      };
+      document.head.appendChild(script);
+    }
+  });
+
+  return ytApiPromise;
+}
+
+function parseYouTubeUrl(
+  url: string
+): { videoId: string; startSec: number } | null {
+  const stripped = url.slice("youtube://".length);
+  const [rawId = "", query = ""] = stripped.split("?");
+  const videoId = rawId.trim().replace(/^\/+|\/+$/g, "");
+  if (!videoId) {
+    return null;
+  }
+  const params = new URLSearchParams(query);
+  const rawStart = Number(params.get("start") ?? "0");
+  const startSec = Number.isFinite(rawStart) && rawStart > 0 ? rawStart : 0;
+  return { videoId, startSec };
+}
+
+function pickNearestYouTubeRate(targetRate: number): number {
+  let bestRate: number = YT_RATES[0];
+  let bestDist = Math.abs(targetRate - bestRate);
+  for (const rate of YT_RATES) {
+    const dist = Math.abs(targetRate - rate);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestRate = rate;
+    }
+  }
+  return bestRate;
+}
+
+function StageFallback({
+  routeName,
+  region,
+  speedKmh,
+  gradePct,
+  altitudeM,
+  paused,
+}: StageFallbackProps) {
+  const roadSpeedDuration =
+    paused || speedKmh < 0.5
+      ? 0
+      : Math.max(0.35, Math.min(3.5, 28 / Math.max(5, speedKmh)));
+
+  return (
+    <div className="stage-fallback" aria-label={`Vue route pour ${routeName}`}>
+      <div className="stage-sky" />
+      <svg
+        className="stage-mountains"
+        viewBox="0 0 1440 520"
+        preserveAspectRatio="none"
+        aria-hidden="true"
+      >
+        <path
+          d="M0 360 L180 210 L340 290 L560 120 L760 250 L980 145 L1210 265 L1440 175 L1440 520 L0 520 Z"
+          fill="#1B2128"
+        />
+        <path
+          d="M0 400 L240 280 L430 340 L690 215 L910 315 L1160 235 L1440 310 L1440 520 L0 520 Z"
+          fill="#161B20"
+        />
+      </svg>
+      <div className="stage-road">
+        <div
+          className={`stage-road-dashes ${
+            roadSpeedDuration > 0 ? "stage-road-dashes--moving" : ""
+          }`}
+          style={
+            roadSpeedDuration > 0
+              ? { animationDuration: `${roadSpeedDuration.toFixed(2)}s` }
+              : undefined
+          }
+        />
+      </div>
+      <div className="stage-fallback-caption">
+        <span className="stage-fallback-title">{routeName}</span>
+        <span className="stage-fallback-meta">
+          {region} — Altitude {formatElevation(altitudeM)} — Pente{" "}
+          {formatGrade(gradePct)}
+        </span>
+      </div>
+    </div>
+  );
+}
+
+interface YouTubeVideoStageProps {
+  videoId: string;
+  startSec: number;
+  routeName: string;
+  region: string;
+  speedKmh: number;
+  gradePct: number;
+  altitudeM: number;
+  videoTargetSec: number | null;
+  videoPlaybackRate: number;
+  paused: boolean;
+}
+
+function YouTubeVideoStage({
+  videoId,
+  startSec,
   routeName,
   region,
   speedKmh,
@@ -24,14 +216,349 @@ export function VideoStage({
   videoTargetSec,
   videoPlaybackRate,
   paused,
-}: VideoStageProps) {
+}: YouTubeVideoStageProps) {
+  const wrapperRef = useRef<HTMLDivElement | null>(null);
+  const playerRef = useRef<YouTubePlayer | null>(null);
+  const readyRef = useRef(false);
+  const hasStartedPlayingRef = useRef(false);
+  const lastSeekAtRef = useRef<number>(-Infinity);
+  const lastRateChangeAtRef = useRef<number>(-Infinity);
+  const activeRateRef = useRef<number>(1);
+  const ytStateRef = useRef<number>(-1);
+
+  const [playerReady, setPlayerReady] = useState(false);
+  const [playing, setPlaying] = useState(false);
+  const [hasError, setHasError] = useState(false);
+  const [ytState, setYtState] = useState<number>(-1);
+  const [ytTime, setYtTime] = useState<number>(startSec);
+  const [ytRate, setYtRate] = useState<number>(1);
+
+  useEffect(() => {
+    let cancelled = false;
+    readyRef.current = false;
+    hasStartedPlayingRef.current = false;
+    lastSeekAtRef.current = -Infinity;
+    lastRateChangeAtRef.current = -Infinity;
+    activeRateRef.current = 1;
+    ytStateRef.current = -1;
+    setPlayerReady(false);
+    setPlaying(false);
+    setHasError(false);
+    setYtState(-1);
+    setYtTime(startSec);
+    setYtRate(1);
+
+    const mountPlayer = async () => {
+      try {
+        const yt = await loadYouTubeIframeApi();
+        if (cancelled) {
+          return;
+        }
+        const wrapper = wrapperRef.current;
+        if (!wrapper) {
+          return;
+        }
+        wrapper.innerHTML = "";
+        const hostDiv = document.createElement("div");
+        wrapper.appendChild(hostDiv);
+
+        const playerVars: Record<string, string | number> = {
+          autoplay: 1,
+          mute: 1,
+          controls: 0,
+          rel: 0,
+          playsinline: 1,
+          disablekb: 1,
+          iv_load_policy: 3,
+          cc_load_policy: 0,
+          fs: 0,
+          start: Math.floor(startSec),
+        };
+        if (
+          typeof window !== "undefined" &&
+          window.location.origin &&
+          window.location.origin !== "null"
+        ) {
+          playerVars.origin = window.location.origin;
+        }
+
+        const player = new yt.Player(hostDiv, {
+          width: "100%",
+          height: "100%",
+          videoId,
+          playerVars,
+          events: {
+            onReady: (event) => {
+              if (cancelled) {
+                try {
+                  event.target.destroy();
+                } catch {
+                  return;
+                }
+                return;
+              }
+              readyRef.current = true;
+              setPlayerReady(true);
+              event.target.mute();
+              event.target.unloadModule?.("captions");
+              event.target.unloadModule?.("cc");
+              event.target.playVideo();
+            },
+            onStateChange: (event) => {
+              if (cancelled) {
+                return;
+              }
+              const nextState = typeof event.data === "number" ? event.data : -1;
+              ytStateRef.current = nextState;
+              setYtState(nextState);
+              if (nextState === 1) {
+                hasStartedPlayingRef.current = true;
+                setPlaying(true);
+              }
+            },
+            onError: () => {
+              if (cancelled) {
+                return;
+              }
+              setHasError(true);
+              setPlaying(false);
+            },
+          },
+        });
+        playerRef.current = player;
+      } catch {
+        if (!cancelled) {
+          setHasError(true);
+          setPlaying(false);
+        }
+      }
+    };
+
+    void mountPlayer();
+
+    return () => {
+      cancelled = true;
+      readyRef.current = false;
+      const existing = playerRef.current;
+      playerRef.current = null;
+      if (existing) {
+        try {
+          existing.destroy();
+        } catch {
+          return;
+        }
+      }
+      if (wrapperRef.current) {
+        wrapperRef.current.innerHTML = "";
+      }
+    };
+  }, [videoId, startSec]);
+
+  useEffect(() => {
+    const intervalId = window.setInterval(() => {
+      const player = playerRef.current;
+      if (!player || !readyRef.current) {
+        return;
+      }
+      try {
+        const currentTime = player.getCurrentTime();
+        if (Number.isFinite(currentTime)) {
+          setYtTime(currentTime);
+        }
+        const rate = player.getPlaybackRate();
+        if (Number.isFinite(rate) && rate > 0) {
+          activeRateRef.current = rate;
+          setYtRate(rate);
+        }
+        const state = player.getPlayerState();
+        if (Number.isFinite(state)) {
+          ytStateRef.current = state;
+          setYtState(state);
+          if (state === 1 && !hasStartedPlayingRef.current) {
+            hasStartedPlayingRef.current = true;
+            setPlaying(true);
+          }
+        }
+      } catch {
+        return;
+      }
+    }, 500);
+
+    return () => window.clearInterval(intervalId);
+  }, []);
+
+  useEffect(() => {
+    const player = playerRef.current;
+    if (!player || !readyRef.current || !playerReady || hasError) {
+      return;
+    }
+
+    let state = ytStateRef.current;
+    try {
+      const liveState = player.getPlayerState();
+      if (Number.isFinite(liveState)) {
+        state = liveState;
+      }
+    } catch {
+      return;
+    }
+
+    const shouldPause = paused || speedKmh < 0.5;
+    if (shouldPause) {
+      if (state === 1) {
+        try {
+          player.pauseVideo();
+        } catch {
+          return;
+        }
+      }
+      return;
+    }
+
+    let drift = 0;
+    const now = performance.now();
+
+    if (videoTargetSec !== null && Number.isFinite(videoTargetSec)) {
+      try {
+        const currentTime = player.getCurrentTime();
+        const duration = player.getDuration();
+        const maxTime =
+          Number.isFinite(duration) && duration > startSec + 1
+            ? duration - 1
+            : Infinity;
+        const clampedTarget = Math.max(
+          startSec,
+          Math.min(videoTargetSec, maxTime)
+        );
+        if (Number.isFinite(currentTime)) {
+          drift = clampedTarget - currentTime;
+          if (
+            hasStartedPlayingRef.current &&
+            Math.abs(drift) > 15.0 &&
+            now - lastSeekAtRef.current > 8000
+          ) {
+            player.seekTo(clampedTarget, true);
+            lastSeekAtRef.current = now;
+            drift = 0;
+          }
+        }
+      } catch {
+        return;
+      }
+    }
+
+    const rawRate =
+      Number.isFinite(videoPlaybackRate) && videoPlaybackRate > 0
+        ? videoPlaybackRate
+        : 1;
+    const driftCorrection = Math.max(0.7, Math.min(1.4, 1 + 0.12 * drift));
+    const targetRate = Math.min(2, Math.max(0.25, rawRate * driftCorrection));
+    const bestRate = pickNearestYouTubeRate(targetRate);
+    const activeRate = activeRateRef.current;
+
+    if (
+      bestRate !== activeRate &&
+      Math.abs(targetRate - activeRate) > 0.16 &&
+      now - lastRateChangeAtRef.current > 1500
+    ) {
+      try {
+        player.setPlaybackRate(bestRate);
+        activeRateRef.current = bestRate;
+        lastRateChangeAtRef.current = now;
+        setYtRate(bestRate);
+      } catch {
+        return;
+      }
+    }
+
+    if (state === 2 || state === 5) {
+      try {
+        player.playVideo();
+      } catch {
+        return;
+      }
+    }
+  }, [
+    playerReady,
+    hasError,
+    ytState,
+    paused,
+    speedKmh,
+    startSec,
+    videoTargetSec,
+    videoPlaybackRate,
+  ]);
+
+  if (hasError) {
+    return (
+      <div
+        className="video-stage"
+        data-player-type="youtube"
+        data-yt-state={ytState}
+        data-yt-time={ytTime.toFixed(2)}
+        data-yt-rate={ytRate.toFixed(2)}
+      >
+        <StageFallback
+          routeName={routeName}
+          region={region}
+          speedKmh={speedKmh}
+          gradePct={gradePct}
+          altitudeM={altitudeM}
+          paused={paused}
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className="video-stage"
+      data-player-type="youtube"
+      data-yt-state={ytState}
+      data-yt-time={ytTime.toFixed(2)}
+      data-yt-rate={ytRate.toFixed(2)}
+    >
+      <div ref={wrapperRef} className="youtube-stage-wrapper" />
+      {!playing && !hasError && (
+        <div className="stage-fallback-caption" role="status">
+          <span className="stage-fallback-title">{routeName}</span>
+          <span className="stage-fallback-meta">
+            Chargement du flux vidéo HD…
+          </span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface Html5VideoStageProps {
+  resolvedSrc: string;
+  routeName: string;
+  region: string;
+  speedKmh: number;
+  gradePct: number;
+  altitudeM: number;
+  videoTargetSec: number | null;
+  videoPlaybackRate: number;
+  paused: boolean;
+}
+
+function Html5VideoStage({
+  resolvedSrc,
+  routeName,
+  region,
+  speedKmh,
+  gradePct,
+  altitudeM,
+  videoTargetSec,
+  videoPlaybackRate,
+  paused,
+}: Html5VideoStageProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const smoothedRateRef = useRef<number>(1);
   const lastSeekAtRef = useRef<number>(-Infinity);
   const [hasError, setHasError] = useState(false);
   const [buffering, setBuffering] = useState(true);
-
-  const resolvedSrc = resolveMediaUrl(videoUrl);
 
   useEffect(() => {
     setHasError(false);
@@ -112,50 +639,16 @@ export function VideoStage({
     videoPlaybackRate,
   ]);
 
-  if (!resolvedSrc || hasError) {
-    const roadSpeedDuration =
-      paused || speedKmh < 0.5
-        ? 0
-        : Math.max(0.35, Math.min(3.5, 28 / Math.max(5, speedKmh)));
-
+  if (hasError) {
     return (
-      <div className="stage-fallback" aria-label={`Vue route pour ${routeName}`}>
-        <div className="stage-sky" />
-        <svg
-          className="stage-mountains"
-          viewBox="0 0 1440 520"
-          preserveAspectRatio="none"
-          aria-hidden="true"
-        >
-          <path
-            d="M0 360 L180 210 L340 290 L560 120 L760 250 L980 145 L1210 265 L1440 175 L1440 520 L0 520 Z"
-            fill="#1B2128"
-          />
-          <path
-            d="M0 400 L240 280 L430 340 L690 215 L910 315 L1160 235 L1440 310 L1440 520 L0 520 Z"
-            fill="#161B20"
-          />
-        </svg>
-        <div className="stage-road">
-          <div
-            className={`stage-road-dashes ${
-              roadSpeedDuration > 0 ? "stage-road-dashes--moving" : ""
-            }`}
-            style={
-              roadSpeedDuration > 0
-                ? { animationDuration: `${roadSpeedDuration.toFixed(2)}s` }
-                : undefined
-            }
-          />
-        </div>
-        <div className="stage-fallback-caption">
-          <span className="stage-fallback-title">{routeName}</span>
-          <span className="stage-fallback-meta">
-            {region} — Altitude {formatElevation(altitudeM)} — Pente{" "}
-            {formatGrade(gradePct)}
-          </span>
-        </div>
-      </div>
+      <StageFallback
+        routeName={routeName}
+        region={region}
+        speedKmh={speedKmh}
+        gradePct={gradePct}
+        altitudeM={altitudeM}
+        paused={paused}
+      />
     );
   }
 
@@ -186,5 +679,66 @@ export function VideoStage({
         </div>
       )}
     </div>
+  );
+}
+
+export function VideoStage(props: VideoStageProps) {
+  const resolvedSrc = resolveMediaUrl(props.videoUrl);
+
+  if (!resolvedSrc) {
+    return (
+      <StageFallback
+        routeName={props.routeName}
+        region={props.region}
+        speedKmh={props.speedKmh}
+        gradePct={props.gradePct}
+        altitudeM={props.altitudeM}
+        paused={props.paused}
+      />
+    );
+  }
+
+  if (resolvedSrc.startsWith("youtube://")) {
+    const parsed = parseYouTubeUrl(resolvedSrc);
+    if (!parsed) {
+      return (
+        <StageFallback
+          routeName={props.routeName}
+          region={props.region}
+          speedKmh={props.speedKmh}
+          gradePct={props.gradePct}
+          altitudeM={props.altitudeM}
+          paused={props.paused}
+        />
+      );
+    }
+    return (
+      <YouTubeVideoStage
+        videoId={parsed.videoId}
+        startSec={parsed.startSec}
+        routeName={props.routeName}
+        region={props.region}
+        speedKmh={props.speedKmh}
+        gradePct={props.gradePct}
+        altitudeM={props.altitudeM}
+        videoTargetSec={props.videoTargetSec}
+        videoPlaybackRate={props.videoPlaybackRate}
+        paused={props.paused}
+      />
+    );
+  }
+
+  return (
+    <Html5VideoStage
+      resolvedSrc={resolvedSrc}
+      routeName={props.routeName}
+      region={props.region}
+      speedKmh={props.speedKmh}
+      gradePct={props.gradePct}
+      altitudeM={props.altitudeM}
+      videoTargetSec={props.videoTargetSec}
+      videoPlaybackRate={props.videoPlaybackRate}
+      paused={props.paused}
+    />
   );
 }

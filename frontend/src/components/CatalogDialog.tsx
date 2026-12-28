@@ -15,7 +15,7 @@ import {
   formatElevation,
   formatRouteLocation,
 } from "../utils/format";
-import { CheckIcon, CloseIcon, CopyIcon } from "./Icons";
+import { CheckIcon, CloseIcon, CopyIcon, SearchIcon } from "./Icons";
 
 interface CatalogDialogProps {
   open: boolean;
@@ -28,15 +28,15 @@ type CatalogTab = "catalog" | "add-video";
 
 type CatalogFilter =
   | "tous"
-  | "streaming"
   | "france"
+  | "streaming"
   | "montagne"
   | "local";
 
 const CATALOG_FILTERS: { id: CatalogFilter; label: string }[] = [
   { id: "tous", label: "Tous" },
-  { id: "streaming", label: "Streaming HD" },
   { id: "france", label: "France" },
+  { id: "streaming", label: "Streaming HD" },
   { id: "montagne", label: "Montagne" },
   { id: "local", label: "Téléchargement local" },
 ];
@@ -80,10 +80,33 @@ const GUIDE_SNIPPETS: GuideSnippet[] = [
   },
 ];
 
+function normalizeSearchText(value: string): string {
+  return value
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+}
+
+function isYouTubeEntry(entry: CatalogEntry): boolean {
+  const codec = entry.codec.toLowerCase();
+  const size = entry.sizeLabel.toLowerCase();
+  const source = entry.sourceName.toLowerCase();
+  return (
+    codec.includes("youtube") ||
+    size.includes("youtube") ||
+    source.includes("youtube")
+  );
+}
+
 function isStreamingEntry(entry: CatalogEntry): boolean {
   const codec = entry.codec.toLowerCase();
   const size = entry.sizeLabel.toLowerCase();
-  return codec.includes("streaming") || size.includes("streaming");
+  return (
+    codec.includes("streaming") ||
+    size.includes("streaming") ||
+    isYouTubeEntry(entry)
+  );
 }
 
 function isFranceEntry(entry: CatalogEntry): boolean {
@@ -109,6 +132,31 @@ function matchesCatalogFilter(
   }
 }
 
+function matchesCatalogSearch(entry: CatalogEntry, tokens: string[]): boolean {
+  if (tokens.length === 0) {
+    return true;
+  }
+  const haystack = normalizeSearchText(
+    `${entry.name} ${entry.region} ${entry.country} ${entry.sourceName}`
+  );
+  return tokens.every((token) => haystack.includes(token));
+}
+
+function formatCatalogSizeLabel(entry: CatalogEntry): string {
+  if (isYouTubeEntry(entry)) {
+    const lower = entry.sizeLabel.toLowerCase();
+    if (
+      lower.includes("2 s") ||
+      lower.includes("0 go") ||
+      lower.includes("instantan")
+    ) {
+      return entry.sizeLabel;
+    }
+    return "~2 s · 0 Go";
+  }
+  return entry.sizeLabel;
+}
+
 interface CopyState {
   status: "copied" | "failed";
   message: string;
@@ -124,6 +172,7 @@ export function CatalogDialog({
   const titleId = useId();
   const catalogTabId = useId();
   const addVideoTabId = useId();
+  const searchInputId = useId();
 
   const catalogTabRef = useRef<HTMLButtonElement | null>(null);
   const addVideoTabRef = useRef<HTMLButtonElement | null>(null);
@@ -132,6 +181,7 @@ export function CatalogDialog({
 
   const [activeTab, setActiveTab] = useState<CatalogTab>("catalog");
   const [catalogFilter, setCatalogFilter] = useState<CatalogFilter>("tous");
+  const [searchQuery, setSearchQuery] = useState("");
   const [entries, setEntries] = useState<CatalogEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -153,6 +203,7 @@ export function CatalogDialog({
     setLoading(true);
     setErrorMsg(null);
     setCatalogFilter("tous");
+    setSearchQuery("");
 
     velowayApi
       .fetchCatalog()
@@ -181,9 +232,19 @@ export function CatalogDialog({
     };
   }, [open]);
 
+  const searchTokens = useMemo(() => {
+    const normalized = normalizeSearchText(searchQuery);
+    return normalized ? normalized.split(/\s+/).filter(Boolean) : [];
+  }, [searchQuery]);
+
   const filteredEntries = useMemo(
-    () => entries.filter((entry) => matchesCatalogFilter(entry, catalogFilter)),
-    [entries, catalogFilter]
+    () =>
+      entries.filter(
+        (entry) =>
+          matchesCatalogFilter(entry, catalogFilter) &&
+          matchesCatalogSearch(entry, searchTokens)
+      ),
+    [entries, catalogFilter, searchTokens]
   );
 
   const handleTabKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -270,18 +331,21 @@ export function CatalogDialog({
     }, 2000);
   };
 
-  const getCodecBadge = (codec: string) => {
-    const normalized = codec.toLowerCase();
-    if (normalized.includes("streaming")) {
-      return { label: "Streaming HD · H.264", tone: "codec-badge--optimal" };
+  const getCodecBadge = (entry: CatalogEntry) => {
+    const normalized = entry.codec.toLowerCase();
+    if (normalized.includes("youtube") || isYouTubeEntry(entry)) {
+      return { label: "Vidéo HD · YouTube", tone: "codec-badge--youtube" };
     }
-    if (normalized.includes("264") || normalized.includes("avc")) {
-      return { label: "H.264 optimal", tone: "codec-badge--optimal" };
+    if (normalized.includes("streaming")) {
+      return { label: "H.264 Direct", tone: "codec-badge--optimal" };
     }
     if (normalized.includes("av1")) {
-      return { label: "AV1 logiciel", tone: "codec-badge--warn" };
+      return { label: "AV1 · Archive", tone: "codec-badge--warn" };
     }
-    return { label: codec || "Vidéo HD", tone: "codec-badge--neutral" };
+    if (normalized.includes("264") || normalized.includes("avc")) {
+      return { label: "H.264 · Archive", tone: "codec-badge--neutral" };
+    }
+    return { label: entry.codec || "Vidéo HD", tone: "codec-badge--neutral" };
   };
 
   return (
@@ -298,7 +362,7 @@ export function CatalogDialog({
               Ajouter des parcours
             </h1>
             <p className="modal-subtitle">
-              Parcours vidéo HD gratuits en streaming direct ou téléchargement local.
+              Parcours vidéo HD gratuits en streaming direct, YouTube HD ou archive locale.
             </p>
           </div>
           <button
@@ -368,43 +432,78 @@ export function CatalogDialog({
                 </div>
               ) : (
                 <>
-                  <div
-                    className="catalog-filter-bar"
-                    role="group"
-                    aria-label="Filtrer le catalogue vidéo"
-                  >
-                    {CATALOG_FILTERS.map((item) => {
-                      const count = entries.filter((entry) =>
-                        matchesCatalogFilter(entry, item.id)
-                      ).length;
-                      return (
+                  <div className="catalog-controls">
+                    <div className="search-field">
+                      <SearchIcon size={17} className="search-field-icon" />
+                      <label htmlFor={searchInputId} className="visually-hidden">
+                        Rechercher un col, une région
+                      </label>
+                      <input
+                        id={searchInputId}
+                        type="search"
+                        className="search-field-input"
+                        value={searchQuery}
+                        onChange={(event) => setSearchQuery(event.target.value)}
+                        placeholder="Rechercher un col, une région…"
+                        autoComplete="off"
+                      />
+                      {searchQuery && (
                         <button
-                          key={item.id}
                           type="button"
-                          className={`filter-pill filter-pill--compact ${
-                            catalogFilter === item.id
-                              ? "filter-pill--active"
-                              : ""
-                          }`}
-                          aria-pressed={catalogFilter === item.id}
-                          onClick={() => setCatalogFilter(item.id)}
+                          className="search-field-clear"
+                          onClick={() => setSearchQuery("")}
+                          aria-label="Effacer la recherche"
                         >
-                          <span>{item.label}</span>
-                          <span className="filter-pill-count tabular">
-                            {count}
-                          </span>
+                          <CloseIcon size={15} />
                         </button>
-                      );
-                    })}
+                      )}
+                    </div>
+
+                    <div
+                      className="catalog-filter-bar"
+                      role="group"
+                      aria-label="Filtrer le catalogue vidéo"
+                    >
+                      {CATALOG_FILTERS.map((item) => {
+                        const count = entries.filter((entry) =>
+                          matchesCatalogFilter(entry, item.id)
+                        ).length;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            className={`filter-pill filter-pill--compact ${
+                              item.id === "france" && catalogFilter !== "france"
+                                ? "filter-pill--accent-hint"
+                                : ""
+                            } ${
+                              catalogFilter === item.id
+                                ? "filter-pill--active"
+                                : ""
+                            }`}
+                            aria-pressed={catalogFilter === item.id}
+                            onClick={() => setCatalogFilter(item.id)}
+                          >
+                            <span>{item.label}</span>
+                            <span className="filter-pill-count tabular">
+                              ({count})
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
 
                   {filteredEntries.length === 0 ? (
                     <div className="empty-state">
-                      <p>Aucun parcours ne correspond à ce filtre.</p>
+                      <p>Aucun parcours ne correspond à cette recherche.</p>
                       <button
                         type="button"
                         className="btn btn--secondary btn--compact"
-                        onClick={() => setCatalogFilter("tous")}
+                        onClick={() => {
+                          setCatalogFilter("tous");
+                          setSearchQuery("");
+                        }}
                       >
                         Afficher tous les parcours
                       </button>
@@ -419,7 +518,7 @@ export function CatalogDialog({
                           progress?.status === "extracting";
                         const isInstalled =
                           entry.installed || progress?.status === "ready";
-                        const codecInfo = getCodecBadge(entry.codec);
+                        const codecInfo = getCodecBadge(entry);
 
                         return (
                           <li key={entry.id} className="catalog-row">
@@ -452,7 +551,7 @@ export function CatalogDialog({
                                   {formatDifficultyLabel(entry.difficulty)}
                                 </span>
                                 <span className="tabular">
-                                  {entry.sizeLabel}
+                                  {formatCatalogSizeLabel(entry)}
                                 </span>
                               </div>
 

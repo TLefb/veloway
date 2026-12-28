@@ -73,8 +73,13 @@ try {
 
   const routes = await fetch(`${baseUrl}/api/routes`).then((r) => r.json());
   assert(
-    routes.length >= 12,
-    `Expected >= 12 starter HD video routes, got ${routes.length}`
+    routes.length >= 22,
+    `Expected >= 22 starter HD video routes, got ${routes.length}`
+  );
+  const franceStarterCount = routes.filter((r) => r.country === "France").length;
+  assert(
+    franceStarterCount >= 14,
+    `Expected >= 14 starter French HD video routes, got ${franceStarterCount}`
   );
   const nonVideo = routes.filter((r) => r.visualMode !== "video");
   assert.equal(
@@ -82,7 +87,9 @@ try {
     0,
     `Expected 100% video routes in starter library, found non-video: ${nonVideo.map((r) => r.id).join(", ")}`
   );
-  console.log(`STARTER_LIBRARY_OK: ${routes.length}/13 real HD video routes ready`);
+  console.log(
+    `STARTER_LIBRARY_OK: ${routes.length} real HD video routes ready (${franceStarterCount} in France)`
+  );
 
   const executablePath = findHeadlessChrome();
   browser = await chromium.launch({
@@ -151,10 +158,27 @@ try {
   await page.waitForTimeout(1200);
   const catalogCount = await page.locator("dialog[open] li.catalog-row").count();
   assert(
-    catalogCount >= 30,
-    `Expected >= 30 real video routes in catalog, got ${catalogCount}`
+    catalogCount >= 80,
+    `Expected >= 80 real video routes in catalog, got ${catalogCount}`
+  );
+  await page.locator("dialog[open]").getByRole("button", { name: /^France\b/i }).click();
+  await page.waitForTimeout(200);
+  const franceCatalogCount = await page.locator("dialog[open] li.catalog-row").count();
+  assert(
+    franceCatalogCount >= 65,
+    `Expected >= 65 French video routes in catalog, got ${franceCatalogCount}`
   );
   await page.screenshot({ path: path.join(screenshotDir, "03-catalog-dialog.png") });
+  const searchInput = page.locator("dialog[open] input[type='search']");
+  await searchInput.fill("Ventoux");
+  await page.waitForTimeout(200);
+  const ventouxCount = await page.locator("dialog[open] li.catalog-row").count();
+  assert(
+    ventouxCount >= 3,
+    `Expected >= 3 Mont Ventoux routes on search, got ${ventouxCount}`
+  );
+  await searchInput.fill("");
+  await page.waitForTimeout(150);
   await page.locator("dialog[open]").getByRole("button", { name: /Téléchargement local/i }).click();
   await page.waitForTimeout(200);
   const localCount = await page.locator("dialog[open] li.catalog-row").count();
@@ -166,7 +190,9 @@ try {
   await page.waitForTimeout(200);
   await page.keyboard.press("Escape");
   await page.waitForTimeout(200);
-  console.log(`CATALOG_OK: ${catalogCount} total real video routes (${localCount} downloadable Van Gestel RLVs)`);
+  console.log(
+    `CATALOG_OK: ${catalogCount} total real video routes (${franceCatalogCount} in France, ${localCount} downloadable Van Gestel RLVs)`
+  );
 
   await page
     .locator("li.route-card", { hasText: "Menglonnais" })
@@ -324,14 +350,95 @@ try {
     }
   }
 
+  async function verifyYouTubeVideoRide(routeLabel, screenshotName) {
+    await page
+      .locator("li.route-card", { hasText: routeLabel })
+      .locator(".route-card-body")
+      .click();
+    await page.waitForSelector("dialog[open]");
+    await page
+      .locator("dialog[open]")
+      .getByRole("button", { name: /Démarrer la sortie/i })
+      .click();
+
+    await page.waitForFunction(
+      () => {
+        const stage = document.querySelector(".video-stage[data-player-type='youtube']");
+        if (!stage) return false;
+        const state = stage.getAttribute("data-yt-state");
+        const t = Number(stage.getAttribute("data-yt-time") || "0");
+        return state === "1" && t > 24.5;
+      },
+      null,
+      { timeout: 30000 }
+    );
+
+    await page.waitForFunction(
+      () => {
+        const tiles = Array.from(document.querySelectorAll("img.minimap-tile"));
+        return tiles.length > 0 && tiles.some((img) => img.complete && img.naturalWidth > 0);
+      },
+      null,
+      { timeout: 10000 }
+    );
+
+    const frameA = await page.screenshot({ clip: { x: 320, y: 240, width: 640, height: 320 } });
+    const tStart = await page.evaluate(() =>
+      Number(document.querySelector(".video-stage[data-player-type='youtube']")?.getAttribute("data-yt-time") || "0")
+    );
+    await page.waitForTimeout(3000);
+    const snapEnd = await page.evaluate(() => {
+      const stage = document.querySelector(".video-stage[data-player-type='youtube']");
+      return {
+        state: stage?.getAttribute("data-yt-state"),
+        t: Number(stage?.getAttribute("data-yt-time") || "0"),
+        rate: Number(stage?.getAttribute("data-yt-rate") || "0"),
+      };
+    });
+    const frameB = await page.screenshot({ clip: { x: 320, y: 240, width: 640, height: 320 } });
+    assert.equal(snapEnd.state, "1", `${routeLabel}: YouTube HD player must remain playing`);
+    assert(
+      snapEnd.t > tStart + 0.8,
+      `${routeLabel}: YouTube HD time must advance (${tStart.toFixed(2)}s -> ${snapEnd.t.toFixed(2)}s)`
+    );
+    assert(!frameA.equals(frameB), `${routeLabel}: YouTube HD video frames must visually advance`);
+
+    if (screenshotName) {
+      await page.screenshot({ path: path.join(screenshotDir, screenshotName) });
+    }
+    console.log(
+      `YOUTUBE_HD_VERIFIED [${routeLabel}]: t=${tStart.toFixed(1)}s->${snapEnd.t.toFixed(1)}s, rate=${snapEnd.rate.toFixed(2)}x`
+    );
+
+    await fetch(`${baseUrl}/api/ride/finish`, { method: "POST" });
+    await page.goto(baseUrl, { waitUntil: "networkidle" });
+    await page.waitForSelector("li.route-card");
+  }
+
   await verifyVideoRide("Landes de Gascogne", "05-ride-video-cockpit.png", true);
-  await verifyVideoRide("Menglonnais", "08-ride-vercors-video.png", false);
-  await verifyVideoRide("Lago del Sambuco", "09-ride-alps-video.png", false);
-  await verifyVideoRide("Nienstedter Pass", null, false);
+  await verifyVideoRide("Valdrôme 1", "08-ride-valdrome-video.png", false);
+  await verifyVideoRide("Col de Pennes", "09-ride-col-de-pennes-zipstream.png", false);
+  await verifyYouTubeVideoRide("Alpe d'Huez", "10-ride-alpe-dhuez-youtube-hd.png");
+  await verifyYouTubeVideoRide("Mont Ventoux par Bédoin", "11-ride-ventoux-youtube-hd.png");
+
+  const installRes = await fetch(`${baseUrl}/api/catalog/install`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ catalogId: "yt-aspin-arreau" }),
+  });
+  assert.equal(installRes.status, 200, "1-click install of French YouTube HD climb must succeed");
+  const installedAspin = await installRes.json();
+  assert.equal(installedAspin.id, "yt-aspin-arreau");
+  assert.equal(installedAspin.country, "France");
+  console.log(`CATALOG_INSTALL_OK: ${installedAspin.name} (${(installedAspin.distanceM / 1000).toFixed(1)} km, +${Math.round(installedAspin.elevationGainM)} m)`);
 
   assert.equal(pageErrors.length, 0, `Page errors: ${pageErrors.join("; ")}`);
   const realConsoleErrors = consoleErrors.filter(
-    (e) => !e.includes("fonts.googleapis.com") && !e.includes("fonts.gstatic.com")
+    (e) =>
+      !e.includes("fonts.googleapis.com") &&
+      !e.includes("fonts.gstatic.com") &&
+      !e.includes("youtube.com") &&
+      !e.includes("ytimg.com")
   );
   assert.equal(
     realConsoleErrors.length,
