@@ -838,6 +838,26 @@ pub fn run() {
                 }
             });
 
+            let (awake_tx, awake_rx) = std::sync::mpsc::channel::<bool>();
+            let _ = std::thread::Builder::new()
+                .name("veloway-keepawake".to_string())
+                .spawn(move || {
+                    let mut guard: Option<keepawake::KeepAwake> = None;
+                    while let Ok(keep_awake) = awake_rx.recv() {
+                        if keep_awake {
+                            if guard.is_none() {
+                                guard = keepawake::Builder::default()
+                                    .display(true)
+                                    .idle(true)
+                                    .create()
+                                    .ok();
+                            }
+                        } else {
+                            guard = None;
+                        }
+                    }
+                });
+
             let engine_for_tick = engine.clone();
             let sensors_for_tick = sensors.clone();
             let app_for_tick = app.handle().clone();
@@ -846,7 +866,7 @@ pub fn run() {
                 interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
                 let mut last_tick = Instant::now();
                 let mut last_debug_log_at: Option<Instant> = None;
-                let mut awake_guard: Option<keepawake::KeepAwake> = None;
+                let mut last_awake_requested = false;
 
                 loop {
                     interval.tick().await;
@@ -862,16 +882,11 @@ pub fn run() {
                         guard.state()
                     };
 
-                    if current_state == RideState::Running {
-                        if awake_guard.is_none() {
-                            awake_guard = keepawake::Builder::default()
-                                .display(true)
-                                .idle(true)
-                                .create()
-                                .ok();
-                        }
-                    } else {
-                        awake_guard = None;
+                    let should_keep_awake =
+                        matches!(current_state, RideState::Running | RideState::Paused);
+                    if should_keep_awake != last_awake_requested {
+                        last_awake_requested = should_keep_awake;
+                        let _ = awake_tx.send(should_keep_awake);
                     }
 
                     match current_state {

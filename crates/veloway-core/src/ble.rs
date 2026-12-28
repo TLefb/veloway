@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(feature = "ble")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -32,12 +32,17 @@ use crate::ftms::{
 const TRAINER_STALE_TIMEOUT: Duration = Duration::from_millis(1500);
 const HR_STALE_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_DISCOVERED_DEVICES: usize = 12;
-const MAX_DEBUG_LOG_LINES: usize = 150;
-const MAX_DEBUG_LOG_FILE_BYTES: u64 = 512 * 1024;
+const MAX_DEBUG_LOG_LINES: usize = 2000;
+const MAX_DEBUG_LOG_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_REMOTE_DEBUG_QUEUE_LINES: usize = 300;
 const MAX_REMOTE_DEBUG_BATCH_LINES: usize = 100;
 const REMOTE_DEBUG_FLUSH_INTERVAL: Duration = Duration::from_secs(3);
 const REMOTE_DEBUG_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+const REMOTE_DEBUG_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(30);
+#[cfg(feature = "ble")]
+const FTMS_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(any(feature = "ble", test))]
+const FTMS_REACQUIRE_BACKOFF: Duration = Duration::from_secs(15);
 #[cfg(any(feature = "ble", test))]
 const HR_SCAN_BACKOFF_MIN_SECS: u64 = 4;
 #[cfg(any(feature = "ble", test))]
@@ -205,7 +210,7 @@ fn sanitize_indoor_bike_power(
     cadence_rpm: Option<f64>,
     power_w: Option<i16>,
 ) -> (Option<f64>, bool) {
-    if cadence_rpm.is_some_and(|c| c < 5.0) && power_w.is_some_and(|p| p > 120) {
+    if cadence_rpm.is_some_and(|c| c < 5.0) && power_w.is_some_and(|p| p > 500) {
         (Some(0.0), true)
     } else {
         (power_w.map(|p| f64::from(p.max(0))), false)
@@ -219,9 +224,34 @@ pub struct RemoteDebugConfig {
     pub token: String,
 }
 
-fn is_valid_remote_debug_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    trimmed.starts_with("http://") || trimmed.starts_with("https://")
+pub fn is_allowed_remote_debug_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "https" => parsed.host_str().is_some(),
+        "http" => matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")),
+        _ => false,
+    }
+}
+
+fn rotated_debug_log_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".1");
+    PathBuf::from(os)
+}
+
+fn rotate_debug_log_file(path: &Path) {
+    let backup = rotated_debug_log_path(path);
+    let _ = fs::remove_file(&backup);
+    if fs::rename(path, &backup).is_err() {
+        let _ = fs::write(path, "");
+    }
+}
+
+#[cfg(any(feature = "ble", test))]
+fn should_reacquire_ftms_control(last_reacquire_at: Option<Instant>, now: Instant) -> bool {
+    last_reacquire_at.is_none_or(|ts| now.saturating_duration_since(ts) >= FTMS_REACQUIRE_BACKOFF)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -349,6 +379,7 @@ impl SensorHub {
     pub fn configure_remote_debug(&self, enabled: bool, url: String, token: String) {
         let trimmed_url = url.trim().to_string();
         let trimmed_token = token.trim().to_string();
+        let url_allowed = is_allowed_remote_debug_url(&trimmed_url);
         let just_enabled = {
             let mut cfg = self
                 .inner
@@ -357,17 +388,22 @@ impl SensorHub {
                 .unwrap_or_else(|e| e.into_inner());
             let changed = enabled && (!cfg.enabled || cfg.url != trimmed_url);
             cfg.enabled = enabled;
-            cfg.url = trimmed_url;
+            cfg.url = trimmed_url.clone();
             cfg.token = trimmed_token;
             changed
         };
-        if !enabled {
+        if !enabled || !url_allowed {
             let mut queue = self
                 .inner
                 .remote_debug_queue
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             queue.clear();
+            if enabled && !trimmed_url.is_empty() {
+                self.record_local_debug_line(
+                    "REMOTE DEBUG BLOCKED insecure non-loopback HTTP URL".to_string(),
+                );
+            }
         } else if just_enabled {
             self.record_debug_line(format!(
                 "REMOTE DEBUG ENABLED version={}",
@@ -385,6 +421,7 @@ impl SensorHub {
                 .unwrap_or_else(|_| reqwest::Client::new());
             let mut interval = tokio::time::interval(REMOTE_DEBUG_FLUSH_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_error_log_at: Option<Instant> = None;
             loop {
                 interval.tick().await;
                 let cfg = hub
@@ -393,7 +430,7 @@ impl SensorHub {
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
-                if !cfg.enabled || !is_valid_remote_debug_url(&cfg.url) {
+                if !cfg.enabled || !is_allowed_remote_debug_url(&cfg.url) {
                     continue;
                 }
                 let batch: Vec<String> = {
@@ -417,7 +454,20 @@ impl SensorHub {
                 if !cfg.token.is_empty() {
                     req = req.bearer_auth(&cfg.token);
                 }
-                let _ = req.send().await;
+                let error_msg = match req.send().await {
+                    Ok(resp) if resp.status().is_success() => None,
+                    Ok(resp) => Some(format!("REMOTE DEBUG ERROR status={}", resp.status())),
+                    Err(err) => Some(format!("REMOTE DEBUG ERROR {err}")),
+                };
+                if let Some(msg) = error_msg {
+                    let now = Instant::now();
+                    if last_error_log_at.is_none_or(|ts| {
+                        now.saturating_duration_since(ts) >= REMOTE_DEBUG_ERROR_LOG_INTERVAL
+                    }) {
+                        last_error_log_at = Some(now);
+                        hub.record_local_debug_line(msg);
+                    }
+                }
             }
         })
     }
@@ -425,6 +475,9 @@ impl SensorHub {
     pub fn set_debug_log_file(&self, path: PathBuf) {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
+        }
+        if fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 0 {
+            rotate_debug_log_file(&path);
         }
         let header = format!(
             "{} Veloway v{} debug log",
@@ -445,13 +498,21 @@ impl SensorHub {
             .debug_log
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        if log_guard.len() >= MAX_DEBUG_LOG_LINES {
+        while log_guard.len() >= MAX_DEBUG_LOG_LINES {
             log_guard.pop_front();
         }
         log_guard.push_back(header);
     }
 
     pub fn record_debug_line(&self, line: String) {
+        self.record_debug_line_inner(line, true);
+    }
+
+    pub fn record_local_debug_line(&self, line: String) {
+        self.record_debug_line_inner(line, false);
+    }
+
+    fn record_debug_line_inner(&self, line: String, queue_remote: bool) {
         let entry = format!("{} {line}", chrono::Utc::now().format("%H:%M:%S%.3f"));
         {
             let mut log_guard = self
@@ -464,24 +525,26 @@ impl SensorHub {
             }
             log_guard.push_back(entry.clone());
         }
-        let should_queue_remote = {
-            let cfg = self
-                .inner
-                .remote_debug
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            cfg.enabled && is_valid_remote_debug_url(&cfg.url)
-        };
-        if should_queue_remote {
-            let mut queue = self
-                .inner
-                .remote_debug_queue
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            while queue.len() >= MAX_REMOTE_DEBUG_QUEUE_LINES {
-                queue.pop_front();
+        if queue_remote {
+            let should_queue_remote = {
+                let cfg = self
+                    .inner
+                    .remote_debug
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                cfg.enabled && is_allowed_remote_debug_url(&cfg.url)
+            };
+            if should_queue_remote {
+                let mut queue = self
+                    .inner
+                    .remote_debug_queue
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                while queue.len() >= MAX_REMOTE_DEBUG_QUEUE_LINES {
+                    queue.pop_front();
+                }
+                queue.push_back(entry.clone());
             }
-            queue.push_back(entry.clone());
         }
         let path_opt = self
             .inner
@@ -491,10 +554,11 @@ impl SensorHub {
             .clone();
         if let Some(path) = path_opt {
             let current_size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            if current_size < MAX_DEBUG_LOG_FILE_BYTES {
-                if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
-                    let _ = writeln!(file, "{entry}");
-                }
+            if current_size >= MAX_DEBUG_LOG_FILE_BYTES {
+                rotate_debug_log_file(&path);
+            }
+            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+                let _ = writeln!(file, "{entry}");
             }
         }
     }
@@ -782,6 +846,17 @@ struct ConnectedTrainer {
     connected_at: Instant,
     stream_alive: Arc<AtomicBool>,
     reacquire_control: Arc<AtomicBool>,
+    last_reacquire_at: Option<Instant>,
+    notif_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[cfg(feature = "ble")]
+impl Drop for ConnectedTrainer {
+    fn drop(&mut self) {
+        if let Some(handle) = self.notif_task.take() {
+            handle.abort();
+        }
+    }
 }
 
 #[cfg(feature = "ble")]
@@ -789,6 +864,16 @@ struct ConnectedHr {
     peripheral: Peripheral,
     connected_at: Instant,
     stream_alive: Arc<AtomicBool>,
+    notif_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[cfg(feature = "ble")]
+impl Drop for ConnectedHr {
+    fn drop(&mut self) {
+        if let Some(handle) = self.notif_task.take() {
+            handle.abort();
+        }
+    }
 }
 
 #[cfg(feature = "ble")]
@@ -802,36 +887,88 @@ impl BtleplugBackend {
         Self { hub }
     }
 
-    async fn reacquire_ftms_control(&self, conn: &ConnectedTrainer) {
+    async fn write_ftms(
+        &self,
+        peripheral: &Peripheral,
+        ctrl: &Characteristic,
+        payload: &[u8],
+        write_type: WriteType,
+        label: &str,
+    ) -> bool {
+        match tokio::time::timeout(
+            FTMS_WRITE_TIMEOUT,
+            peripheral.write(ctrl, payload, write_type),
+        )
+        .await
+        {
+            Ok(Ok(())) => true,
+            Ok(Err(err)) => {
+                self.hub
+                    .record_debug_line(format!("FTMS TX error {label}: {err}"));
+                false
+            }
+            Err(_) => {
+                self.hub
+                    .record_debug_line(format!("FTMS TX timeout {label}"));
+                false
+            }
+        }
+    }
+
+    async fn reacquire_ftms_control(&self, conn: &mut ConnectedTrainer) -> bool {
+        let now = Instant::now();
+        if !should_reacquire_ftms_control(conn.last_reacquire_at, now) {
+            return false;
+        }
+        conn.last_reacquire_at = Some(now);
         if let Some(ref ctrl) = conn.control_point {
             let req = encode_request_control();
-            if conn
-                .peripheral
-                .write(ctrl, &req, WriteType::WithResponse)
+            if !self
+                .write_ftms(
+                    &conn.peripheral,
+                    ctrl,
+                    &req,
+                    WriteType::WithResponse,
+                    "RequestControl",
+                )
                 .await
-                .is_err()
             {
-                let _ = conn
-                    .peripheral
-                    .write(ctrl, &req, WriteType::WithoutResponse)
+                let _ = self
+                    .write_ftms(
+                        &conn.peripheral,
+                        ctrl,
+                        &req,
+                        WriteType::WithoutResponse,
+                        "RequestControl(no-resp)",
+                    )
                     .await;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
             let start = encode_start_resume();
-            let _ = conn
-                .peripheral
-                .write(ctrl, &start, WriteType::WithResponse)
+            let _ = self
+                .write_ftms(
+                    &conn.peripheral,
+                    ctrl,
+                    &start,
+                    WriteType::WithResponse,
+                    "StartResume",
+                )
                 .await;
             self.hub
                 .record_debug_line("FTMS TX re-acquired control".to_string());
+            return true;
         }
+        false
     }
 
-    async fn send_trainer_command(&self, conn: &ConnectedTrainer, cmd: TrainerCommand) {
+    async fn send_trainer_command(&self, conn: &mut ConnectedTrainer, cmd: TrainerCommand) {
+        if conn.control_point.is_none() {
+            return;
+        }
+        if conn.reacquire_control.swap(false, Ordering::AcqRel) {
+            let _ = self.reacquire_ftms_control(conn).await;
+        }
         if let Some(ref ctrl) = conn.control_point {
-            if conn.reacquire_control.swap(false, Ordering::AcqRel) {
-                self.reacquire_ftms_control(conn).await;
-            }
             let (payload, log_label) = match cmd {
                 TrainerCommand::SimGrade(grade_pct) => {
                     let norm = if grade_pct == 0.0 { 0.0 } else { grade_pct };
@@ -847,9 +984,14 @@ impl BtleplugBackend {
             };
             self.hub
                 .record_debug_line(format!("FTMS TX {log_label} hex={}", format_hex(&payload)));
-            let _ = conn
-                .peripheral
-                .write(ctrl, &payload, WriteType::WithResponse)
+            let _ = self
+                .write_ftms(
+                    &conn.peripheral,
+                    ctrl,
+                    &payload,
+                    WriteType::WithResponse,
+                    &log_label,
+                )
                 .await;
         }
     }
@@ -978,9 +1120,10 @@ impl BtleplugBackend {
                 }
             }
 
-            if let Some(ref conn) = trainer {
-                if conn.reacquire_control.swap(false, Ordering::AcqRel) {
-                    self.reacquire_ftms_control(conn).await;
+            if let Some(ref mut conn) = trainer {
+                if conn.reacquire_control.swap(false, Ordering::AcqRel)
+                    && self.reacquire_ftms_control(conn).await
+                {
                     let maybe_cmd = *trainer_cmd_rx.borrow();
                     if let Some(cmd) = maybe_cmd {
                         self.send_trainer_command(conn, cmd).await;
@@ -1053,7 +1196,7 @@ impl BtleplugBackend {
                     if changed.is_ok() {
                         let maybe_cmd = *trainer_cmd_rx.borrow();
                         if let Some(cmd) = maybe_cmd {
-                            if let Some(ref conn) = trainer {
+                            if let Some(ref mut conn) = trainer {
                                 self.send_trainer_command(conn, cmd).await;
                             }
                         }
@@ -1184,12 +1327,8 @@ impl BtleplugBackend {
 
             if hr_strap.is_none() && hr_match && !is_connected_trainer {
                 match self.connect_hr(&peripheral, &name).await {
-                    Ok(stream_alive) => {
-                        *hr_strap = Some(ConnectedHr {
-                            peripheral: peripheral.clone(),
-                            connected_at: Instant::now(),
-                            stream_alive,
-                        });
+                    Ok(connected_hr) => {
+                        *hr_strap = Some(connected_hr);
                     }
                     Err(err) => {
                         last_connect_err = Some(err);
@@ -1254,19 +1393,36 @@ impl BtleplugBackend {
         if let Some(ref ctrl) = control_point {
             let _ = peripheral.subscribe(ctrl).await;
             let req = encode_request_control();
-            if peripheral
-                .write(ctrl, &req, WriteType::WithResponse)
+            if !self
+                .write_ftms(
+                    peripheral,
+                    ctrl,
+                    &req,
+                    WriteType::WithResponse,
+                    "InitRequestControl",
+                )
                 .await
-                .is_err()
             {
-                let _ = peripheral
-                    .write(ctrl, &req, WriteType::WithoutResponse)
+                let _ = self
+                    .write_ftms(
+                        peripheral,
+                        ctrl,
+                        &req,
+                        WriteType::WithoutResponse,
+                        "InitRequestControl(no-resp)",
+                    )
                     .await;
             }
             tokio::time::sleep(Duration::from_millis(120)).await;
             let start = encode_start_resume();
-            let _ = peripheral
-                .write(ctrl, &start, WriteType::WithResponse)
+            let _ = self
+                .write_ftms(
+                    peripheral,
+                    ctrl,
+                    &start,
+                    WriteType::WithResponse,
+                    "InitStartResume",
+                )
                 .await;
         }
 
@@ -1316,7 +1472,7 @@ impl BtleplugBackend {
         let has_bike_data = bike_data.is_some();
         let stream_alive = Arc::new(AtomicBool::new(false));
         let reacquire_control = Arc::new(AtomicBool::new(false));
-        match peripheral.notifications().await {
+        let notif_task = match peripheral.notifications().await {
             Ok(mut stream) => {
                 stream_alive.store(true, Ordering::Release);
                 let hub = self.hub.clone();
@@ -1433,13 +1589,13 @@ impl BtleplugBackend {
                     alive_flag.store(false, Ordering::Release);
                     hub.record_debug_line("BLE STREAM ENDED trainer".to_string());
                     hub.inner.scan_notify.notify_one();
-                });
+                })
             }
             Err(e) => {
                 let _ = peripheral.disconnect().await;
                 return Err(format!("Notifications trainer échouées : {e}"));
             }
-        }
+        };
 
         self.hub.update_state(|s| {
             s.trainer_connected = true;
@@ -1453,6 +1609,8 @@ impl BtleplugBackend {
             connected_at: Instant::now(),
             stream_alive,
             reacquire_control,
+            last_reacquire_at: None,
+            notif_task: Some(notif_task),
         })
     }
 
@@ -1460,7 +1618,7 @@ impl BtleplugBackend {
         &self,
         peripheral: &Peripheral,
         name: &str,
-    ) -> std::result::Result<Arc<AtomicBool>, String> {
+    ) -> std::result::Result<ConnectedHr, String> {
         if !peripheral.is_connected().await.unwrap_or(false) {
             peripheral
                 .connect()
@@ -1491,7 +1649,7 @@ impl BtleplugBackend {
             .record_debug_line(format!("BLE CONNECT hr={name:?} chars=[2A37]"));
 
         let stream_alive = Arc::new(AtomicBool::new(false));
-        match peripheral.notifications().await {
+        let notif_task = match peripheral.notifications().await {
             Ok(mut stream) => {
                 stream_alive.store(true, Ordering::Release);
                 let hub = self.hub.clone();
@@ -1511,13 +1669,13 @@ impl BtleplugBackend {
                     alive_flag.store(false, Ordering::Release);
                     hub.record_debug_line("BLE STREAM ENDED hr".to_string());
                     hub.inner.scan_notify.notify_one();
-                });
+                })
             }
             Err(e) => {
                 let _ = peripheral.disconnect().await;
                 return Err(format!("Notifications FC échouées : {e}"));
             }
-        }
+        };
 
         self.hub.update_state(|s| {
             s.hr_connected = true;
@@ -1525,7 +1683,12 @@ impl BtleplugBackend {
             s.last_error = None;
         });
 
-        Ok(stream_alive)
+        Ok(ConnectedHr {
+            peripheral: peripheral.clone(),
+            connected_at: Instant::now(),
+            stream_alive,
+            notif_task: Some(notif_task),
+        })
     }
 }
 
@@ -1719,20 +1882,24 @@ mod tests {
     #[test]
     fn spike_clamp_watchdog_and_debug_log_ring_buffer_work() {
         assert_eq!(
-            sanitize_indoor_bike_power(Some(0.0), Some(240)),
+            sanitize_indoor_bike_power(Some(0.0), Some(1200)),
             (Some(0.0), true)
         );
         assert_eq!(
-            sanitize_indoor_bike_power(Some(4.5), Some(121)),
+            sanitize_indoor_bike_power(Some(4.5), Some(501)),
             (Some(0.0), true)
         );
         assert_eq!(
-            sanitize_indoor_bike_power(Some(4.5), Some(120)),
-            (Some(120.0), false)
+            sanitize_indoor_bike_power(Some(0.0), Some(350)),
+            (Some(350.0), false)
         );
         assert_eq!(
-            sanitize_indoor_bike_power(Some(85.0), Some(240)),
-            (Some(240.0), false)
+            sanitize_indoor_bike_power(Some(4.5), Some(500)),
+            (Some(500.0), false)
+        );
+        assert_eq!(
+            sanitize_indoor_bike_power(Some(85.0), Some(600)),
+            (Some(600.0), false)
         );
         assert_eq!(format_hex(&[0x11, 0x00, 0x0a, 0xff]), "11000aff");
 
@@ -1766,6 +1933,14 @@ mod tests {
             ));
         }
 
+        assert!(should_reacquire_ftms_control(None, now));
+        if let Some(recent) = now.checked_sub(Duration::from_secs(5)) {
+            assert!(!should_reacquire_ftms_control(Some(recent), now));
+        }
+        if let Some(old) = now.checked_sub(Duration::from_secs(16)) {
+            assert!(should_reacquire_ftms_control(Some(old), now));
+        }
+
         let dir = tempfile::tempdir().expect("tempdir");
         let log_file = dir.path().join("debug-telemetry.log");
         let hub = SensorHub::new(true);
@@ -1774,16 +1949,75 @@ mod tests {
             hub.debug_log_path().as_deref(),
             Some(log_file.to_string_lossy().as_ref())
         );
-        for i in 0..170 {
+        let total = MAX_DEBUG_LOG_LINES + 20;
+        for i in 0..total {
             hub.record_debug_line(format!("LINE {i}"));
         }
         let text = hub.debug_log_text();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), MAX_DEBUG_LOG_LINES);
-        assert!(lines.last().is_some_and(|l| l.contains("LINE 169")));
+        let last_expected = format!("LINE {}", total - 1);
+        assert!(lines.last().is_some_and(|l| l.contains(&last_expected)));
         let on_disk = fs::read_to_string(&log_file).expect("read log file");
         assert!(on_disk.contains("Veloway v"));
-        assert!(on_disk.contains("LINE 169"));
+        assert!(on_disk.contains(&last_expected));
+    }
+
+    #[test]
+    fn debug_log_rotates_on_session_start_and_size_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_file = dir.path().join("debug-telemetry.log");
+        let backup_file = dir.path().join("debug-telemetry.log.1");
+
+        let hub = SensorHub::new(true);
+        hub.set_debug_log_file(log_file.clone());
+        hub.record_debug_line("SESSION 1 LINE".to_string());
+        assert!(!backup_file.exists());
+
+        hub.set_debug_log_file(log_file.clone());
+        assert!(backup_file.exists());
+        let backup_text = fs::read_to_string(&backup_file).expect("read rotated backup");
+        assert!(backup_text.contains("SESSION 1 LINE"));
+
+        let oversized = vec![b'x'; (MAX_DEBUG_LOG_FILE_BYTES as usize) + 16];
+        fs::write(&log_file, oversized).expect("write oversized log");
+        hub.record_debug_line("POST ROTATION LINE".to_string());
+
+        let current_text = fs::read_to_string(&log_file).expect("read current log");
+        assert!(current_text.contains("POST ROTATION LINE"));
+        assert!(fs::metadata(&backup_file).expect("backup meta").len() >= MAX_DEBUG_LOG_FILE_BYTES);
+    }
+
+    #[test]
+    fn remote_debug_url_policy_allows_https_and_loopback_http_only() {
+        assert!(is_allowed_remote_debug_url(
+            "https://debug.veloway.app/v1/telemetry"
+        ));
+        assert!(is_allowed_remote_debug_url(
+            "http://127.0.0.1:8080/v1/telemetry"
+        ));
+        assert!(is_allowed_remote_debug_url(
+            "http://localhost:3000/v1/telemetry"
+        ));
+        assert!(is_allowed_remote_debug_url(
+            "http://[::1]:8080/v1/telemetry"
+        ));
+
+        assert!(!is_allowed_remote_debug_url(
+            "http://debug.veloway.app/v1/telemetry"
+        ));
+        assert!(!is_allowed_remote_debug_url(
+            "http://localhost.evil.com/v1/telemetry"
+        ));
+        assert!(!is_allowed_remote_debug_url(
+            "http://127.0.0.1.evil.com/v1/telemetry"
+        ));
+        assert!(!is_allowed_remote_debug_url(
+            "http://localhost@evil.com/v1/telemetry"
+        ));
+        assert!(!is_allowed_remote_debug_url("ftp://debug.veloway.app/log"));
+        assert!(!is_allowed_remote_debug_url(""));
+        assert!(!is_allowed_remote_debug_url("https://"));
     }
 
     #[test]
@@ -1899,5 +2133,59 @@ mod tests {
         assert!(lines[2]
             .as_str()
             .is_some_and(|s| s.contains("BLE RX 2AD2 cad=86.0 pwr=210")));
+    }
+
+    #[tokio::test]
+    async fn remote_debug_loop_logs_http_failure_locally_without_requeueing() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local listener");
+        let addr = listener.local_addr().expect("local addr");
+        let url = format!("http://{addr}/v1/telemetry");
+
+        let server_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept connection");
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        });
+
+        let hub = SensorHub::new(true);
+        hub.configure_remote_debug(true, url, "secret".to_string());
+        let shipper = hub.spawn_remote_debug_loop();
+
+        tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server timeout")
+            .expect("server join");
+
+        let mut saw_error = false;
+        for _ in 0..40 {
+            if hub
+                .debug_log_text()
+                .contains("REMOTE DEBUG ERROR status=500")
+            {
+                saw_error = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        shipper.abort();
+
+        assert!(saw_error);
+        let remaining_queue_len = hub
+            .inner
+            .remote_debug_queue
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        assert_eq!(remaining_queue_len, 0);
     }
 }
