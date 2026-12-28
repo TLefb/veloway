@@ -11,6 +11,7 @@ import {
   SettingsIcon,
   ShuffleIcon,
   StarIcon,
+  TrashIcon,
   TrophyIcon,
 } from "../components/Icons";
 import { SensorStatusBar } from "../components/SensorStatusBar";
@@ -34,13 +35,15 @@ interface HomeScreenProps {
   history: RideRecord[];
   sensors: SensorState;
   riderName: string;
+  weeklyGoalKm: number;
   loading: boolean;
-  onScanSensors: () => void;
+  onOpenSensors: () => void;
   onOpenCatalog: () => void;
   onOpenSettings: () => void;
   onSelectRoute: (route: RouteSummary) => void;
   onToggleFavorite: (route: RouteSummary) => void;
   onSelectHistory: (record: RideRecord) => void;
+  onDeleteHistory: (id: string) => Promise<void>;
 }
 
 type HomeFilter =
@@ -87,6 +90,38 @@ function getDayOfYear(date: Date): number {
   return Math.floor(diff / 86_400_000);
 }
 
+function toLocalDayKey(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function getMondayLocal(date: Date): Date {
+  const local = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+  const day = local.getDay();
+  const diffToMonday = day === 0 ? -6 : 1 - day;
+  local.setDate(local.getDate() + diffToMonday);
+  return local;
+}
+
+function getActivityLevel(distanceM: number): 0 | 1 | 2 | 3 | 4 {
+  if (distanceM <= 0) {
+    return 0;
+  }
+  const km = distanceM / 1000;
+  if (km < 10) {
+    return 1;
+  }
+  if (km < 25) {
+    return 2;
+  }
+  if (km < 40) {
+    return 3;
+  }
+  return 4;
+}
+
 function compareRoutes(a: RouteSummary, b: RouteSummary): number {
   if (a.favorite !== b.favorite) {
     return a.favorite ? -1 : 1;
@@ -106,18 +141,22 @@ export function HomeScreen({
   history,
   sensors,
   riderName,
+  weeklyGoalKm,
   loading,
-  onScanSensors,
+  onOpenSensors,
   onOpenCatalog,
   onOpenSettings,
   onSelectRoute,
   onToggleFavorite,
   onSelectHistory,
+  onDeleteHistory,
 }: HomeScreenProps) {
   const searchInputId = useId();
   const [filter, setFilter] = useState<HomeFilter>("tous");
   const [territory, setTerritory] = useState<TerritoryFilter>("all");
   const [searchQuery, setSearchQuery] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   const sortedRoutes = useMemo(
     () => [...routes].sort(compareRoutes),
@@ -225,6 +264,112 @@ export function HomeScreen({
     };
   }, [history]);
 
+  const weeklySummary = useMemo(() => {
+    const now = new Date();
+    const todayLocal = new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate()
+    );
+    const currentMonday = getMondayLocal(todayLocal);
+    const currentWeekKey = toLocalDayKey(currentMonday);
+
+    let weekDistanceM = 0;
+    let weekElevationM = 0;
+    const activeWeekKeys = new Set<string>();
+    const distanceByDay = new Map<string, number>();
+
+    for (const item of history) {
+      const parsed = new Date(item.startedAtIso);
+      if (Number.isNaN(parsed.getTime())) {
+        continue;
+      }
+      const dayKey = toLocalDayKey(parsed);
+      distanceByDay.set(dayKey, (distanceByDay.get(dayKey) ?? 0) + item.distanceM);
+
+      const weekKey = toLocalDayKey(getMondayLocal(parsed));
+      activeWeekKeys.add(weekKey);
+      if (weekKey === currentWeekKey) {
+        weekDistanceM += item.distanceM;
+        weekElevationM += item.elevationGainM;
+      }
+    }
+
+    let streakWeeks = 0;
+    const cursor = new Date(
+      currentMonday.getFullYear(),
+      currentMonday.getMonth(),
+      currentMonday.getDate()
+    );
+    if (!activeWeekKeys.has(toLocalDayKey(cursor))) {
+      cursor.setDate(cursor.getDate() - 7);
+    }
+    while (activeWeekKeys.has(toLocalDayKey(cursor))) {
+      streakWeeks += 1;
+      cursor.setDate(cursor.getDate() - 7);
+    }
+
+    const goalKm = Math.max(10, Math.round(weeklyGoalKm || 80));
+    const weekKm = weekDistanceM / 1000;
+    const rawPct = Math.round((weekKm / goalKm) * 100);
+    const barPct = Math.min(100, Math.max(0, rawPct));
+
+    const days28: {
+      key: string;
+      distanceM: number;
+      level: 0 | 1 | 2 | 3 | 4;
+      tooltip: string;
+      isToday: boolean;
+    }[] = [];
+
+    let activeDaysCount = 0;
+    for (let offset = 27; offset >= 0; offset -= 1) {
+      const d = new Date(
+        todayLocal.getFullYear(),
+        todayLocal.getMonth(),
+        todayLocal.getDate() - offset
+      );
+      const key = toLocalDayKey(d);
+      const distanceM = distanceByDay.get(key) ?? 0;
+      if (distanceM > 0) {
+        activeDaysCount += 1;
+      }
+      const label = d.toLocaleDateString("fr-FR", {
+        weekday: "short",
+        day: "numeric",
+        month: "short",
+      });
+      days28.push({
+        key,
+        distanceM,
+        level: getActivityLevel(distanceM),
+        tooltip: `${label} · ${formatDistanceKm(distanceM, 1)} km`,
+        isToday: offset === 0,
+      });
+    }
+
+    return {
+      weekDistanceM,
+      weekElevationM,
+      goalKm,
+      rawPct,
+      barPct,
+      streakWeeks,
+      days28,
+      activeDaysCount,
+    };
+  }, [history, weeklyGoalKm]);
+
+  const handleConfirmDeleteHistory = async (id: string) => {
+    setDeletingId(id);
+    try {
+      await onDeleteHistory(id);
+      setConfirmDeleteId(null);
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
   const hasActiveSubfilter =
     territory !== "all" || searchQuery.trim().length > 0 || filter !== "tous";
 
@@ -267,7 +412,7 @@ export function HomeScreen({
           <span className="brand-name">Veloway</span>
         </div>
 
-        <SensorStatusBar sensors={sensors} onScan={onScanSensors} />
+        <SensorStatusBar sensors={sensors} onOpenSensors={onOpenSensors} />
 
         <div className="top-bar-actions">
           <button
@@ -587,59 +732,183 @@ export function HomeScreen({
                     </dd>
                   </div>
                 </dl>
+
+                <div className="history-dashboard-extras">
+                  <div className="weekly-goal-panel">
+                    <div className="weekly-goal-header">
+                      <span className="weekly-goal-title">
+                        Objectif de la semaine
+                      </span>
+                      <div className="weekly-goal-meta tabular">
+                        <span className="weekly-goal-progress-text">
+                          {formatDistanceKm(weeklySummary.weekDistanceM, 1)} /{" "}
+                          {weeklySummary.goalKm} km
+                        </span>
+                        <span className="weekly-goal-pct">
+                          {weeklySummary.rawPct} %
+                        </span>
+                        <span className="weekly-goal-sep" aria-hidden="true">
+                          ·
+                        </span>
+                        <span className="weekly-goal-elev">
+                          +{formatElevation(weeklySummary.weekElevationM)}
+                        </span>
+                        <span className="tag-chip tag-chip--gold weekly-streak-chip">
+                          Série : {weeklySummary.streakWeeks} sem.
+                        </span>
+                      </div>
+                    </div>
+                    <div
+                      className="weekly-goal-track"
+                      role="progressbar"
+                      aria-label="Progression de l'objectif hebdomadaire"
+                      aria-valuenow={weeklySummary.rawPct}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                    >
+                      <div
+                        className={`weekly-goal-fill ${
+                          weeklySummary.rawPct >= 100
+                            ? "weekly-goal-fill--complete"
+                            : ""
+                        }`}
+                        style={{ width: `${weeklySummary.barPct}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="activity-grid-panel">
+                    <div className="activity-grid-header">
+                      <span className="activity-grid-title">
+                        Activité sur 28 jours
+                      </span>
+                      <span className="activity-grid-sub tabular">
+                        {weeklySummary.activeDaysCount} j actif
+                        {weeklySummary.activeDaysCount > 1 ? "s" : ""} / 28
+                      </span>
+                    </div>
+                    <div
+                      className="activity-grid-strip"
+                      role="list"
+                      aria-label="Activité quotidienne sur les 28 derniers jours"
+                    >
+                      {weeklySummary.days28.map((day) => (
+                        <div
+                          key={day.key}
+                          role="listitem"
+                          className={`activity-cell activity-cell--lvl-${day.level} ${
+                            day.isToday ? "activity-cell--today" : ""
+                          }`}
+                          title={day.tooltip}
+                          aria-label={day.tooltip}
+                        />
+                      ))}
+                    </div>
+                    <div className="activity-grid-foot">
+                      <span>Il y a 28 jours</span>
+                      <span>Aujourd'hui</span>
+                    </div>
+                  </div>
+                </div>
               </section>
 
               <ul className="history-list">
-                {history.map((record) => (
-                  <li key={record.id}>
-                    <button
-                      type="button"
-                      className="history-row"
-                      onClick={() => onSelectHistory(record)}
-                    >
-                      <div className="history-row-title-col">
-                        <span className="history-route-name">
-                          {record.routeName}
-                        </span>
-                        <span className="history-date">
-                          {formatDateFr(record.startedAtIso)}
-                        </span>
-                      </div>
-
-                      <div className="history-row-metrics">
-                        <span className="history-metric tabular">
-                          {formatDuration(record.durationSec)}
-                        </span>
-                        <span className="history-metric tabular">
-                          {formatDistanceKm(record.distanceM)} km
-                        </span>
-                        <span className="history-metric tabular">
-                          {formatSpeed(record.avgSpeedKmh)} km/h
-                        </span>
-                        <span className="history-metric tabular">
-                          {Math.round(record.avgPowerW)} W
-                        </span>
-                        <span className="history-metric tabular">
-                          {record.avgHrBpm !== null
-                            ? `${Math.round(record.avgHrBpm)} bpm`
-                            : "--"}
-                        </span>
-                      </div>
-
-                      <div className="history-row-badges">
-                        {record.workoutName && (
-                          <span className="tag-chip">{record.workoutName}</span>
-                        )}
-                        {record.isPersonalBest && (
-                          <span className="tag-chip tag-chip--gold">
-                            <TrophyIcon size={14} />
-                            Record
+                {history.map((record) => {
+                  const isConfirmingDelete = confirmDeleteId === record.id;
+                  const isDeleting = deletingId === record.id;
+                  return (
+                    <li key={record.id} className="history-row">
+                      <button
+                        type="button"
+                        className="history-row-main"
+                        onClick={() => onSelectHistory(record)}
+                      >
+                        <div className="history-row-title-col">
+                          <span className="history-route-name">
+                            {record.routeName}
                           </span>
+                          <span className="history-date">
+                            {formatDateFr(record.startedAtIso)}
+                          </span>
+                        </div>
+
+                        <div className="history-row-metrics">
+                          <span className="history-metric tabular">
+                            {formatDuration(record.durationSec)}
+                          </span>
+                          <span className="history-metric tabular">
+                            {formatDistanceKm(record.distanceM)} km
+                          </span>
+                          <span className="history-metric tabular">
+                            {formatSpeed(record.avgSpeedKmh)} km/h
+                          </span>
+                          <span className="history-metric tabular">
+                            {Math.round(record.avgPowerW)} W
+                          </span>
+                          <span className="history-metric tabular">
+                            {record.avgHrBpm !== null
+                              ? `${Math.round(record.avgHrBpm)} bpm`
+                              : "--"}
+                          </span>
+                        </div>
+
+                        <div className="history-row-badges">
+                          {record.workoutName && (
+                            <span className="tag-chip">{record.workoutName}</span>
+                          )}
+                          {record.isPersonalBest && (
+                            <span className="tag-chip tag-chip--gold">
+                              <TrophyIcon size={14} />
+                              Record
+                            </span>
+                          )}
+                        </div>
+                      </button>
+
+                      <div className="history-row-actions">
+                        {isConfirmingDelete ? (
+                          <div className="delete-confirm-inline">
+                            <button
+                              type="button"
+                              className="btn btn--danger btn--compact"
+                              disabled={isDeleting}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                void handleConfirmDeleteHistory(record.id);
+                              }}
+                            >
+                              {isDeleting ? "Suppression…" : "Supprimer ?"}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn--ghost btn--compact"
+                              disabled={isDeleting}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                setConfirmDeleteId(null);
+                              }}
+                            >
+                              Annuler
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            className="icon-btn history-delete-btn"
+                            aria-label={`Supprimer la sortie ${record.routeName}`}
+                            title="Supprimer cette sortie"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              setConfirmDeleteId(record.id);
+                            }}
+                          >
+                            <TrashIcon size={16} />
+                          </button>
                         )}
                       </div>
-                    </button>
-                  </li>
-                ))}
+                    </li>
+                  );
+                })}
               </ul>
             </div>
           )

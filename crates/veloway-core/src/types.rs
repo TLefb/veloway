@@ -16,6 +16,10 @@ fn default_auto_pause() -> bool {
     true
 }
 
+fn default_weekly_goal_km() -> f64 {
+    80.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserProfile {
@@ -33,6 +37,8 @@ pub struct UserProfile {
     pub ftp_watts: u16,
     #[serde(default = "default_auto_pause")]
     pub auto_pause: bool,
+    #[serde(default = "default_weekly_goal_km")]
+    pub weekly_goal_km: f64,
 }
 
 impl Default for UserProfile {
@@ -50,11 +56,12 @@ impl Default for UserProfile {
             routes_dir: String::new(),
             ftp_watts: default_ftp_watts(),
             auto_pause: default_auto_pause(),
+            weekly_goal_km: default_weekly_goal_km(),
         }
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SensorState {
     pub trainer_connected: bool,
@@ -64,6 +71,14 @@ pub struct SensorState {
     pub scanning: bool,
     pub simulator_active: bool,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub live_power_w: f64,
+    #[serde(default)]
+    pub live_cadence_rpm: f64,
+    #[serde(default)]
+    pub live_hr_bpm: Option<u16>,
+    #[serde(default)]
+    pub last_trainer_command: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,6 +270,10 @@ pub struct RideTelemetry {
     pub auto_paused: bool,
     #[serde(default)]
     pub workout: Option<ActiveWorkoutState>,
+    #[serde(default)]
+    pub vam_mph: Option<f64>,
+    #[serde(default)]
+    pub remaining_elevation_gain_m: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

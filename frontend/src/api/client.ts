@@ -129,6 +129,15 @@ export const velowayApi = {
     });
   },
 
+  testTrainerResistance(): Promise<SensorState> {
+    if (isTauriRuntime()) {
+      return invoke<SensorState>("test_trainer_resistance");
+    }
+    return httpJson<SensorState>("/api/sensors/test-resistance", {
+      method: "POST",
+    });
+  },
+
   setSimulatorInput(input: SimulatorInput): Promise<void> {
     if (isTauriRuntime()) {
       return invoke<void>("set_simulator_input", {
@@ -288,6 +297,15 @@ export const velowayApi = {
       return invoke<RideRecord[]>("list_history");
     }
     return httpJson<RideRecord[]>("/api/history");
+  },
+
+  deleteHistoryEntry(id: string): Promise<RideRecord[]> {
+    if (isTauriRuntime()) {
+      return invoke<RideRecord[]>("delete_history_entry", { id });
+    }
+    return httpJson<RideRecord[]>(`/api/history/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
   },
 
   async exportRide(

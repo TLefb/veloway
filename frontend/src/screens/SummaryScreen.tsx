@@ -49,6 +49,10 @@ export function SummaryScreen({
   );
   const kilojoules = Math.round(record.kilojoules ?? 0);
   const avgCadenceRpm = Math.round(record.avgCadenceRpm ?? 0);
+  const avgVamMph =
+    record.elevationGainM >= 50 && record.durationSec >= 60
+      ? Math.round(record.elevationGainM / (record.durationSec / 3600))
+      : null;
 
   const handleExport = async (format: "gpx" | "tcx") => {
     setExportingFormat(format);
@@ -125,6 +129,7 @@ export function SummaryScreen({
                 : "--"}
               <span className="summary-stat-sub">
                 D+ {formatElevation(record.elevationGainM)}
+                {avgVamMph !== null ? ` · VAM ${avgVamMph} m/h` : ""}
               </span>
             </dd>
           </div>

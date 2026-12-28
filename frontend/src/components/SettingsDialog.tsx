@@ -25,6 +25,7 @@ export function SettingsDialog({
   const bikeWeightId = useId();
   const maxHrId = useId();
   const ftpId = useId();
+  const weeklyGoalId = useId();
   const slopeId = useId();
   const autoPauseId = useId();
   const simToggleId = useId();
@@ -33,6 +34,7 @@ export function SettingsDialog({
     ...source,
     ftpWatts: source.ftpWatts ?? 200,
     autoPause: source.autoPause ?? true,
+    weeklyGoalKm: source.weeklyGoalKm ?? 80,
   });
 
   const [draft, setDraft] = useState<UserProfile>(() => normalizeDraft(profile));
@@ -180,6 +182,28 @@ export function SettingsDialog({
                 />
                 <span className="form-field-hint">
                   Puissance seuil pour calibrer les séances ERG.
+                </span>
+              </div>
+
+              <div className="form-field form-field--full">
+                <label htmlFor={weeklyGoalId}>Objectif hebdomadaire (km)</label>
+                <input
+                  id={weeklyGoalId}
+                  type="number"
+                  min={10}
+                  max={500}
+                  step={5}
+                  value={draft.weeklyGoalKm}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      weeklyGoalKm: Number(e.target.value),
+                    })
+                  }
+                  required
+                />
+                <span className="form-field-hint">
+                  Distance visée chaque semaine dans votre tableau de bord personnel.
                 </span>
               </div>
 

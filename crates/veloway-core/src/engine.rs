@@ -28,6 +28,53 @@ const POWER_WINDOW_SEC: f64 = 3.0;
 const NP_WINDOW_SAMPLES: usize = 30;
 const CHECKPOINT_MIN_DIST_M: f64 = 300.0;
 const FULL_RIDE_PB_START_LIMIT_M: f64 = 100.0;
+const VAM_EMA_ALPHA: f64 = 0.25;
+const VAM_CLIMB_START_GRADE_PCT: f64 = 2.5;
+const VAM_CLIMB_CLEAR_GRADE_PCT: f64 = 1.5;
+const VAM_MIN_SPEED_MPS: f64 = 0.8;
+const VAM_MAX_MPH: f64 = 3000.0;
+
+fn compute_remaining_gain_by_point(points: &[RoutePoint]) -> Vec<f64> {
+    if points.is_empty() {
+        return Vec::new();
+    }
+    let mut suffix = vec![0.0; points.len()];
+    let mut acc = 0.0;
+    for (slot, pair) in suffix.iter_mut().rev().skip(1).zip(points.windows(2).rev()) {
+        acc += (pair[1].alt_m - pair[0].alt_m).max(0.0);
+        *slot = acc;
+    }
+    suffix
+}
+
+fn remaining_gain_at_points(points: &[RoutePoint], suffix: &[f64], dist_m: f64) -> f64 {
+    if points.is_empty() || suffix.len() != points.len() {
+        return 0.0;
+    }
+    if points.len() == 1 {
+        return suffix[0].max(0.0);
+    }
+    let min_d = points[0].dist_m;
+    let max_d = points[points.len() - 1].dist_m;
+    if dist_m >= max_d {
+        return 0.0;
+    }
+    let clamped_d = dist_m.clamp(min_d, max_d);
+    let upper = points.partition_point(|p| p.dist_m <= clamped_d);
+    let i1 = upper.clamp(1, points.len() - 1);
+    let i0 = i1 - 1;
+    let d0 = points[i0].dist_m;
+    let d1 = points[i1].dist_m;
+    let span = d1 - d0;
+    let t = if span > 1e-6 {
+        ((clamped_d - d0) / span).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let g0 = suffix[i0];
+    let g1 = suffix[i1];
+    (g0 + (g1 - g0) * t).max(0.0)
+}
 
 fn compute_upcoming_grade_pct(route: &RouteManifest, distance_m: f64) -> f64 {
     let near_d = (distance_m + 40.0).min(route.distance_m);
@@ -55,6 +102,8 @@ pub struct RideEngine {
     slope_limiter: SlopeRateLimiter,
     state: RideState,
     active_route: Option<RouteManifest>,
+    remaining_gain_by_point: Vec<f64>,
+    smoothed_vam_mph: Option<f64>,
     ghost: GhostTracker,
     previous_best: Option<RideRecord>,
     workout: Option<WorkoutRunner>,
@@ -106,6 +155,8 @@ impl RideEngine {
             slope_limiter,
             state: RideState::Idle,
             active_route: None,
+            remaining_gain_by_point: Vec::new(),
+            smoothed_vam_mph: None,
             ghost: GhostTracker::default(),
             previous_best: None,
             workout: None,
@@ -164,6 +215,13 @@ impl RideEngine {
 
     pub fn telemetry(&self) -> RideTelemetry {
         self.last_telemetry.clone()
+    }
+
+    fn remaining_gain_at(&self, dist_m: f64) -> f64 {
+        let Some(ref route) = self.active_route else {
+            return 0.0;
+        };
+        remaining_gain_at_points(&route.points, &self.remaining_gain_by_point, dist_m)
     }
 
     pub fn active_route_context(&self) -> Option<(String, VisualMode, f64, Vec<RoutePoint>)> {
@@ -262,6 +320,8 @@ impl RideEngine {
 
         self.slope_limiter.reset();
         self.state = RideState::Running;
+        self.remaining_gain_by_point = compute_remaining_gain_by_point(&route.points);
+        self.smoothed_vam_mph = None;
         self.previous_best = previous_best;
         self.ghost = ghost;
         self.workout_force_erg_send = workout.is_some();
@@ -298,6 +358,8 @@ impl RideEngine {
         self.max_hr_bpm = None;
 
         let remaining_m = (route.distance_m - start_dist).max(0.0);
+        let remaining_elevation_gain_m =
+            remaining_gain_at_points(&route.points, &self.remaining_gain_by_point, start_dist);
         let progress_pct = if route.distance_m > 0.0 {
             ((start_dist / route.distance_m) * 100.0).clamp(0.0, 100.0)
         } else {
@@ -340,6 +402,8 @@ impl RideEngine {
             kilojoules: 0.0,
             auto_paused: false,
             workout: workout_snapshot,
+            vam_mph: None,
+            remaining_elevation_gain_m,
         };
 
         self.active_route = Some(route);
@@ -386,10 +450,12 @@ impl RideEngine {
         self.state = RideState::Paused;
         self.auto_paused = false;
         self.idle_zero_sec = 0.0;
+        self.smoothed_vam_mph = None;
         self.video_playback_rate = 0.0;
         self.last_telemetry.state = RideState::Paused;
         self.last_telemetry.auto_paused = false;
         self.last_telemetry.video_playback_rate = 0.0;
+        self.last_telemetry.vam_mph = None;
         Ok(self.last_telemetry.clone())
     }
 
@@ -445,6 +511,7 @@ impl RideEngine {
                 if self.idle_zero_sec >= AUTO_PAUSE_DELAY_SEC {
                     self.auto_paused = true;
                     self.speed_mps = 0.0;
+                    self.smoothed_vam_mph = None;
                     self.video_playback_rate = 0.0;
                     self.last_telemetry.speed_kmh = 0.0;
                     self.last_telemetry.power_w = reading.power_w.max(0.0);
@@ -456,6 +523,7 @@ impl RideEngine {
                     self.last_telemetry.video_playback_rate = 0.0;
                     self.last_telemetry.auto_paused = true;
                     self.last_telemetry.eta_sec = None;
+                    self.last_telemetry.vam_mph = None;
                     if !was_auto_paused {
                         self.sent_grade_pct = 0.0;
                         self.last_telemetry.sent_grade_pct = 0.0;
@@ -636,6 +704,23 @@ impl RideEngine {
             self.resolve_panoramas(&route, self.distance_m, sampled.as_ref());
 
         let remaining_m = (route.distance_m - self.distance_m).max(0.0);
+        let remaining_elevation_gain_m = self.remaining_gain_at(self.distance_m);
+        if grade_pct >= VAM_CLIMB_START_GRADE_PCT && self.speed_mps >= VAM_MIN_SPEED_MPS {
+            let instant_vam =
+                (self.speed_mps * (grade_pct / 100.0) * 3600.0).clamp(0.0, VAM_MAX_MPH);
+            let smoothed = match self.smoothed_vam_mph {
+                Some(prev) => prev + VAM_EMA_ALPHA * (instant_vam - prev),
+                None => instant_vam,
+            };
+            self.smoothed_vam_mph = Some(smoothed);
+        } else if grade_pct < VAM_CLIMB_CLEAR_GRADE_PCT || self.speed_mps < VAM_MIN_SPEED_MPS {
+            self.smoothed_vam_mph = None;
+        } else if let Some(prev) = self.smoothed_vam_mph {
+            let instant_vam =
+                (self.speed_mps * (grade_pct / 100.0) * 3600.0).clamp(0.0, VAM_MAX_MPH);
+            self.smoothed_vam_mph = Some(prev + VAM_EMA_ALPHA * (instant_vam - prev));
+        }
+        let vam_mph = self.smoothed_vam_mph.map(f64::round);
         let progress_pct = if route.distance_m > 0.0 {
             ((self.distance_m / route.distance_m) * 100.0).clamp(0.0, 100.0)
         } else {
@@ -716,6 +801,8 @@ impl RideEngine {
             kilojoules: self.kilojoules,
             auto_paused: self.auto_paused,
             workout: workout_snapshot,
+            vam_mph,
+            remaining_elevation_gain_m,
         };
 
         self.last_telemetry = telemetry.clone();
@@ -824,6 +911,8 @@ impl RideEngine {
 
         self.storage.append_ride(record.clone())?;
         self.state = RideState::Idle;
+        self.remaining_gain_by_point.clear();
+        self.smoothed_vam_mph = None;
         self.auto_paused = false;
         self.idle_zero_sec = 0.0;
         self.video_playback_rate = 0.0;
@@ -831,6 +920,7 @@ impl RideEngine {
         self.last_telemetry.auto_paused = false;
         self.last_telemetry.video_playback_rate = 0.0;
         self.last_telemetry.workout = None;
+        self.last_telemetry.vam_mph = None;
 
         Ok(record)
     }
@@ -1092,5 +1182,83 @@ mod tests {
         assert!(checkpoints
             .get("alpe-dhuez-21-virages")
             .is_some_and(|&d| d > 1500.0));
+    }
+
+    #[test]
+    fn steep_climb_populates_vam_and_remaining_gain_decreases_to_zero() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Storage::new(dir.path().to_path_buf());
+        let library = RouteLibrary::new(storage.routes_dir());
+
+        let points: Vec<RoutePoint> = (0..=10)
+            .map(|i| {
+                let dist_m = f64::from(i) * 50.0;
+                let alt_m = 500.0 + f64::from(i) * 4.0;
+                RoutePoint {
+                    dist_m,
+                    lat: 45.0 + f64::from(i) * 0.0004,
+                    lon: 6.0,
+                    alt_m,
+                    grade_pct: 8.0,
+                    bearing_deg: 0.0,
+                    video_sec: None,
+                    pano_url: None,
+                }
+            })
+            .collect();
+
+        let manifest = RouteManifest {
+            id: "steep-vam-climb".to_string(),
+            name: "Steep VAM Climb".to_string(),
+            region: "Isère".to_string(),
+            country: "France".to_string(),
+            visual_mode: VisualMode::StreetView,
+            distance_m: 500.0,
+            elevation_gain_m: 40.0,
+            max_grade_pct: 8.0,
+            avg_grade_pct: 8.0,
+            difficulty: crate::types::Difficulty::Montagne,
+            video_file: None,
+            video_url: None,
+            thumbnail_file: None,
+            thumbnail_url: None,
+            points,
+        };
+        library.save_manifest(&manifest).expect("save climb");
+
+        let mut engine = RideEngine::new(storage, library).expect("engine");
+        let started = engine
+            .start_ride("steep-vam-climb", GhostConfig::None)
+            .expect("start climb");
+        assert_eq!(started.vam_mph, None);
+        assert!((started.remaining_elevation_gain_m - 40.0).abs() < 1e-6);
+
+        let climbing = SensorReading {
+            power_w: 320.0,
+            cadence_rpm: 86.0,
+            heart_rate_bpm: Some(162),
+            trainer_speed_kmh: 0.0,
+        };
+
+        let mut prev_remaining = started.remaining_elevation_gain_m;
+        let mut saw_vam = false;
+        for _ in 0..300 {
+            let (tel, _) = engine.tick(0.5, &climbing);
+            assert!(tel.remaining_elevation_gain_m <= prev_remaining + 1e-6);
+            prev_remaining = tel.remaining_elevation_gain_m;
+            if let Some(vam) = tel.vam_mph {
+                if vam > 400.0 {
+                    saw_vam = true;
+                }
+            }
+            if tel.state == RideState::Finished {
+                break;
+            }
+        }
+
+        let final_tel = engine.telemetry();
+        assert!(saw_vam);
+        assert_eq!(final_tel.state, RideState::Finished);
+        assert!(final_tel.remaining_elevation_gain_m.abs() < 1e-6);
     }
 }

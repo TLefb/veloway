@@ -146,6 +146,7 @@ try {
   await page.screenshot({ path: path.join(screenshotDir, "02-settings-dialog.png") });
   await page.locator("dialog[open]").getByLabel(/Prénom/i).fill("Papa");
   await page.locator("dialog[open]").getByLabel(/FTP/i).fill("220");
+  await page.locator("dialog[open]").getByLabel(/Objectif hebdomadaire/i).fill("100");
   await page
     .locator("dialog[open]")
     .getByRole("button", { name: /Enregistrer les réglages/i })
@@ -154,6 +155,23 @@ try {
   const savedProfile = await fetch(`${baseUrl}/api/profile`).then((r) => r.json());
   assert.equal(savedProfile.riderName, "Papa", "Profile changes must persist");
   assert.equal(savedProfile.ftpWatts, 220, "FTP watts must persist");
+  assert.equal(savedProfile.weeklyGoalKm, 100, "Weekly goal km must persist");
+
+  await page.getByRole("button", { name: /Ouvrir les capteurs Bluetooth/i }).first().click();
+  await page.waitForSelector("dialog[open]");
+  await page.waitForTimeout(300);
+  await page.locator("dialog[open]").getByRole("button", { name: /Tester la résistance/i }).click();
+  await page.waitForTimeout(350);
+  const sensorState = await fetch(`${baseUrl}/api/sensors`).then((r) => r.json());
+  assert.equal(
+    sensorState.lastTrainerCommand,
+    "Sim +6.0 %",
+    `Expected resistance test command Sim +6.0 %, got ${sensorState.lastTrainerCommand}`
+  );
+  await page.screenshot({ path: path.join(screenshotDir, "16-sensor-dialog.png") });
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(200);
+  console.log(`SENSOR_DIAGNOSTICS_OK: cmd=${sensorState.lastTrainerCommand}, livePower=${sensorState.livePowerW}W`);
 
   await page.getByRole("button", { name: /Ajouter des parcours/i }).click();
   await page.waitForSelector("dialog[open]");
@@ -549,7 +567,18 @@ try {
   await page.getByRole("button", { name: /^Historique/i }).click();
   await page.waitForTimeout(300);
   await page.screenshot({ path: path.join(screenshotDir, "15-history-dashboard.png") });
-  console.log(`CHECKPOINT_AND_DASHBOARD_OK: resume=${(valdromeRoute.resumeDistanceM / 1000).toFixed(2)}km`);
+  const beforeDeleteCount = (await fetch(`${baseUrl}/api/history`).then((r) => r.json())).length;
+  await page.locator(".history-delete-btn").first().click();
+  await page.waitForTimeout(150);
+  await page.getByRole("button", { name: /Supprimer \?/i }).first().click();
+  await page.waitForTimeout(300);
+  const afterDeleteCount = (await fetch(`${baseUrl}/api/history`).then((r) => r.json())).length;
+  assert.equal(
+    afterDeleteCount,
+    beforeDeleteCount - 1,
+    `Expected history count to decrement (${beforeDeleteCount} -> ${afterDeleteCount})`
+  );
+  console.log(`CHECKPOINT_AND_DASHBOARD_OK: resume=${(valdromeRoute.resumeDistanceM / 1000).toFixed(2)}km, history=${beforeDeleteCount}->${afterDeleteCount}`);
 
   assert.equal(pageErrors.length, 0, `Page errors: ${pageErrors.join("; ")}`);
   const realConsoleErrors = consoleErrors.filter(

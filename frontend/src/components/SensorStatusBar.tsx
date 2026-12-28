@@ -3,10 +3,13 @@ import { BikeIcon, BluetoothIcon, HeartIcon } from "./Icons";
 
 interface SensorStatusBarProps {
   sensors: SensorState;
-  onScan: () => void;
+  onOpenSensors: () => void;
 }
 
-export function SensorStatusBar({ sensors, onScan }: SensorStatusBarProps) {
+export function SensorStatusBar({
+  sensors,
+  onOpenSensors,
+}: SensorStatusBarProps) {
   const trainerLabel = sensors.simulatorActive
     ? "Simulateur"
     : sensors.trainerName ?? "Tacx Flux 2";
@@ -33,30 +36,28 @@ export function SensorStatusBar({ sensors, onScan }: SensorStatusBarProps) {
 
   return (
     <div className="sensor-bar" aria-label="État des capteurs">
-      <div className={`sensor-pill ${trainerStateClass}`}>
-        <span className="sensor-dot" aria-hidden="true" />
-        <BikeIcon size={16} />
-        <span className="sensor-pill-label">{trainerLabel}</span>
-      </div>
+      <button
+        type="button"
+        className="sensor-bar-trigger"
+        onClick={onOpenSensors}
+        aria-label="Ouvrir les capteurs Bluetooth"
+      >
+        <span className={`sensor-pill ${trainerStateClass}`}>
+          <span className="sensor-dot" aria-hidden="true" />
+          <BikeIcon size={16} />
+          <span className="sensor-pill-label">{trainerLabel}</span>
+        </span>
 
-      <div className={`sensor-pill ${hrStateClass}`}>
-        <span className="sensor-dot" aria-hidden="true" />
-        <HeartIcon size={15} />
-        <span className="sensor-pill-label">{hrLabel}</span>
-      </div>
+        <span className={`sensor-pill ${hrStateClass}`}>
+          <span className="sensor-dot" aria-hidden="true" />
+          <HeartIcon size={15} />
+          <span className="sensor-pill-label">{hrLabel}</span>
+        </span>
 
-      {!sensors.simulatorActive && (
-        <button
-          type="button"
-          className="btn btn--ghost btn--compact sensor-scan-btn"
-          onClick={onScan}
-          disabled={sensors.scanning}
-          aria-label="Rechercher les capteurs Bluetooth"
-        >
+        <span className="sensor-bar-chevron" aria-hidden="true">
           <BluetoothIcon size={15} />
-          <span>{sensors.scanning ? "Recherche…" : "Reconnecter"}</span>
-        </button>
-      )}
+        </span>
+      </button>
     </div>
   );
 }
