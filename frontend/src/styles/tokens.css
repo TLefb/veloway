@@ -1,0 +1,46 @@
+:root {
+  --bg-canvas: #14171a;
+  --bg-surface: #1d2227;
+  --bg-surface-hover: #242b32;
+  --bg-elevated: #22282f;
+  --bg-scrim: rgba(20, 23, 26, 0.8);
+  --bg-scrim-strong: rgba(20, 23, 26, 0.9);
+  --border-hairline: #2b323a;
+  --border-strong: #3c4652;
+
+  --ink-primary: #f3f5f7;
+  --ink-muted: #9aa5b1;
+  --ink-on-accent: #14171a;
+
+  --accent-gold: #e8b923;
+  --accent-gold-hover: #f2c94c;
+  --accent-gold-subtle: rgba(232, 185, 35, 0.14);
+
+  --slope-flat: #4da37a;
+  --slope-moderate: #e8b923;
+  --slope-steep: #e57a2e;
+  --slope-extreme: #d9423e;
+
+  --hr-z1: #7a8b99;
+  --hr-z2: #4da37a;
+  --hr-z3: #e8b923;
+  --hr-z4: #e57a2e;
+  --hr-z5: #d9423e;
+
+  --font-sans: "Barlow", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-display: "Barlow Condensed", "Barlow", system-ui, -apple-system, sans-serif;
+
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-pill: 999px;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+}

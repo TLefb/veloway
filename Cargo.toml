@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/veloway-core",
+    "crates/veloway-cli",
+]
+exclude = [
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Thibault Lefebvre"]
+repository = "https://github.com/TLefb/veloway"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"

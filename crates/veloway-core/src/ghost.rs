@@ -1,0 +1,288 @@
+use crate::physics::CyclingPhysics;
+use crate::route::sample_at_distance;
+use crate::types::{GhostConfig, RideRecord, RideSample, RoutePoint};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct GhostStatus {
+    pub ghost_distance_m: Option<f64>,
+    pub ghost_delta_sec: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+enum GhostModeState {
+    Disabled,
+    PersonalBest {
+        samples: Vec<RideSample>,
+    },
+    Pacer {
+        target_watts: f64,
+        distance_m: f64,
+        speed_mps: f64,
+        timeline: Vec<(f64, f64)>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct GhostTracker {
+    mode: GhostModeState,
+}
+
+impl Default for GhostTracker {
+    fn default() -> Self {
+        Self {
+            mode: GhostModeState::Disabled,
+        }
+    }
+}
+
+impl GhostTracker {
+    pub fn new(config: GhostConfig, personal_best: Option<&RideRecord>) -> Self {
+        match config {
+            GhostConfig::None => Self {
+                mode: GhostModeState::Disabled,
+            },
+            GhostConfig::PersonalBest => match personal_best {
+                Some(record) if !record.samples.is_empty() => Self {
+                    mode: GhostModeState::PersonalBest {
+                        samples: record.samples.clone(),
+                    },
+                },
+                _ => Self {
+                    mode: GhostModeState::Disabled,
+                },
+            },
+            GhostConfig::Pacer { target_watts } => Self {
+                mode: GhostModeState::Pacer {
+                    target_watts: target_watts.clamp(50.0, 600.0),
+                    distance_m: 0.0,
+                    speed_mps: 0.0,
+                    timeline: vec![(0.0, 0.0)],
+                },
+            },
+        }
+    }
+
+    pub fn step(
+        &mut self,
+        dt_sec: f64,
+        rider_elapsed_sec: f64,
+        rider_distance_m: f64,
+        points: &[RoutePoint],
+        physics: &CyclingPhysics,
+    ) -> GhostStatus {
+        let route_total_m = points.last().map(|p| p.dist_m).unwrap_or(0.0);
+
+        match &mut self.mode {
+            GhostModeState::Disabled => GhostStatus::default(),
+            GhostModeState::PersonalBest { samples } => {
+                let ghost_dist = interpolate_distance_at_time(samples, rider_elapsed_sec);
+                let ghost_time_at_rider_dist =
+                    interpolate_time_at_distance(samples, rider_distance_m);
+                let delta = ghost_time_at_rider_dist.map(|gt| rider_elapsed_sec - gt);
+                GhostStatus {
+                    ghost_distance_m: Some(ghost_dist.min(route_total_m)),
+                    ghost_delta_sec: delta,
+                }
+            }
+            GhostModeState::Pacer {
+                target_watts,
+                distance_m,
+                speed_mps,
+                timeline,
+            } => {
+                let grade = sample_at_distance(points, *distance_m)
+                    .map(|s| s.grade_pct)
+                    .unwrap_or(0.0);
+                *speed_mps = physics.step_speed_mps(*speed_mps, *target_watts, grade, dt_sec);
+                *distance_m = (*distance_m + *speed_mps * dt_sec).min(route_total_m);
+
+                let should_push = timeline
+                    .last()
+                    .is_none_or(|(last_t, _)| (rider_elapsed_sec - *last_t) >= 0.5);
+                if should_push {
+                    timeline.push((rider_elapsed_sec, *distance_m));
+                }
+
+                let delta = if rider_distance_m <= *distance_m {
+                    interpolate_pair_time_at_distance(timeline, rider_distance_m)
+                        .map(|pacer_t| rider_elapsed_sec - pacer_t)
+                } else {
+                    let ref_speed = speed_mps.max(1.5);
+                    Some((*distance_m - rider_distance_m) / ref_speed)
+                };
+
+                GhostStatus {
+                    ghost_distance_m: Some(*distance_m),
+                    ghost_delta_sec: delta,
+                }
+            }
+        }
+    }
+}
+
+fn interpolate_distance_at_time(samples: &[RideSample], elapsed_sec: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    if elapsed_sec <= samples[0].elapsed_sec {
+        return samples[0].distance_m;
+    }
+    let last = &samples[samples.len() - 1];
+    if elapsed_sec >= last.elapsed_sec {
+        return last.distance_m;
+    }
+    let idx = samples
+        .partition_point(|s| s.elapsed_sec <= elapsed_sec)
+        .clamp(1, samples.len() - 1);
+    let s0 = &samples[idx - 1];
+    let s1 = &samples[idx];
+    let dt = s1.elapsed_sec - s0.elapsed_sec;
+    if dt <= 1e-6 {
+        s0.distance_m
+    } else {
+        let t = (elapsed_sec - s0.elapsed_sec) / dt;
+        s0.distance_m + (s1.distance_m - s0.distance_m) * t
+    }
+}
+
+fn interpolate_time_at_distance(samples: &[RideSample], dist_m: f64) -> Option<f64> {
+    if samples.is_empty() {
+        return None;
+    }
+    if dist_m <= samples[0].distance_m {
+        return Some(samples[0].elapsed_sec);
+    }
+    let last = &samples[samples.len() - 1];
+    if dist_m >= last.distance_m {
+        return Some(last.elapsed_sec);
+    }
+    let idx = samples
+        .partition_point(|s| s.distance_m <= dist_m)
+        .clamp(1, samples.len() - 1);
+    let s0 = &samples[idx - 1];
+    let s1 = &samples[idx];
+    let dd = s1.distance_m - s0.distance_m;
+    if dd <= 1e-6 {
+        Some(s0.elapsed_sec)
+    } else {
+        let t = (dist_m - s0.distance_m) / dd;
+        Some(s0.elapsed_sec + (s1.elapsed_sec - s0.elapsed_sec) * t)
+    }
+}
+
+fn interpolate_pair_time_at_distance(timeline: &[(f64, f64)], dist_m: f64) -> Option<f64> {
+    if timeline.is_empty() {
+        return None;
+    }
+    if dist_m <= timeline[0].1 {
+        return Some(timeline[0].0);
+    }
+    let last = timeline[timeline.len() - 1];
+    if dist_m >= last.1 {
+        return Some(last.0);
+    }
+    let idx = timeline
+        .partition_point(|&(_, d)| d <= dist_m)
+        .clamp(1, timeline.len() - 1);
+    let (t0, d0) = timeline[idx - 1];
+    let (t1, d1) = timeline[idx];
+    let dd = d1 - d0;
+    if dd <= 1e-6 {
+        Some(t0)
+    } else {
+        let frac = (dist_m - d0) / dd;
+        Some(t0 + (t1 - t0) * frac)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flat_route(len_m: f64) -> Vec<RoutePoint> {
+        vec![
+            RoutePoint {
+                dist_m: 0.0,
+                lat: 45.0,
+                lon: 6.0,
+                alt_m: 100.0,
+                grade_pct: 0.0,
+                bearing_deg: 0.0,
+                video_sec: None,
+                pano_url: None,
+            },
+            RoutePoint {
+                dist_m: len_m,
+                lat: 45.01,
+                lon: 6.0,
+                alt_m: 100.0,
+                grade_pct: 0.0,
+                bearing_deg: 0.0,
+                video_sec: None,
+                pano_url: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn personal_best_ghost_computes_negative_delta_when_ahead() {
+        let pb = RideRecord {
+            id: "r1".to_string(),
+            route_id: "test".to_string(),
+            route_name: "Test".to_string(),
+            started_at_iso: "2026-01-01T00:00:00Z".to_string(),
+            duration_sec: 100.0,
+            distance_m: 1000.0,
+            elevation_gain_m: 0.0,
+            avg_speed_kmh: 36.0,
+            avg_power_w: 200.0,
+            max_power_w: 220.0,
+            avg_hr_bpm: None,
+            max_hr_bpm: None,
+            is_personal_best: true,
+            previous_best_sec: None,
+            samples: (0..=100)
+                .map(|s| RideSample {
+                    elapsed_sec: s as f64,
+                    distance_m: (s as f64) * 10.0,
+                    speed_kmh: 36.0,
+                    power_w: 200.0,
+                    cadence_rpm: 85.0,
+                    heart_rate_bpm: None,
+                    grade_pct: 0.0,
+                    altitude_m: 100.0,
+                })
+                .collect(),
+        };
+
+        let route = flat_route(1000.0);
+        let physics = CyclingPhysics::default();
+        let mut tracker = GhostTracker::new(GhostConfig::PersonalBest, Some(&pb));
+
+        let status = tracker.step(0.1, 40.0, 450.0, &route, &physics);
+        assert_eq!(status.ghost_distance_m, Some(400.0));
+        assert!((status.ghost_delta_sec.expect("delta") - (-5.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pacer_ghost_advances_with_cycling_physics() {
+        let route = flat_route(5000.0);
+        let physics = CyclingPhysics::default();
+        let mut tracker = GhostTracker::new(
+            GhostConfig::Pacer {
+                target_watts: 220.0,
+            },
+            None,
+        );
+
+        let mut last = GhostStatus::default();
+        for step in 1..=300 {
+            let t = (step as f64) * 0.1;
+            last = tracker.step(0.1, t, t * 6.0, &route, &physics);
+        }
+
+        let ghost_dist = last.ghost_distance_m.expect("pacer dist");
+        assert!(ghost_dist > 200.0);
+        assert!(last.ghost_delta_sec.expect("delta") > 0.0);
+    }
+}
