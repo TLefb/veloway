@@ -3,6 +3,7 @@ import { resolveMediaUrl } from "../api/client";
 import { ElevationProfile } from "../components/ElevationProfile";
 import {
   CloseIcon,
+  DownloadIcon,
   MountainIcon,
   PlayIcon,
   PlusIcon,
@@ -15,7 +16,13 @@ import {
   TrophyIcon,
 } from "../components/Icons";
 import { SensorStatusBar } from "../components/SensorStatusBar";
-import type { RideRecord, RouteSummary, SensorState } from "../types";
+import type {
+  RideRecord,
+  RouteSummary,
+  SensorState,
+  UpdateCheckResult,
+  UpdateProgress,
+} from "../types";
 import {
   formatDateFr,
   formatDifficultyLabel,
@@ -37,6 +44,12 @@ interface HomeScreenProps {
   riderName: string;
   weeklyGoalKm: number;
   loading: boolean;
+  availableUpdate: UpdateCheckResult | null;
+  updateDismissed: boolean;
+  installingUpdate: boolean;
+  updateProgress: UpdateProgress | null;
+  onInstallUpdate: () => void;
+  onDismissUpdate: () => void;
   onOpenSensors: () => void;
   onOpenCatalog: () => void;
   onOpenSettings: () => void;
@@ -136,6 +149,17 @@ function compareRoutes(a: RouteSummary, b: RouteSummary): number {
   return aFrench - bFrench;
 }
 
+function getFirstNotesLine(notes: string | null): string | null {
+  if (!notes) {
+    return null;
+  }
+  const first = notes
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  return first ?? null;
+}
+
 export function HomeScreen({
   routes,
   history,
@@ -143,6 +167,12 @@ export function HomeScreen({
   riderName,
   weeklyGoalKm,
   loading,
+  availableUpdate,
+  updateDismissed,
+  installingUpdate,
+  updateProgress,
+  onInstallUpdate,
+  onDismissUpdate,
   onOpenSensors,
   onOpenCatalog,
   onOpenSettings,
@@ -435,6 +465,69 @@ export function HomeScreen({
       </header>
 
       <main id="main-content" className="home-main">
+        {availableUpdate?.available && !updateDismissed && (
+          <section
+            className="update-banner"
+            aria-label="Mise à jour disponible"
+          >
+            <div className="update-banner-main">
+              <div className="update-banner-heading">
+                <span className="tag-chip tag-chip--gold">Mise à jour</span>
+                <strong className="update-banner-title">
+                  Mise à jour Veloway v{availableUpdate.latestVersion} disponible
+                </strong>
+              </div>
+              {getFirstNotesLine(availableUpdate.notes) && (
+                <p className="update-banner-notes">
+                  {getFirstNotesLine(availableUpdate.notes)}
+                </p>
+              )}
+              {installingUpdate && (
+                <div className="update-banner-progress">
+                  <progress
+                    value={
+                      updateProgress
+                        ? Math.max(0, Math.min(100, updateProgress.progressPct))
+                        : undefined
+                    }
+                    max={100}
+                    aria-label="Téléchargement de la mise à jour"
+                  />
+                  <span className="update-banner-progress-text tabular">
+                    {updateProgress
+                      ? `${updateProgress.message} (${Math.round(updateProgress.progressPct)} %)`
+                      : "Téléchargement de la mise à jour…"}
+                  </span>
+                </div>
+              )}
+            </div>
+            <div className="update-banner-actions">
+              <button
+                type="button"
+                className="btn btn--primary btn--compact"
+                disabled={installingUpdate}
+                onClick={onInstallUpdate}
+              >
+                <DownloadIcon size={16} />
+                <span>
+                  {installingUpdate
+                    ? "Installation…"
+                    : "Installer et redémarrer"}
+                </span>
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                disabled={installingUpdate}
+                onClick={onDismissUpdate}
+                aria-label="Masquer la notification de mise à jour"
+              >
+                <CloseIcon size={17} />
+              </button>
+            </div>
+          </section>
+        )}
+
         {featuredRoute && filter !== "historique" && (
           <section className="hero-banner" aria-label="Parcours à la une">
             <div className="hero-media">

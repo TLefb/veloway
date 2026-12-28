@@ -61,6 +61,25 @@ export interface RouteSummary {
 
 export interface SystemCapabilities {
   ffmpegAvailable: boolean;
+  appVersion?: string;
+  updaterSupported?: boolean;
+}
+
+export interface UpdateCheckResult {
+  supported: boolean;
+  available: boolean;
+  currentVersion: string;
+  latestVersion: string | null;
+  notes: string | null;
+  pubDate: string | null;
+}
+
+export interface UpdateProgress {
+  stage: string;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  progressPct: number;
+  message: string;
 }
 
 export interface RoutePoint {
