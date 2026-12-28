@@ -1,0 +1,747 @@
+use std::fs;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use futures::StreamExt;
+use reqwest::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
+use reqwest::StatusCode;
+use serde_json::{json, Value};
+use tempfile::tempdir;
+use tokio::net::TcpListener;
+use tokio::time::timeout;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use veloway_cli::commands::{cmd_import_gpx, cmd_import_rlv, cmd_list, cmd_seed_demo};
+use veloway_cli::server::{build_server, ServerConfig, ServerRuntime};
+use veloway_cli::video::{ffmpeg_available, probe_video_codec, probe_video_duration_sec};
+use veloway_core::{
+    GhostConfig, RideRecord, RideState, RideTelemetry, RouteDetail, RouteLibrary, RouteSummary,
+    SensorState, SimulatorInput, Storage, UserProfile, VisualMode,
+};
+
+struct TestServer {
+    addr: SocketAddr,
+    runtime: Option<ServerRuntime>,
+    server_task: tokio::task::JoinHandle<()>,
+}
+
+impl TestServer {
+    async fn start(config: ServerConfig) -> Self {
+        let runtime = build_server(&config).expect("build server");
+        let router = runtime.router.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        Self {
+            addr,
+            runtime: Some(runtime),
+            server_task,
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn ws_url(&self) -> String {
+        format!("ws://{}/ws", self.addr)
+    }
+
+    fn shutdown(mut self) {
+        self.server_task.abort();
+        if let Some(rt) = self.runtime.take() {
+            rt.shutdown();
+        }
+    }
+}
+
+const SAMPLE_GPX: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1">
+  <trk><name>Cote Test</name><trkseg>
+    <trkpt lat="45.0000" lon="6.0000"><ele>500.0</ele></trkpt>
+    <trkpt lat="45.0010" lon="6.0000"><ele>507.0</ele></trkpt>
+    <trkpt lat="45.0020" lon="6.0000"><ele>515.0</ele></trkpt>
+    <trkpt lat="45.0030" lon="6.0000"><ele>524.0</ele></trkpt>
+    <trkpt lat="45.0040" lon="6.0000"><ele>534.0</ele></trkpt>
+    <trkpt lat="45.0050" lon="6.0000"><ele>545.0</ele></trkpt>
+  </trkseg></trk>
+</gpx>"#;
+
+#[tokio::test]
+async fn http_api_end_to_end_profile_routes_and_ride_lifecycle() {
+    let dir = tempdir().expect("tempdir");
+    let config = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        data_dir: dir.path().to_path_buf(),
+        simulator: true,
+        static_dir: None,
+        generate_demo_video: false,
+    };
+    let server = TestServer::start(config).await;
+    let client = reqwest::Client::new();
+    let base = server.base_url();
+
+    let profile: UserProfile = client
+        .get(format!("{base}/api/profile"))
+        .send()
+        .await
+        .expect("get profile")
+        .error_for_status()
+        .expect("profile ok")
+        .json()
+        .await
+        .expect("profile json");
+    assert!(profile.use_simulator);
+    assert_eq!(profile.weight_kg, 75.0);
+
+    let mut updated_profile = profile.clone();
+    updated_profile.rider_name = "Thibault".to_string();
+    updated_profile.weight_kg = 71.5;
+    let saved: UserProfile = client
+        .put(format!("{base}/api/profile"))
+        .json(&updated_profile)
+        .send()
+        .await
+        .expect("put profile")
+        .error_for_status()
+        .expect("put ok")
+        .json()
+        .await
+        .expect("saved json");
+    assert_eq!(saved.rider_name, "Thibault");
+    assert_eq!(saved.weight_kg, 71.5);
+
+    let sensors: SensorState = client
+        .get(format!("{base}/api/sensors"))
+        .send()
+        .await
+        .expect("get sensors")
+        .json()
+        .await
+        .expect("sensors json");
+    assert!(sensors.simulator_active);
+    assert!(sensors.trainer_connected);
+
+    let scanned: SensorState = client
+        .post(format!("{base}/api/sensors/scan"))
+        .send()
+        .await
+        .expect("scan sensors")
+        .json()
+        .await
+        .expect("scan json");
+    assert!(scanned.simulator_active);
+
+    let routes: Vec<RouteSummary> = client
+        .get(format!("{base}/api/routes"))
+        .send()
+        .await
+        .expect("list routes")
+        .json()
+        .await
+        .expect("routes json");
+    assert_eq!(routes.len(), 3);
+    let alpe = routes
+        .iter()
+        .find(|r| r.id == "alpe-dhuez-21-virages")
+        .expect("alpe route present");
+    assert_eq!(
+        alpe.thumbnail_url.as_deref(),
+        Some("/media/alpe-dhuez-21-virages/thumb.svg")
+    );
+    assert!(!alpe.favorite);
+
+    let fav_on: RouteSummary = client
+        .post(format!("{base}/api/routes/alpe-dhuez-21-virages/favorite"))
+        .send()
+        .await
+        .expect("fav on")
+        .json()
+        .await
+        .expect("fav on json");
+    assert!(fav_on.favorite);
+
+    let fav_off: RouteSummary = client
+        .post(format!("{base}/api/routes/alpe-dhuez-21-virages/favorite"))
+        .send()
+        .await
+        .expect("fav off")
+        .json()
+        .await
+        .expect("fav off json");
+    assert!(!fav_off.favorite);
+
+    let missing_resp = client
+        .get(format!("{base}/api/routes/inexistant"))
+        .send()
+        .await
+        .expect("missing route");
+    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+    let imported: RouteSummary = client
+        .post(format!("{base}/api/routes/import-gpx"))
+        .json(&json!({
+            "name": "Cote de Test",
+            "region": "Isère",
+            "gpxContent": SAMPLE_GPX
+        }))
+        .send()
+        .await
+        .expect("import gpx")
+        .error_for_status()
+        .expect("import ok")
+        .json()
+        .await
+        .expect("imported json");
+    assert_eq!(imported.id, "cote-de-test");
+    assert_eq!(imported.visual_mode, VisualMode::StreetView);
+    assert_eq!(
+        imported.thumbnail_url.as_deref(),
+        Some("/media/cote-de-test/thumb.svg")
+    );
+
+    let sim_resp = client
+        .post(format!("{base}/api/simulator/input"))
+        .json(&SimulatorInput {
+            power_w: 280.0,
+            cadence_rpm: 90.0,
+            heart_rate_bpm: Some(156),
+        })
+        .send()
+        .await
+        .expect("sim input");
+    assert_eq!(sim_resp.status(), StatusCode::NO_CONTENT);
+
+    let slope_resp = client
+        .post(format!("{base}/api/ride/slope-intensity"))
+        .json(&json!({ "pct": 85.0 }))
+        .send()
+        .await
+        .expect("slope intensity");
+    assert_eq!(slope_resp.status(), StatusCode::NO_CONTENT);
+
+    let started: RideTelemetry = client
+        .post(format!("{base}/api/ride/start"))
+        .json(&json!({
+            "routeId": "alpe-dhuez-21-virages",
+            "ghost": GhostConfig::Pacer { target_watts: 210.0 }
+        }))
+        .send()
+        .await
+        .expect("start ride")
+        .error_for_status()
+        .expect("start ok")
+        .json()
+        .await
+        .expect("start json");
+    assert_eq!(started.state, RideState::Running);
+    assert_eq!(started.route_id.as_deref(), Some("alpe-dhuez-21-virages"));
+
+    tokio::time::sleep(Duration::from_millis(950)).await;
+
+    let mid_tel: RideTelemetry = client
+        .get(format!("{base}/api/ride/telemetry"))
+        .send()
+        .await
+        .expect("get tel")
+        .json()
+        .await
+        .expect("tel json");
+    assert_eq!(mid_tel.state, RideState::Running);
+    assert!(mid_tel.distance_m > 0.5);
+    assert!(mid_tel.speed_kmh > 2.0);
+    assert_eq!(mid_tel.power_w, 280.0);
+    assert_eq!(mid_tel.heart_rate_bpm, Some(156));
+    assert!(mid_tel.ghost_distance_m.is_some());
+
+    let paused: RideTelemetry = client
+        .post(format!("{base}/api/ride/pause"))
+        .send()
+        .await
+        .expect("pause")
+        .error_for_status()
+        .expect("pause ok")
+        .json()
+        .await
+        .expect("pause json");
+    assert_eq!(paused.state, RideState::Paused);
+    let dist_at_pause = paused.distance_m;
+
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let still_paused: RideTelemetry = client
+        .get(format!("{base}/api/ride/telemetry"))
+        .send()
+        .await
+        .expect("tel while paused")
+        .json()
+        .await
+        .expect("paused json");
+    assert!((still_paused.distance_m - dist_at_pause).abs() < 1e-6);
+
+    let resumed: RideTelemetry = client
+        .post(format!("{base}/api/ride/resume"))
+        .send()
+        .await
+        .expect("resume")
+        .error_for_status()
+        .expect("resume ok")
+        .json()
+        .await
+        .expect("resume json");
+    assert_eq!(resumed.state, RideState::Running);
+
+    tokio::time::sleep(Duration::from_millis(750)).await;
+
+    let record: RideRecord = client
+        .post(format!("{base}/api/ride/finish"))
+        .send()
+        .await
+        .expect("finish")
+        .error_for_status()
+        .expect("finish ok")
+        .json()
+        .await
+        .expect("finish json");
+    assert_eq!(record.route_id, "alpe-dhuez-21-virages");
+    assert!(record.is_personal_best);
+    assert!(record.previous_best_sec.is_none());
+    assert!(record.distance_m > dist_at_pause);
+    assert!(record.avg_power_w > 200.0);
+
+    let history: Vec<RideRecord> = client
+        .get(format!("{base}/api/history"))
+        .send()
+        .await
+        .expect("history")
+        .json()
+        .await
+        .expect("history json");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].id, record.id);
+
+    let detail: RouteDetail = client
+        .get(format!("{base}/api/routes/alpe-dhuez-21-virages"))
+        .send()
+        .await
+        .expect("detail")
+        .json()
+        .await
+        .expect("detail json");
+    assert_eq!(detail.summary.ride_count, 1);
+    assert!(detail.last_ride_best.is_some());
+    assert!(!detail.points.is_empty());
+
+    let _ = client
+        .post(format!("{base}/api/simulator/input"))
+        .json(&SimulatorInput {
+            power_w: 360.0,
+            cadence_rpm: 95.0,
+            heart_rate_bpm: Some(168),
+        })
+        .send()
+        .await
+        .expect("sim input 2");
+    let _ = client
+        .post(format!("{base}/api/ride/start"))
+        .json(&json!({
+            "routeId": "alpe-dhuez-21-virages",
+            "ghost": GhostConfig::PersonalBest
+        }))
+        .send()
+        .await
+        .expect("start ride 2")
+        .error_for_status()
+        .expect("start 2 ok");
+    tokio::time::sleep(Duration::from_millis(1900)).await;
+    let second_record: RideRecord = client
+        .post(format!("{base}/api/ride/finish"))
+        .send()
+        .await
+        .expect("finish 2")
+        .error_for_status()
+        .expect("finish 2 ok")
+        .json()
+        .await
+        .expect("finish 2 json");
+    assert!(second_record.previous_best_sec.is_some());
+    assert!(second_record.distance_m > record.distance_m);
+    assert!(second_record.is_personal_best);
+
+    let del_resp = client
+        .delete(format!("{base}/api/routes/cote-de-test"))
+        .send()
+        .await
+        .expect("delete route");
+    assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+
+    let gone = client
+        .get(format!("{base}/api/routes/cote-de-test"))
+        .send()
+        .await
+        .expect("check deleted");
+    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn media_range_206_streaming_and_path_traversal_protection() {
+    let dir = tempdir().expect("tempdir");
+    let config = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        data_dir: dir.path().to_path_buf(),
+        simulator: true,
+        static_dir: None,
+        generate_demo_video: false,
+    };
+    let server = TestServer::start(config).await;
+    let client = reqwest::Client::new();
+    let base = server.base_url();
+
+    let payload: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
+    let video_path = dir
+        .path()
+        .join("routes")
+        .join("alpe-dhuez-21-virages")
+        .join("video.mp4");
+    fs::write(&video_path, &payload).expect("write dummy mp4");
+
+    let svg_resp = client
+        .get(format!("{base}/media/alpe-dhuez-21-virages/thumb.svg"))
+        .send()
+        .await
+        .expect("get svg");
+    assert_eq!(svg_resp.status(), StatusCode::OK);
+    assert_eq!(
+        svg_resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/svg+xml")
+    );
+    assert_eq!(
+        svg_resp
+            .headers()
+            .get(ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes")
+    );
+
+    let range_resp = client
+        .get(format!("{base}/media/alpe-dhuez-21-virages/video.mp4"))
+        .header(RANGE, "bytes=100-299")
+        .send()
+        .await
+        .expect("range request");
+    assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        range_resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("video/mp4")
+    );
+    assert_eq!(
+        range_resp
+            .headers()
+            .get(ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes")
+    );
+    assert_eq!(
+        range_resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes 100-299/4096")
+    );
+    assert_eq!(
+        range_resp
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+        Some("200")
+    );
+    let chunk = range_resp.bytes().await.expect("range bytes");
+    assert_eq!(chunk.as_ref(), &payload[100..=299]);
+
+    let suffix_resp = client
+        .get(format!("{base}/media/alpe-dhuez-21-virages/video.mp4"))
+        .header(RANGE, "bytes=-64")
+        .send()
+        .await
+        .expect("suffix range");
+    assert_eq!(suffix_resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        suffix_resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes 4032-4095/4096")
+    );
+    let suffix_bytes = suffix_resp.bytes().await.expect("suffix bytes");
+    assert_eq!(suffix_bytes.as_ref(), &payload[4032..4096]);
+
+    let bad_range = client
+        .get(format!("{base}/media/alpe-dhuez-21-virages/video.mp4"))
+        .header(RANGE, "bytes=99999-100000")
+        .send()
+        .await
+        .expect("bad range");
+    assert_eq!(bad_range.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+    fs::write(dir.path().join("secret.txt"), "top-secret").expect("secret file");
+    let traversal_encoded = client
+        .get(format!("{base}/media/..%2F/secret.txt"))
+        .send()
+        .await
+        .expect("traversal encoded");
+    assert!(
+        traversal_encoded.status() == StatusCode::BAD_REQUEST
+            || traversal_encoded.status() == StatusCode::NOT_FOUND
+    );
+
+    let dotfile = client
+        .get(format!("{base}/media/alpe-dhuez-21-virages/.hidden"))
+        .send()
+        .await
+        .expect("dotfile");
+    assert_eq!(dotfile.status(), StatusCode::BAD_REQUEST);
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn websocket_streams_sensors_telemetry_and_routes_changed() {
+    let dir = tempdir().expect("tempdir");
+    let config = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        data_dir: dir.path().to_path_buf(),
+        simulator: true,
+        static_dir: None,
+        generate_demo_video: false,
+    };
+    let server = TestServer::start(config).await;
+    let client = reqwest::Client::new();
+    let base = server.base_url();
+
+    let (mut ws_stream, _) = connect_async(server.ws_url()).await.expect("ws connect");
+
+    let mut saw_sensors = false;
+    let mut saw_initial_telemetry = false;
+    for _ in 0..4 {
+        if saw_sensors && saw_initial_telemetry {
+            break;
+        }
+        let msg = timeout(Duration::from_secs(2), ws_stream.next())
+            .await
+            .expect("ws initial timeout")
+            .expect("ws item")
+            .expect("ws ok");
+        if let WsMessage::Text(text) = msg {
+            let val: Value = serde_json::from_str(&text).expect("json event");
+            match val.get("type").and_then(|v| v.as_str()) {
+                Some("sensors") => saw_sensors = true,
+                Some("telemetry") => saw_initial_telemetry = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_sensors);
+    assert!(saw_initial_telemetry);
+
+    let _ = client
+        .post(format!("{base}/api/ride/start"))
+        .json(&json!({
+            "routeId": "alpe-dhuez-21-virages",
+            "ghost": { "mode": "none" }
+        }))
+        .send()
+        .await
+        .expect("start ride")
+        .error_for_status()
+        .expect("start ok");
+
+    let mut saw_moving_telemetry = false;
+    for _ in 0..20 {
+        let msg = timeout(Duration::from_secs(2), ws_stream.next())
+            .await
+            .expect("ws running timeout")
+            .expect("ws item")
+            .expect("ws ok");
+        if let WsMessage::Text(text) = msg {
+            let val: Value = serde_json::from_str(&text).expect("json event");
+            if val.get("type").and_then(|v| v.as_str()) == Some("telemetry") {
+                let dist = val
+                    .pointer("/data/distanceM")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let power = val
+                    .pointer("/data/powerW")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                if dist > 0.2 && power > 100.0 {
+                    saw_moving_telemetry = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(saw_moving_telemetry);
+
+    let _ = client
+        .post(format!("{base}/api/routes/import-gpx"))
+        .json(&json!({
+            "name": "Route WS",
+            "region": "Alpes",
+            "gpxContent": SAMPLE_GPX
+        }))
+        .send()
+        .await
+        .expect("import gpx for ws");
+
+    let mut saw_routes_changed = false;
+    for _ in 0..25 {
+        let msg = timeout(Duration::from_secs(2), ws_stream.next())
+            .await
+            .expect("ws routesChanged timeout")
+            .expect("ws item")
+            .expect("ws ok");
+        if let WsMessage::Text(text) = msg {
+            let val: Value = serde_json::from_str(&text).expect("json event");
+            if val.get("type").and_then(|v| v.as_str()) == Some("routesChanged") {
+                saw_routes_changed = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_routes_changed);
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn static_dir_spa_fallback_and_cli_commands_work() {
+    let dir = tempdir().expect("tempdir");
+    let static_dir = dir.path().join("dist");
+    fs::create_dir_all(&static_dir).expect("create dist");
+    fs::write(
+        static_dir.join("index.html"),
+        "<!doctype html><html><body>Veloway SPA</body></html>",
+    )
+    .expect("write index");
+
+    let data_dir = dir.path().join("data");
+    cmd_seed_demo(&data_dir, false).expect("seed demo");
+    cmd_list(&data_dir).expect("list routes");
+
+    let gpx_file = dir.path().join("sample.gpx");
+    fs::write(&gpx_file, SAMPLE_GPX).expect("write gpx");
+    let gpx_manifest = cmd_import_gpx(&data_dir, &gpx_file, "Col CLI", "Savoie", "FR", false)
+        .await
+        .expect("import gpx cli");
+    assert_eq!(gpx_manifest.id, "col-cli");
+
+    let rlv_dir = dir.path().join("rlv_source");
+    fs::create_dir_all(&rlv_dir).expect("rlv dir");
+    fs::write(rlv_dir.join("ride.mp4"), b"fake-mp4-bytes").expect("fake mp4");
+    fs::write(
+        rlv_dir.join("ride.epm"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<ergoplanet>
+  <positions>
+    <position distance="0" time="0.0" />
+    <position distance="500" time="50.0" />
+    <position distance="1000" time="115.0" />
+  </positions>
+  <altitudes>
+    <altitude distance="0" altitude="300.0" />
+    <altitude distance="500" altitude="330.0" />
+    <altitude distance="1000" altitude="370.0" />
+  </altitudes>
+</ergoplanet>"#,
+    )
+    .expect("write epm");
+    let rlv_manifest =
+        cmd_import_rlv(&data_dir, &rlv_dir, "Test RLV", "Alpes", "FR", false).expect("import rlv");
+    assert_eq!(rlv_manifest.visual_mode, VisualMode::Video);
+    assert_eq!(rlv_manifest.video_file.as_deref(), Some("video.mp4"));
+    assert_eq!(rlv_manifest.points[1].video_sec, Some(50.0));
+
+    let config = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        data_dir: data_dir.clone(),
+        simulator: true,
+        static_dir: Some(static_dir),
+        generate_demo_video: false,
+    };
+    let server = TestServer::start(config).await;
+    let client = reqwest::Client::new();
+    let base = server.base_url();
+
+    let spa_html = client
+        .get(format!("{base}/ride/alpe-dhuez-21-virages"))
+        .send()
+        .await
+        .expect("spa fallback")
+        .error_for_status()
+        .expect("spa ok")
+        .text()
+        .await
+        .expect("spa text");
+    assert!(spa_html.contains("Veloway SPA"));
+
+    let detail: RouteDetail = client
+        .get(format!("{base}/api/routes/test-rlv"))
+        .send()
+        .await
+        .expect("rlv detail")
+        .json()
+        .await
+        .expect("rlv json");
+    assert_eq!(
+        detail.video_url.as_deref(),
+        Some("/media/test-rlv/video.mp4")
+    );
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn seed_demo_with_video_generates_real_h264_mp4_when_ffmpeg_available() {
+    if !ffmpeg_available() {
+        return;
+    }
+
+    let dir = tempdir().expect("tempdir");
+    cmd_seed_demo(dir.path(), true).expect("seed demo with video");
+
+    let storage = Storage::new(dir.path().to_path_buf());
+    let library = RouteLibrary::new(storage.routes_dir());
+    let alpe = library
+        .load_manifest("alpe-dhuez-21-virages")
+        .expect("load alpe");
+
+    assert_eq!(alpe.visual_mode, VisualMode::Video);
+    assert_eq!(alpe.video_file.as_deref(), Some("video.mp4"));
+    assert!(alpe.points.first().and_then(|p| p.video_sec).is_some());
+    let last_video_sec = alpe
+        .points
+        .last()
+        .and_then(|p| p.video_sec)
+        .expect("last video sec");
+    assert!((last_video_sec - 30.0).abs() < 0.5);
+
+    let video_path = library.route_dir("alpe-dhuez-21-virages").join("video.mp4");
+    assert!(video_path.is_file());
+    let codec = probe_video_codec(&video_path).expect("probe codec");
+    assert_eq!(codec, "h264");
+    let duration = probe_video_duration_sec(&video_path).expect("probe duration");
+    assert!((duration - 30.0).abs() < 0.5);
+}
