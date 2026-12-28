@@ -13,6 +13,8 @@ import type {
   SensorState,
   SimulatorInput,
   SystemCapabilities,
+  UpdateCheckResult,
+  UpdateProgress,
   UserProfile,
   WorkoutPreset,
 } from "../types";
@@ -191,6 +193,22 @@ export const velowayApi = {
       return invoke<SystemCapabilities>("get_system_capabilities");
     }
     return httpJson<SystemCapabilities>("/api/system/capabilities");
+  },
+
+  checkForUpdate(): Promise<UpdateCheckResult> {
+    if (isTauriRuntime()) {
+      return invoke<UpdateCheckResult>("check_for_update");
+    }
+    return httpJson<UpdateCheckResult>("/api/system/update-check");
+  },
+
+  async installUpdate(): Promise<void> {
+    if (isTauriRuntime()) {
+      return invoke<void>("install_update");
+    }
+    throw new Error(
+      "Les mises à jour automatiques nécessitent l'application Windows Veloway."
+    );
   },
 
   cacheRouteVideo(routeId: string): Promise<RouteSummary> {
@@ -400,14 +418,15 @@ export const velowayApi = {
 };
 
 export function subscribeLiveEvents(
-  handler: (event: LiveEvent) => void
+  handler: (event: LiveEvent) => void,
+  onUpdateProgress?: (progress: UpdateProgress) => void
 ): () => void {
   if (isTauriRuntime()) {
     let active = true;
     const unlisteners: UnlistenFn[] = [];
 
     const register = async () => {
-      const fns = await Promise.all([
+      const registrations: Promise<UnlistenFn>[] = [
         listen<RideTelemetry>("veloway:telemetry", (e) => {
           handler({ type: "telemetry", data: e.payload });
         }),
@@ -420,7 +439,17 @@ export function subscribeLiveEvents(
         listen<DownloadProgress>("veloway:downloadProgress", (e) => {
           handler({ type: "downloadProgress", data: e.payload });
         }),
-      ]);
+      ];
+
+      if (onUpdateProgress) {
+        registrations.push(
+          listen<UpdateProgress>("veloway://update-progress", (e) => {
+            onUpdateProgress(e.payload);
+          })
+        );
+      }
+
+      const fns = await Promise.all(registrations);
 
       if (!active) {
         fns.forEach((fn) => fn());

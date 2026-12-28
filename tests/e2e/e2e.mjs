@@ -73,7 +73,13 @@ try {
 
   const sysCaps = await fetch(`${baseUrl}/api/system/capabilities`).then((r) => r.json());
   assert.equal(typeof sysCaps.ffmpegAvailable, "boolean", "System capabilities must report ffmpegAvailable");
-  console.log(`SYSTEM_CAPS_OK: ffmpegAvailable=${sysCaps.ffmpegAvailable}`);
+  assert.equal(sysCaps.appVersion, "1.0.0", `Expected appVersion 1.0.0, got ${sysCaps.appVersion}`);
+  assert.equal(sysCaps.updaterSupported, false, `Expected updaterSupported false in web server mode, got ${sysCaps.updaterSupported}`);
+  const updateCheck = await fetch(`${baseUrl}/api/system/update-check`).then((r) => r.json());
+  assert.equal(updateCheck.currentVersion, "1.0.0", `Expected update-check currentVersion 1.0.0, got ${updateCheck.currentVersion}`);
+  assert.equal(updateCheck.available, false, `Expected update-check available false, got ${updateCheck.available}`);
+  assert.equal(updateCheck.supported, false, `Expected update-check supported false, got ${updateCheck.supported}`);
+  console.log(`SYSTEM_CAPS_OK: ffmpegAvailable=${sysCaps.ffmpegAvailable}, appVersion=${sysCaps.appVersion}, updaterSupported=${sysCaps.updaterSupported}`);
 
   const routes = await fetch(`${baseUrl}/api/routes`).then((r) => r.json());
   assert(
@@ -146,6 +152,10 @@ try {
   assert(
     settingsText && !settingsText.includes("Panoramax") && !settingsText.includes("Street View"),
     "Settings dialog must not contain Panoramax/Street View clutter"
+  );
+  assert(
+    settingsText && settingsText.includes("v1.0.0"),
+    `Settings dialog must display app version v1.0.0, got: ${settingsText}`
   );
   await page.screenshot({ path: path.join(screenshotDir, "02-settings-dialog.png") });
   await page.locator("dialog[open]").getByLabel(/Prénom/i).fill("Papa");

@@ -16,7 +16,7 @@ use veloway_cli::server::{build_server, ServerConfig, ServerRuntime};
 use veloway_core::{
     Difficulty, ExportedRideFile, GhostConfig, RideRecord, RideState, RideTelemetry, RouteDetail,
     RouteLibrary, RouteManifest, RoutePoint, RouteSummary, SensorState, SimulatorInput, Storage,
-    SystemCapabilities, UserProfile, VisualMode, WorkoutPreset,
+    SystemCapabilities, UpdateCheckResult, UserProfile, VisualMode, WorkoutPreset,
 };
 
 struct TestServer {
@@ -1456,6 +1456,25 @@ async fn system_capabilities_remote_stream_and_cache_video_api_work() {
         .await
         .expect("capabilities json");
     assert_eq!(caps.ffmpeg_available, has_ffmpeg);
+    assert_eq!(caps.app_version, env!("CARGO_PKG_VERSION"));
+    assert!(!caps.updater_supported);
+
+    let update_check: UpdateCheckResult = client
+        .get(format!("{base}/api/system/update-check"))
+        .send()
+        .await
+        .expect("update check")
+        .error_for_status()
+        .expect("update check ok")
+        .json()
+        .await
+        .expect("update check json");
+    assert!(!update_check.supported);
+    assert!(!update_check.available);
+    assert_eq!(update_check.current_version, env!("CARGO_PKG_VERSION"));
+    assert!(update_check.latest_version.is_none());
+    assert!(update_check.notes.is_none());
+    assert!(update_check.pub_date.is_none());
 
     let head_resp = client
         .head(format!("{base}/media/remote-stream/{route_id}"))

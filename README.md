@@ -24,15 +24,39 @@ Conçue pour rester fluide sur un PC sans carte graphique dédiée (cible de ré
   - Minimap style Maps basculable **Plan / Satellite** avec trace GPX complète, cap en direct et position du fantôme (meilleur chrono personnel ou lièvre en watts).
 - **Tableau de bord personnel, objectifs & export `.GPX` / `.TCX`** :
   - Cumul total (sorties, distance, D+, temps, kJ), **objectif hebdomadaire en km** configurable, série de semaines actives, **grille d'activité sur 28 jours**, VAM moyenne sur le résumé, suppression sécurisée d'une sortie de l'historique et **export `.GPX` / `.TCX`** en 1 clic (Strava, Garmin Connect, Intervals.icu).
-- **Installateur Windows & automatisation Antigravity** :
-  - Installeur Windows complet (`.exe` NSIS et `.msi`), utilitaire `veloway-cli` et **skill Antigravity** (`skills/veloway-routes/`) pour ajouter n'importe quel nouveau col filmé en une phrase.
+- **Installateur Windows, mises à jour automatiques & automatisation Antigravity** :
+  - Installeur Windows complet (`.exe` NSIS en mode `currentUser` sans droits administrateur et `.msi`), mises à jour automatiques signées via GitHub Releases, utilitaire `veloway-cli` et **skill Antigravity** (`skills/veloway-routes/`) pour ajouter n'importe quel nouveau col filmé en une phrase.
 
 ## Installation sous Windows
 
-1. Télécharger l'installeur Windows (`.exe` NSIS ou `.msi`) ainsi que `veloway-cli.exe` depuis les artefacts de la dernière exécution GitHub Actions (`veloway-windows`).
-2. Lancer l'installeur **Veloway** (installation utilisateur, interface en français).
-3. Pédaler 2 tours de pédalier pour réveiller le **Tacx Flux 2** et humidifier les électrodes du **Polar H10** : l'application se connecte automatiquement en Bluetooth (vérifiable à tout moment dans la fenêtre **Capteurs Bluetooth** avec le bouton de test `+6 %`).
-4. Dans **Réglages**, renseigner le poids du cycliste, du vélo, la fréquence cardiaque maximale, la FTP et l'objectif hebdomadaire en km.
+1. Télécharger l'installeur Windows (**`Veloway_<version>_x64-setup.exe`** NSIS recommandé, ou **`.msi`**) ainsi que `veloway-cli.exe` depuis la page [GitHub Releases](https://github.com/TLefb/veloway/releases/latest).
+2. Lancer l'installeur **Veloway** : l'installation s'effectue en mode **utilisateur courant (`currentUser`)**, **sans droits administrateur**, en français par défaut (dossier Démarrer `Veloway`, WebView2 téléchargé automatiquement si absent).
+3. *(Optionnel — recommandé pour l'optimisation automatique 1080p 60 fps des vidéos locales)* Installer FFmpeg en une commande dans PowerShell (ou placer `ffmpeg.exe` à côté de `Veloway.exe`) :
+   ```powershell
+   winget install Gyan.FFmpeg
+   ```
+4. Pédaler 2 tours de pédalier pour réveiller le **Tacx Flux 2** et humidifier les électrodes du **Polar H10** : l'application se connecte automatiquement en Bluetooth (vérifiable à tout moment dans la fenêtre **Capteurs Bluetooth** avec le bouton de test `+6 %`).
+5. Dans **Réglages**, renseigner le poids du cycliste, du vélo, la fréquence cardiaque maximale, la FTP et l'objectif hebdomadaire en km.
+
+### Mises à jour automatiques
+
+L'application vérifie automatiquement la disponibilité de nouvelles versions publiées sur **GitHub Releases** (`latest.json`, vérifiées par signature cryptographique Minisign). Lorsqu'une mise à jour est disponible, elle peut être téléchargée et installée directement depuis l'application puis redémarrée automatiquement.
+
+## Publier une nouvelle version
+
+1. Mettre à jour la version de manière synchronisée dans les 4 manifestes (`Cargo.toml`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, `frontend/package.json`) :
+   ```bash
+   node scripts/bump-version.mjs patch
+   ```
+   *(remplacer `patch` par `minor`, `major` ou une version explicite `X.Y.Z` ; `--check` vérifie la synchronisation).*
+2. Ajouter la section correspondante dans `CHANGELOG.md` (`## [X.Y.Z] - YYYY-MM-DD`).
+3. Valider, taguer et pousser pour déclencher la release Windows signée :
+   ```bash
+   git add Cargo.toml src-tauri/Cargo.toml src-tauri/tauri.conf.json frontend/package.json CHANGELOG.md
+   git commit -m "chore: release vX.Y.Z"
+   git tag vX.Y.Z
+   git push --tags
+   ```
 
 ## Ajouter des cols supplémentaires avec Antigravity
 

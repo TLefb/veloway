@@ -1,12 +1,25 @@
 import { useEffect, useId, useState, type FormEvent } from "react";
 import { useModalDialog } from "../hooks/useModalDialog";
-import type { UserProfile } from "../types";
-import { CloseIcon } from "./Icons";
+import type {
+  UpdateCheckResult,
+  UpdateProgress,
+  UserProfile,
+} from "../types";
+import { CloseIcon, DownloadIcon } from "./Icons";
 
 interface SettingsDialogProps {
   open: boolean;
   profile: UserProfile;
   saving: boolean;
+  appVersion: string;
+  updaterSupported: boolean;
+  availableUpdate: UpdateCheckResult | null;
+  checkingUpdate: boolean;
+  updateStatusMsg: string | null;
+  installingUpdate: boolean;
+  updateProgress: UpdateProgress | null;
+  onCheckForUpdate: () => void;
+  onInstallUpdate: () => void;
   onClose: () => void;
   onSave: (profile: UserProfile) => Promise<void>;
 }
@@ -15,6 +28,15 @@ export function SettingsDialog({
   open,
   profile,
   saving,
+  appVersion,
+  updaterSupported,
+  availableUpdate,
+  checkingUpdate,
+  updateStatusMsg,
+  installingUpdate,
+  updateProgress,
+  onCheckForUpdate,
+  onInstallUpdate,
   onClose,
   onSave,
 }: SettingsDialogProps) {
@@ -272,6 +294,86 @@ export function SettingsDialog({
                   setDraft({ ...draft, useSimulator: e.target.checked })
                 }
               />
+            </div>
+          </section>
+
+          <section className="settings-section">
+            <h2 className="settings-section-title">
+              Application et mises à jour
+            </h2>
+            <div className="settings-version-row">
+              <div className="settings-version-meta">
+                <div className="settings-version-heading">
+                  <span className="toggle-row-title tabular">
+                    Veloway v{appVersion}
+                  </span>
+                  {availableUpdate?.available &&
+                    availableUpdate.latestVersion && (
+                      <span className="settings-version-tag tabular">
+                        v{availableUpdate.latestVersion} disponible
+                      </span>
+                    )}
+                </div>
+                {!availableUpdate?.available && !updaterSupported && (
+                  <p className="toggle-row-hint">
+                    Les mises à jour automatiques sont actives dans l'application Windows.
+                  </p>
+                )}
+                {updateStatusMsg && (
+                  <p className="settings-version-status" role="status">
+                    {updateStatusMsg}
+                  </p>
+                )}
+                {installingUpdate && (
+                  <div className="update-banner-progress">
+                    <progress
+                      value={
+                        updateProgress
+                          ? Math.max(
+                              0,
+                              Math.min(100, updateProgress.progressPct)
+                            )
+                          : undefined
+                      }
+                      max={100}
+                      aria-label="Installation de la mise à jour"
+                    />
+                    <span className="update-banner-progress-text tabular">
+                      {updateProgress
+                        ? `${updateProgress.message} (${Math.round(updateProgress.progressPct)} %)`
+                        : "Téléchargement de la mise à jour…"}
+                    </span>
+                  </div>
+                )}
+              </div>
+              <div className="settings-version-actions">
+                {availableUpdate?.available ? (
+                  <button
+                    type="button"
+                    className="btn btn--primary btn--compact"
+                    disabled={installingUpdate}
+                    onClick={onInstallUpdate}
+                  >
+                    <DownloadIcon size={16} />
+                    <span>
+                      {installingUpdate
+                        ? "Installation…"
+                        : "Installer et redémarrer"}
+                    </span>
+                  </button>
+                ) : updaterSupported ? (
+                  <button
+                    type="button"
+                    className="btn btn--secondary btn--compact"
+                    disabled={checkingUpdate}
+                    onClick={onCheckForUpdate}
+                  >
+                    {checkingUpdate
+                      ? "Recherche…"
+                      : "Rechercher une mise à jour"}
+                  </button>
+                ) : null}
+              </div>
             </div>
           </section>
         </div>

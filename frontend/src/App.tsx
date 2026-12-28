@@ -17,6 +17,9 @@ import type {
   RouteSummary,
   SensorState,
   SimulatorInput,
+  SystemCapabilities,
+  UpdateCheckResult,
+  UpdateProgress,
   UserProfile,
   WorkoutPreset,
 } from "./types";
@@ -133,6 +136,17 @@ export function App() {
     {}
   );
   const [ffmpegAvailable, setFfmpegAvailable] = useState(false);
+  const [appVersion, setAppVersion] = useState("1.0.0");
+  const [updaterSupported, setUpdaterSupported] = useState(false);
+  const [availableUpdate, setAvailableUpdate] =
+    useState<UpdateCheckResult | null>(null);
+  const [updateDismissed, setUpdateDismissed] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateStatusMsg, setUpdateStatusMsg] = useState<string | null>(null);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(
+    null
+  );
 
   const screenRef = useRef<Screen>(screen);
   screenRef.current = screen;
@@ -168,7 +182,7 @@ export function App() {
           velowayApi.listWorkouts().catch(() => [] as WorkoutPreset[]),
           velowayApi
             .getSystemCapabilities()
-            .catch(() => ({ ffmpegAvailable: false })),
+            .catch((): SystemCapabilities => ({ ffmpegAvailable: false })),
         ]);
 
         if (cancelled) {
@@ -183,6 +197,21 @@ export function App() {
         setHistory(loadedHistory);
         setWorkouts(loadedWorkouts);
         setFfmpegAvailable(Boolean(loadedCapabilities.ffmpegAvailable));
+        if (loadedCapabilities.appVersion) {
+          setAppVersion(loadedCapabilities.appVersion);
+        }
+        const canAutoUpdate = Boolean(loadedCapabilities.updaterSupported);
+        setUpdaterSupported(canAutoUpdate);
+        if (canAutoUpdate) {
+          void velowayApi
+            .checkForUpdate()
+            .then((res) => {
+              if (!cancelled && res.available) {
+                setAvailableUpdate(res);
+              }
+            })
+            .catch(() => undefined);
+        }
 
         const currentTel = await velowayApi.getTelemetry().catch(() => null);
         if (
@@ -245,44 +274,26 @@ export function App() {
   }, [finishingRide, refreshRoutesAndHistory]);
 
   useEffect(() => {
-    const unsubscribe = subscribeLiveEvents((event) => {
-      switch (event.type) {
-        case "telemetry": {
-          setTelemetry(event.data);
-          if (
-            event.data.state === "finished" &&
-            event.data.remainingM <= 1 &&
-            screenRef.current === "ride" &&
-            !autoFinishTriggeredRef.current
-          ) {
-            void handleFinishRide();
+    const unsubscribe = subscribeLiveEvents(
+      (event) => {
+        switch (event.type) {
+          case "telemetry": {
+            setTelemetry(event.data);
+            if (
+              event.data.state === "finished" &&
+              event.data.remainingM <= 1 &&
+              screenRef.current === "ride" &&
+              !autoFinishTriggeredRef.current
+            ) {
+              void handleFinishRide();
+            }
+            break;
           }
-          break;
-        }
-        case "sensors": {
-          setSensors(event.data);
-          break;
-        }
-        case "routesChanged": {
-          void velowayApi
-            .listRoutes()
-            .then((nextRoutes) => {
-              setRoutes(nextRoutes);
-              setSelectedRoute((prev) =>
-                prev
-                  ? (nextRoutes.find((r) => r.id === prev.id) ?? prev)
-                  : null
-              );
-            })
-            .catch(() => undefined);
-          break;
-        }
-        case "downloadProgress": {
-          setDownloads((prev) => ({
-            ...prev,
-            [event.data.catalogId]: event.data,
-          }));
-          if (event.data.status === "ready") {
+          case "sensors": {
+            setSensors(event.data);
+            break;
+          }
+          case "routesChanged": {
             void velowayApi
               .listRoutes()
               .then((nextRoutes) => {
@@ -294,11 +305,34 @@ export function App() {
                 );
               })
               .catch(() => undefined);
+            break;
           }
-          break;
+          case "downloadProgress": {
+            setDownloads((prev) => ({
+              ...prev,
+              [event.data.catalogId]: event.data,
+            }));
+            if (event.data.status === "ready") {
+              void velowayApi
+                .listRoutes()
+                .then((nextRoutes) => {
+                  setRoutes(nextRoutes);
+                  setSelectedRoute((prev) =>
+                    prev
+                      ? (nextRoutes.find((r) => r.id === prev.id) ?? prev)
+                      : null
+                  );
+                })
+                .catch(() => undefined);
+            }
+            break;
+          }
         }
+      },
+      (progress) => {
+        setUpdateProgress(progress);
       }
-    });
+    );
 
     return unsubscribe;
   }, [handleFinishRide]);
@@ -544,6 +578,52 @@ export function App() {
     setScreen("summary");
   };
 
+  const handleCheckForUpdate = async () => {
+    setCheckingUpdate(true);
+    setUpdateStatusMsg(null);
+    try {
+      const res = await velowayApi.checkForUpdate();
+      if (res.currentVersion) {
+        setAppVersion(res.currentVersion);
+      }
+      if (res.available && res.latestVersion) {
+        setAvailableUpdate(res);
+        setUpdateDismissed(false);
+        setUpdateStatusMsg(`Nouvelle version v${res.latestVersion} disponible`);
+      } else {
+        setAvailableUpdate(null);
+        setUpdateStatusMsg(
+          `Veloway est à jour (v${res.currentVersion || appVersion})`
+        );
+      }
+    } catch (err: unknown) {
+      setUpdateStatusMsg(
+        err instanceof Error
+          ? err.message
+          : "Impossible de vérifier les mises à jour pour le moment."
+      );
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    setInstallingUpdate(true);
+    setUpdateProgress(null);
+    setUpdateStatusMsg(null);
+    try {
+      await velowayApi.installUpdate();
+    } catch (err: unknown) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : "Impossible d'installer la mise à jour.";
+      setUpdateStatusMsg(message);
+      setErrorBanner(message);
+      setInstallingUpdate(false);
+    }
+  };
+
   const summaryRouteProfile = summaryRecord
     ? routes.find((r) => r.id === summaryRecord.routeId)?.profilePreview ?? []
     : [];
@@ -572,6 +652,12 @@ export function App() {
           riderName={profile.riderName}
           weeklyGoalKm={profile.weeklyGoalKm}
           loading={loading}
+          availableUpdate={availableUpdate}
+          updateDismissed={updateDismissed}
+          installingUpdate={installingUpdate}
+          updateProgress={updateProgress}
+          onInstallUpdate={() => void handleInstallUpdate()}
+          onDismissUpdate={() => setUpdateDismissed(true)}
           onOpenSensors={() => setSensorDialogOpen(true)}
           onOpenCatalog={() => setCatalogOpen(true)}
           onOpenSettings={() => setSettingsOpen(true)}
@@ -642,6 +728,15 @@ export function App() {
         open={settingsOpen}
         profile={profile}
         saving={savingProfile}
+        appVersion={appVersion}
+        updaterSupported={updaterSupported}
+        availableUpdate={availableUpdate}
+        checkingUpdate={checkingUpdate}
+        updateStatusMsg={updateStatusMsg}
+        installingUpdate={installingUpdate}
+        updateProgress={updateProgress}
+        onCheckForUpdate={() => void handleCheckForUpdate()}
+        onInstallUpdate={() => void handleInstallUpdate()}
         onClose={() => setSettingsOpen(false)}
         onSave={handleSaveProfile}
       />

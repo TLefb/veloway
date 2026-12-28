@@ -4,11 +4,13 @@ mod media;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_updater::UpdaterExt;
 use tokio::sync::Notify;
 use tokio::time::MissedTickBehavior;
 use veloway_core::{
@@ -17,14 +19,15 @@ use veloway_core::{
     french_youtube_catalog_entries, install_catalog_entry, is_ffmpeg_available, CatalogEntry,
     ExportedRideFile, GhostConfig, PanoramaxClient, RideEngine, RideRecord, RideState,
     RideTelemetry, RouteDetail, RouteLibrary, RoutePoint, RouteSummary, SensorHub, SensorState,
-    SimulatorInput, Storage, SystemCapabilities, TrainerCommand, UserProfile, VelowayError,
-    VisualMode, WorkoutPreset,
+    SimulatorInput, Storage, SystemCapabilities, TrainerCommand, UpdateCheckResult, UpdateProgress,
+    UserProfile, VelowayError, VisualMode, WorkoutPreset,
 };
 
 const EVENT_TELEMETRY: &str = "veloway:telemetry";
 const EVENT_SENSORS: &str = "veloway:sensors";
 const EVENT_ROUTES_CHANGED: &str = "veloway:routesChanged";
 const EVENT_DOWNLOAD_PROGRESS: &str = "veloway:downloadProgress";
+const EVENT_UPDATE_PROGRESS: &str = "veloway://update-progress";
 
 struct AppState {
     storage: Storage,
@@ -68,7 +71,100 @@ fn default_data_dir() -> PathBuf {
 fn get_system_capabilities() -> SystemCapabilities {
     SystemCapabilities {
         ffmpeg_available: is_ffmpeg_available(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        updater_supported: true,
     }
+}
+
+#[tauri::command]
+async fn check_for_update(app: AppHandle) -> Result<UpdateCheckResult, String> {
+    let updater = app.updater().map_err(|e| e.to_string())?;
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    match updater.check().await.map_err(|e| e.to_string())? {
+        Some(update) => Ok(UpdateCheckResult {
+            supported: true,
+            available: true,
+            current_version,
+            latest_version: Some(update.version),
+            notes: update.body,
+            pub_date: update.date.map(|d| d.to_string()),
+        }),
+        None => Ok(UpdateCheckResult {
+            supported: true,
+            available: false,
+            current_version,
+            latest_version: None,
+            notes: None,
+            pub_date: None,
+        }),
+    }
+}
+
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Result<(), String> {
+    let updater = app.updater().map_err(|e| e.to_string())?;
+    let Some(update) = updater.check().await.map_err(|e| e.to_string())? else {
+        return Err("Aucune mise à jour disponible".to_string());
+    };
+
+    let downloaded = Arc::new(AtomicU64::new(0));
+    let downloaded_for_chunk = downloaded.clone();
+    let downloaded_for_finish = downloaded.clone();
+    let app_for_chunk = app.clone();
+    let app_for_finish = app.clone();
+
+    update
+        .download_and_install(
+            move |chunk_len, content_len| {
+                let total_downloaded = downloaded_for_chunk
+                    .fetch_add(chunk_len as u64, Ordering::Relaxed)
+                    .saturating_add(chunk_len as u64);
+                let progress_pct = match content_len {
+                    Some(total) if total > 0 => {
+                        ((total_downloaded as f64) / (total as f64) * 100.0).clamp(0.0, 99.0)
+                    }
+                    _ => 0.0,
+                };
+                let message = match content_len {
+                    Some(total) if total > 0 => format!(
+                        "Téléchargement : {:.1} / {:.1} Mo",
+                        (total_downloaded as f64) / (1024.0 * 1024.0),
+                        (total as f64) / (1024.0 * 1024.0)
+                    ),
+                    _ => format!(
+                        "Téléchargement : {:.1} Mo",
+                        (total_downloaded as f64) / (1024.0 * 1024.0)
+                    ),
+                };
+                let _ = app_for_chunk.emit(
+                    EVENT_UPDATE_PROGRESS,
+                    UpdateProgress {
+                        stage: "downloading".to_string(),
+                        downloaded_bytes: total_downloaded,
+                        total_bytes: content_len,
+                        progress_pct,
+                        message,
+                    },
+                );
+            },
+            move || {
+                let total_downloaded = downloaded_for_finish.load(Ordering::Relaxed);
+                let _ = app_for_finish.emit(
+                    EVENT_UPDATE_PROGRESS,
+                    UpdateProgress {
+                        stage: "installing".to_string(),
+                        downloaded_bytes: total_downloaded,
+                        total_bytes: Some(total_downloaded),
+                        progress_pct: 100.0,
+                        message: "Installation de la mise à jour…".to_string(),
+                    },
+                );
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    app.restart()
 }
 
 #[tauri::command]
@@ -645,6 +741,8 @@ fn create_routes_watcher(
 
 pub fn run() {
     let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .setup(|app| {
             let data_dir = default_data_dir();
             let _ = fs::create_dir_all(&data_dir);
@@ -890,6 +988,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_system_capabilities,
+            check_for_update,
+            install_update,
             cache_route_video,
             get_profile,
             save_profile,
