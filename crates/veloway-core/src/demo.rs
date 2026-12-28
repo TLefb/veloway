@@ -1,27 +1,143 @@
 use std::fs;
-use std::path::PathBuf;
-use std::process::Command;
+use std::time::Duration;
 
+use tracing::warn;
+
+use crate::catalog::{install_incyclist_api_route, INCYCLIST_PUBLIC_API, MEISTERLAMPE_API};
 use crate::elevation::{
-    assign_slope_weighted_video_times, compute_grades_and_gain, resample_track,
-    smooth_elevation_savgol, RawTrackPoint,
+    compute_grades_and_gain, resample_track, smooth_elevation_savgol, RawTrackPoint,
 };
-use crate::route::{RouteLibrary, RouteManifest};
+use crate::route::{fetch_osrm_road_track, PanoramaxClient, RouteLibrary, RouteManifest};
 use crate::types::VisualMode;
-use crate::{Result, VelowayError};
+use crate::Result;
 
-fn build_manifest_from_waypoints(
+const MIN_REAL_VIDEO_BYTES: u64 = 15_000_000;
+
+pub(crate) const ALPE_WAYPOINTS: [(f64, f64, f64); 25] = [
+    (45.0558, 6.0308, 720.0),
+    (45.0598, 6.0345, 775.0),
+    (45.0630, 6.0398, 835.0),
+    (45.0652, 6.0365, 888.0),
+    (45.0680, 6.0422, 945.0),
+    (45.0702, 6.0385, 995.0),
+    (45.0728, 6.0450, 1052.0),
+    (45.0748, 6.0410, 1105.0),
+    (45.0772, 6.0472, 1160.0),
+    (45.0790, 6.0432, 1210.0),
+    (45.0815, 6.0498, 1265.0),
+    (45.0832, 6.0458, 1315.0),
+    (45.0852, 6.0522, 1365.0),
+    (45.0868, 6.0485, 1412.0),
+    (45.0882, 6.0552, 1460.0),
+    (45.0855, 6.0590, 1502.0),
+    (45.0888, 6.0620, 1545.0),
+    (45.0858, 6.0652, 1590.0),
+    (45.0890, 6.0682, 1638.0),
+    (45.0862, 6.0715, 1685.0),
+    (45.0895, 6.0742, 1730.0),
+    (45.0915, 6.0712, 1770.0),
+    (45.0938, 6.0750, 1805.0),
+    (45.0920, 6.0702, 1825.0),
+    (45.0910, 6.0680, 1840.0),
+];
+
+pub(crate) const CORNICHE_WAYPOINTS: [(f64, f64, f64); 19] = [
+    (43.4180, 6.8070, 12.0),
+    (43.4152, 6.8195, 28.0),
+    (43.4138, 6.8325, 42.0),
+    (43.4165, 6.8450, 18.0),
+    (43.4220, 6.8548, 8.0),
+    (43.4288, 6.8625, 36.0),
+    (43.4310, 6.8745, 58.0),
+    (43.4342, 6.8855, 24.0),
+    (43.4395, 6.8935, 14.0),
+    (43.4455, 6.9012, 48.0),
+    (43.4502, 6.9085, 64.0),
+    (43.4555, 6.9150, 32.0),
+    (43.4612, 6.9195, 22.0),
+    (43.4660, 6.9245, 52.0),
+    (43.4708, 6.9290, 74.0),
+    (43.4755, 6.9328, 40.0),
+    (43.4805, 6.9372, 26.0),
+    (43.4860, 6.9425, 56.0),
+    (43.4925, 6.9485, 35.0),
+];
+
+pub(crate) const GALIBIER_WAYPOINTS: [(f64, f64, f64); 15] = [
+    (45.0353, 6.4050, 2057.0),
+    (45.0398, 6.4095, 2095.0),
+    (45.0438, 6.4148, 2138.0),
+    (45.0472, 6.4105, 2180.0),
+    (45.0508, 6.4162, 2228.0),
+    (45.0532, 6.4112, 2274.0),
+    (45.0562, 6.4175, 2325.0),
+    (45.0585, 6.4125, 2372.0),
+    (45.0608, 6.4182, 2420.0),
+    (45.0628, 6.4132, 2468.0),
+    (45.0642, 6.4178, 2515.0),
+    (45.0655, 6.4128, 2558.0),
+    (45.0645, 6.4098, 2595.0),
+    (45.0658, 6.4062, 2622.0),
+    (45.0641, 6.4077, 2642.0),
+];
+
+pub(crate) const VENTOUX_WAYPOINTS: [(f64, f64, f64); 18] = [
+    (44.1225, 5.1795, 300.0),
+    (44.1295, 5.1950, 390.0),
+    (44.1368, 5.2110, 485.0),
+    (44.1425, 5.2260, 590.0),
+    (44.1490, 5.2410, 710.0),
+    (44.1552, 5.2555, 835.0),
+    (44.1610, 5.2685, 960.0),
+    (44.1655, 5.2800, 1085.0),
+    (44.1695, 5.2910, 1210.0),
+    (44.1720, 5.3005, 1320.0),
+    (44.1748, 5.3095, 1418.0),
+    (44.1765, 5.3010, 1495.0),
+    (44.1782, 5.2925, 1575.0),
+    (44.1760, 5.2845, 1650.0),
+    (44.1745, 5.2785, 1725.0),
+    (44.1732, 5.2740, 1795.0),
+    (44.1740, 5.2768, 1858.0),
+    (44.1736, 5.2786, 1910.0),
+];
+
+pub(crate) const VERDON_WAYPOINTS: [(f64, f64, f64); 14] = [
+    (43.8465, 6.3220, 910.0),
+    (43.8380, 6.3340, 955.0),
+    (43.8295, 6.3455, 1020.0),
+    (43.8215, 6.3560, 1110.0),
+    (43.8130, 6.3645, 1185.0),
+    (43.8065, 6.3735, 1260.0),
+    (43.8010, 6.3820, 1310.0),
+    (43.7965, 6.3710, 1245.0),
+    (43.7930, 6.3590, 1160.0),
+    (43.7955, 6.3465, 1090.0),
+    (43.8020, 6.3350, 1030.0),
+    (43.8125, 6.3250, 985.0),
+    (43.8255, 6.3190, 945.0),
+    (43.8385, 6.3195, 920.0),
+];
+
+pub(crate) fn preset_waypoints(route_id: &str) -> Option<&'static [(f64, f64, f64)]> {
+    match route_id {
+        "alpe-dhuez-21-virages" => Some(&ALPE_WAYPOINTS),
+        "corniche-dor-esterel" => Some(&CORNICHE_WAYPOINTS),
+        "col-du-galibier-lautaret" => Some(&GALIBIER_WAYPOINTS),
+        "mont-ventoux-bedoin" => Some(&VENTOUX_WAYPOINTS),
+        "gorges-du-verdon-cretes" => Some(&VERDON_WAYPOINTS),
+        _ => None,
+    }
+}
+
+fn build_manifest_from_raw(
     id: &str,
     name: &str,
     region: &str,
     country: &str,
-    waypoints: &[(f64, f64, f64)],
+    raw: &[RawTrackPoint],
 ) -> RouteManifest {
-    let raw: Vec<RawTrackPoint> = waypoints
-        .iter()
-        .map(|&(lat, lon, alt_m)| RawTrackPoint { lat, lon, alt_m })
-        .collect();
-    let mut points = resample_track(&raw, 20.0);
+    let mut points = resample_track(raw, 20.0);
     let alts: Vec<f64> = points.iter().map(|p| p.alt_m).collect();
     let smoothed = smooth_elevation_savgol(&alts);
     for (p, alt) in points.iter_mut().zip(smoothed) {
@@ -42,159 +158,87 @@ fn build_manifest_from_waypoints(
         avg_grade_pct: stats.avg_grade_pct,
         difficulty: stats.difficulty,
         video_file: None,
+        video_url: None,
         thumbnail_file: Some("thumb.svg".to_string()),
+        thumbnail_url: None,
         points,
     }
 }
 
+fn build_manifest_from_waypoints(
+    id: &str,
+    name: &str,
+    region: &str,
+    country: &str,
+    waypoints: &[(f64, f64, f64)],
+) -> RouteManifest {
+    let raw: Vec<RawTrackPoint> = waypoints
+        .iter()
+        .map(|&(lat, lon, alt_m)| RawTrackPoint { lat, lon, alt_m })
+        .collect();
+    build_manifest_from_raw(id, name, region, country, &raw)
+}
+
+pub(crate) async fn build_snapped_manifest(
+    id: &str,
+    name: &str,
+    region: &str,
+    country: &str,
+    waypoints: &[(f64, f64, f64)],
+) -> RouteManifest {
+    if let Some(snapped) = fetch_osrm_road_track(waypoints).await {
+        return build_manifest_from_raw(id, name, region, country, &snapped);
+    }
+    build_manifest_from_waypoints(id, name, region, country, waypoints)
+}
+
 pub fn build_alpe_dhuez_manifest() -> RouteManifest {
-    let waypoints: [(f64, f64, f64); 25] = [
-        (45.0558, 6.0308, 720.0),
-        (45.0598, 6.0345, 775.0),
-        (45.0630, 6.0398, 835.0),
-        (45.0652, 6.0365, 888.0),
-        (45.0680, 6.0422, 945.0),
-        (45.0702, 6.0385, 995.0),
-        (45.0728, 6.0450, 1052.0),
-        (45.0748, 6.0410, 1105.0),
-        (45.0772, 6.0472, 1160.0),
-        (45.0790, 6.0432, 1210.0),
-        (45.0815, 6.0498, 1265.0),
-        (45.0832, 6.0458, 1315.0),
-        (45.0852, 6.0522, 1365.0),
-        (45.0868, 6.0485, 1412.0),
-        (45.0882, 6.0552, 1460.0),
-        (45.0855, 6.0590, 1502.0),
-        (45.0888, 6.0620, 1545.0),
-        (45.0858, 6.0652, 1590.0),
-        (45.0890, 6.0682, 1638.0),
-        (45.0862, 6.0715, 1685.0),
-        (45.0895, 6.0742, 1730.0),
-        (45.0915, 6.0712, 1770.0),
-        (45.0938, 6.0750, 1805.0),
-        (45.0920, 6.0702, 1825.0),
-        (45.0910, 6.0680, 1840.0),
-    ];
     build_manifest_from_waypoints(
         "alpe-dhuez-21-virages",
         "L'Alpe d'Huez — 21 Virages",
         "Isère · Alpes",
         "France",
-        &waypoints,
+        &ALPE_WAYPOINTS,
     )
 }
 
 pub fn build_corniche_dor_manifest() -> RouteManifest {
-    let waypoints: [(f64, f64, f64); 19] = [
-        (43.4180, 6.8070, 12.0),
-        (43.4152, 6.8195, 28.0),
-        (43.4138, 6.8325, 42.0),
-        (43.4165, 6.8450, 18.0),
-        (43.4220, 6.8548, 8.0),
-        (43.4288, 6.8625, 36.0),
-        (43.4310, 6.8745, 58.0),
-        (43.4342, 6.8855, 24.0),
-        (43.4395, 6.8935, 14.0),
-        (43.4455, 6.9012, 48.0),
-        (43.4502, 6.9085, 64.0),
-        (43.4555, 6.9150, 32.0),
-        (43.4612, 6.9195, 22.0),
-        (43.4660, 6.9245, 52.0),
-        (43.4708, 6.9290, 74.0),
-        (43.4755, 6.9328, 40.0),
-        (43.4805, 6.9372, 26.0),
-        (43.4860, 6.9425, 56.0),
-        (43.4925, 6.9485, 35.0),
-    ];
     build_manifest_from_waypoints(
         "corniche-dor-esterel",
         "Corniche d'Or — Massif de l'Estérel",
         "Var · Côte d'Azur",
         "France",
-        &waypoints,
+        &CORNICHE_WAYPOINTS,
     )
 }
 
 pub fn build_galibier_manifest() -> RouteManifest {
-    let waypoints: [(f64, f64, f64); 15] = [
-        (45.0353, 6.4050, 2057.0),
-        (45.0398, 6.4095, 2095.0),
-        (45.0438, 6.4148, 2138.0),
-        (45.0472, 6.4105, 2180.0),
-        (45.0508, 6.4162, 2228.0),
-        (45.0532, 6.4112, 2274.0),
-        (45.0562, 6.4175, 2325.0),
-        (45.0585, 6.4125, 2372.0),
-        (45.0608, 6.4182, 2420.0),
-        (45.0628, 6.4132, 2468.0),
-        (45.0642, 6.4178, 2515.0),
-        (45.0655, 6.4128, 2558.0),
-        (45.0645, 6.4098, 2595.0),
-        (45.0658, 6.4062, 2622.0),
-        (45.0641, 6.4077, 2642.0),
-    ];
     build_manifest_from_waypoints(
         "col-du-galibier-lautaret",
         "Col du Galibier par le Lautaret",
         "Hautes-Alpes · Savoie",
         "France",
-        &waypoints,
+        &GALIBIER_WAYPOINTS,
     )
 }
 
 pub fn build_ventoux_manifest() -> RouteManifest {
-    let waypoints: [(f64, f64, f64); 18] = [
-        (44.1225, 5.1795, 300.0),
-        (44.1295, 5.1950, 390.0),
-        (44.1368, 5.2110, 485.0),
-        (44.1425, 5.2260, 590.0),
-        (44.1490, 5.2410, 710.0),
-        (44.1552, 5.2555, 835.0),
-        (44.1610, 5.2685, 960.0),
-        (44.1655, 5.2800, 1085.0),
-        (44.1695, 5.2910, 1210.0),
-        (44.1720, 5.3005, 1320.0),
-        (44.1748, 5.3095, 1418.0),
-        (44.1765, 5.3010, 1495.0),
-        (44.1782, 5.2925, 1575.0),
-        (44.1760, 5.2845, 1650.0),
-        (44.1745, 5.2785, 1725.0),
-        (44.1732, 5.2740, 1795.0),
-        (44.1740, 5.2768, 1858.0),
-        (44.1736, 5.2786, 1910.0),
-    ];
     build_manifest_from_waypoints(
         "mont-ventoux-bedoin",
         "Mont Ventoux par Bédoin",
         "Vaucluse · Provence",
         "France",
-        &waypoints,
+        &VENTOUX_WAYPOINTS,
     )
 }
 
 pub fn build_gorges_verdon_manifest() -> RouteManifest {
-    let waypoints: [(f64, f64, f64); 14] = [
-        (43.8465, 6.3220, 910.0),
-        (43.8380, 6.3340, 955.0),
-        (43.8295, 6.3455, 1020.0),
-        (43.8215, 6.3560, 1110.0),
-        (43.8130, 6.3645, 1185.0),
-        (43.8065, 6.3735, 1260.0),
-        (43.8010, 6.3820, 1310.0),
-        (43.7965, 6.3710, 1245.0),
-        (43.7930, 6.3590, 1160.0),
-        (43.7955, 6.3465, 1090.0),
-        (43.8020, 6.3350, 1030.0),
-        (43.8125, 6.3250, 985.0),
-        (43.8255, 6.3190, 945.0),
-        (43.8385, 6.3195, 920.0),
-    ];
     build_manifest_from_waypoints(
         "gorges-du-verdon-cretes",
         "Route des Crêtes — Gorges du Verdon",
         "Alpes-de-Haute-Provence",
         "France",
-        &waypoints,
+        &VERDON_WAYPOINTS,
     )
 }
 
@@ -265,52 +309,159 @@ pub fn ensure_demo_routes(library: &RouteLibrary) -> Result<Vec<RouteManifest>> 
     Ok(demos)
 }
 
-pub fn ensure_demo_video_if_ffmpeg(
+fn migrate_synthetic_alpe_video(library: &RouteLibrary) -> Result<()> {
+    let Ok(mut manifest) = library.load_manifest("alpe-dhuez-21-virages") else {
+        return Ok(());
+    };
+    let video_path = library.route_dir(&manifest.id).join("video.mp4");
+    let has_synthetic_local_video = video_path
+        .metadata()
+        .is_ok_and(|meta| meta.len() < MIN_REAL_VIDEO_BYTES);
+    let has_broken_local_video = manifest.video_file.is_some() && !video_path.is_file();
+
+    if has_synthetic_local_video {
+        let _ = fs::remove_file(&video_path);
+    }
+
+    if has_synthetic_local_video || has_broken_local_video {
+        manifest.video_file = None;
+        if manifest.video_url.is_none() {
+            manifest.visual_mode = VisualMode::StreetView;
+            for pt in &mut manifest.points {
+                pt.video_sec = None;
+            }
+        }
+        library.save_manifest(&manifest)?;
+    }
+
+    Ok(())
+}
+
+fn has_real_video_route(library: &RouteLibrary, manifests: &[RouteManifest]) -> bool {
+    manifests.iter().any(|m| {
+        m.video_url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("http"))
+            || m.video_file.as_deref().is_some_and(|file| {
+                library
+                    .route_dir(&m.id)
+                    .join(file)
+                    .metadata()
+                    .is_ok_and(|meta| meta.len() >= MIN_REAL_VIDEO_BYTES)
+            })
+    })
+}
+
+async fn ensure_panoramax_climb(
     library: &RouteLibrary,
-    route_id: &str,
-) -> Result<Option<PathBuf>> {
-    let ffmpeg_check = Command::new("ffmpeg").arg("-version").output();
-    if ffmpeg_check.is_err() {
-        return Ok(None);
+    panoramax: &PanoramaxClient,
+    id: &str,
+    name: &str,
+    region: &str,
+    country: &str,
+    waypoints: &[(f64, f64, f64)],
+) -> Result<()> {
+    let needs_upgrade = match library.load_manifest(id) {
+        Ok(existing) => !existing.points.iter().any(|p| p.pano_url.is_some()),
+        Err(_) => true,
+    };
+    if !needs_upgrade {
+        return Ok(());
     }
 
-    let mut manifest = library.load_manifest(route_id)?;
-    let dir = library.route_dir(route_id);
-    let video_path = dir.join("video.mp4");
-    if video_path.exists() {
-        return Ok(Some(video_path));
-    }
+    let mut manifest = build_snapped_manifest(id, name, region, country, waypoints).await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(10),
+        panoramax.populate_window(&mut manifest.points, 0.0, 1500.0, 60.0),
+    )
+    .await;
+    manifest.thumbnail_url = manifest.points.iter().find_map(|p| p.pano_url.clone());
 
-    let status = Command::new("ffmpeg")
-        .args([
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=size=640x360:rate=30:duration=30",
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-preset",
-            "ultrafast",
-            "-movflags",
-            "+faststart",
-        ])
-        .arg(&video_path)
-        .output()
-        .map_err(VelowayError::Io)?;
-
-    if !status.status.success() {
-        return Ok(None);
-    }
-
-    manifest.visual_mode = VisualMode::Video;
-    manifest.video_file = Some("video.mp4".to_string());
-    assign_slope_weighted_video_times(&mut manifest.points, 30.0);
+    let dir = library.route_dir(&manifest.id);
+    fs::create_dir_all(&dir)?;
+    let svg = generate_route_thumbnail_svg(&manifest);
+    fs::write(dir.join("thumb.svg"), svg)?;
     library.save_manifest(&manifest)?;
 
-    Ok(Some(video_path))
+    Ok(())
+}
+
+pub async fn ensure_starter_routes(library: &RouteLibrary) -> Result<Vec<RouteManifest>> {
+    migrate_synthetic_alpe_video(library)?;
+
+    let existing = library.list_manifests()?;
+    if !has_real_video_route(library, &existing) {
+        let menglonnais_url =
+            format!("{INCYCLIST_PUBLIC_API}/e28066cd-5c00-462f-97a5-07ce2e8e1aae");
+        let landes_url = format!("{INCYCLIST_PUBLIC_API}/5c33bda2-ba11-4687-a903-a4c0b2050a30");
+        let deister_url = format!("{MEISTERLAMPE_API}/ff2a7a20-3b9b-4a55-be62-303b7e0b96ee");
+
+        let (r1, r2, r3) = tokio::join!(
+            install_incyclist_api_route(
+                &menglonnais_url,
+                "incyclist-e28066cd-5c00-462f-97a5-07ce2e8e1aae",
+                "Menglonnais — Drôme / Vercors",
+                "France",
+                Some("https://cycling.vangestel.online/incyclist/FR_Le_petit_Menglonnais.mp4"),
+                Some("https://cycling.vangestel.online/img/le_petit_menglonnais_preview.png"),
+                library,
+            ),
+            install_incyclist_api_route(
+                &landes_url,
+                "incyclist-5c33bda2-ba11-4687-a903-a4c0b2050a30",
+                "Landes de Gascogne",
+                "France",
+                Some("https://videos.incyclist-cdn.com/FR_Landes.mp4"),
+                Some("https://videos.incyclist.com/FR_Landes_preview.png"),
+                library,
+            ),
+            install_incyclist_api_route(
+                &deister_url,
+                "meisterlampe-ff2a7a20-3b9b-4a55-be62-303b7e0b96ee",
+                "Nienstedter Pass — Deister",
+                "Allemagne",
+                Some("https://meisterlampe0082.ebeling-hoppe.de/rlv/media/harkenbleck-deister-messenkamp/harkenbleck-deister-messenkamp.mp4"),
+                Some("https://meisterlampe0082.ebeling-hoppe.de/rlv/media/harkenbleck-deister-messenkamp/harkenbleck-deister-messenkamp.webp"),
+                library,
+            ),
+        );
+
+        if let Err(err) = r1 {
+            warn!("Impossible d'installer Menglonnais au démarrage : {err}");
+        }
+        if let Err(err) = r2 {
+            warn!("Impossible d'installer Landes de Gascogne au démarrage : {err}");
+        }
+        if let Err(err) = r3 {
+            warn!("Impossible d'installer Nienstedter Pass au démarrage : {err}");
+        }
+    }
+
+    let panoramax = PanoramaxClient::new();
+    let (alpe_res, galibier_res) = tokio::join!(
+        ensure_panoramax_climb(
+            library,
+            &panoramax,
+            "alpe-dhuez-21-virages",
+            "L'Alpe d'Huez — 21 Virages",
+            "Isère · Alpes",
+            "France",
+            &ALPE_WAYPOINTS,
+        ),
+        ensure_panoramax_climb(
+            library,
+            &panoramax,
+            "col-du-galibier-lautaret",
+            "Col du Galibier par le Lautaret",
+            "Hautes-Alpes · Savoie",
+            "France",
+            &GALIBIER_WAYPOINTS,
+        ),
+    );
+    alpe_res?;
+    galibier_res?;
+
+    library.list_manifests()
 }
 
 #[cfg(test)]
@@ -347,5 +498,32 @@ mod tests {
 
         let second_call = ensure_demo_routes(&library).expect("idempotent");
         assert_eq!(second_call.len(), 3);
+    }
+
+    #[test]
+    fn migrates_small_synthetic_alpe_video_back_to_streetview() {
+        let dir = tempdir().expect("tempdir");
+        let library = RouteLibrary::new(dir.path().join("routes"));
+        ensure_demo_routes(&library).expect("seed demos");
+
+        let mut alpe = library
+            .load_manifest("alpe-dhuez-21-virages")
+            .expect("load alpe");
+        alpe.visual_mode = VisualMode::Video;
+        alpe.video_file = Some("video.mp4".to_string());
+        alpe.points[0].video_sec = Some(0.0);
+        library.save_manifest(&alpe).expect("save fake video");
+        let fake_mp4 = library.route_dir(&alpe.id).join("video.mp4");
+        fs::write(&fake_mp4, vec![0u8; 1024]).expect("write tiny fake mp4");
+
+        migrate_synthetic_alpe_video(&library).expect("migrate");
+
+        assert!(!fake_mp4.exists());
+        let migrated = library
+            .load_manifest("alpe-dhuez-21-virages")
+            .expect("reload alpe");
+        assert_eq!(migrated.visual_mode, VisualMode::StreetView);
+        assert!(migrated.video_file.is_none());
+        assert!(migrated.points[0].video_sec.is_none());
     }
 }

@@ -8,15 +8,22 @@ use serde::Deserialize;
 
 use crate::demo::{
     build_alpe_dhuez_manifest, build_corniche_dor_manifest, build_galibier_manifest,
-    build_gorges_verdon_manifest, build_ventoux_manifest, generate_route_thumbnail_svg,
+    build_gorges_verdon_manifest, build_snapped_manifest, build_ventoux_manifest,
+    generate_route_thumbnail_svg, preset_waypoints,
 };
-use crate::elevation::compute_grades_and_gain;
+use crate::elevation::{
+    assign_slope_weighted_video_times, bearing_deg, compute_grades_and_gain, haversine_distance_m,
+};
 use crate::route::{
     parse_epm_or_rlv_xml, parse_gpx, slugify, PanoramaxClient, RouteLibrary, RouteManifest,
 };
-use crate::types::{CatalogEntry, Difficulty, DownloadProgress, DownloadStatus, VisualMode};
+use crate::types::{
+    CatalogEntry, Difficulty, DownloadProgress, DownloadStatus, RoutePoint, VisualMode,
+};
 use crate::{Result, VelowayError};
 
+pub const INCYCLIST_PUBLIC_API: &str = "https://dlws.incyclist.com/api/v1/routes";
+pub const MEISTERLAMPE_API: &str = "https://meisterlampe0082.ebeling-hoppe.de/rlv/api/v1/routes";
 pub const VANGESTEL_CATALOG_URL: &str = "https://cycling.vangestel.online/indoor/videos/";
 
 #[derive(Debug, Deserialize)]
@@ -34,6 +41,99 @@ struct RemoteRouteDescription {
     source_name: Option<String>,
     page_url: Option<String>,
     download_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IncyclistListRoute {
+    id: String,
+    title: String,
+    #[serde(default)]
+    distance: Option<f64>,
+    #[serde(default)]
+    elevation: Option<f64>,
+    #[serde(default)]
+    country: Option<String>,
+    #[serde(default)]
+    preview_url: Option<String>,
+    #[serde(default)]
+    provider: Option<IncyclistProvider>,
+    #[serde(default)]
+    video: Option<IncyclistVideoInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IncyclistProvider {
+    #[serde(default)]
+    url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IncyclistVideoInfo {
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    format: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IncyclistDetailRoute {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    distance: Option<f64>,
+    #[serde(default)]
+    elevation: Option<f64>,
+    #[serde(default)]
+    country: Option<String>,
+    #[serde(default)]
+    preview_url: Option<String>,
+    #[serde(default)]
+    points: Option<Vec<IncyclistPoint>>,
+    #[serde(default)]
+    decoded: Option<Vec<IncyclistPoint>>,
+    #[serde(default)]
+    video: Option<IncyclistDetailVideo>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IncyclistPoint {
+    #[serde(default)]
+    lat: Option<f64>,
+    #[serde(default, alias = "lon")]
+    lng: Option<f64>,
+    #[serde(default)]
+    elevation: Option<f64>,
+    #[serde(default)]
+    route_distance: Option<f64>,
+    #[serde(default)]
+    distance: Option<f64>,
+    #[serde(default)]
+    slope: Option<f64>,
+    #[serde(default)]
+    heading: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IncyclistDetailVideo {
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    mappings: Vec<IncyclistVideoMapping>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IncyclistVideoMapping {
+    #[serde(default)]
+    time: Option<f64>,
+    #[serde(default)]
+    distance: Option<f64>,
 }
 
 pub fn curated_catalog_entries() -> Vec<CatalogEntry> {
@@ -113,37 +213,443 @@ pub fn curated_catalog_entries() -> Vec<CatalogEntry> {
             download_url: None,
             installed: false,
         },
-        CatalogEntry {
-            id: "vg-col-de-la-bonette".to_string(),
-            name: "Col de la Bonette (RLV Communauté)".to_string(),
-            region: "Alpes-Maritimes".to_string(),
-            country: "France".to_string(),
-            distance_m: 24_000.0,
-            elevation_gain_m: 1_589.0,
-            difficulty: Difficulty::Montagne,
-            codec: "H.264 MP4".to_string(),
-            size_label: "2,4 Go".to_string(),
-            source_name: "Van Gestel RLV".to_string(),
-            page_url: VANGESTEL_CATALOG_URL.to_string(),
-            download_url: None,
-            installed: false,
-        },
-        CatalogEntry {
-            id: "vg-col-du-tourmalet".to_string(),
-            name: "Col du Tourmalet par Luz-Saint-Sauveur".to_string(),
-            region: "Hautes-Pyrénées".to_string(),
-            country: "France".to_string(),
-            distance_m: 18_600.0,
-            elevation_gain_m: 1_404.0,
-            difficulty: Difficulty::Montagne,
-            codec: "H.264 MP4".to_string(),
-            size_label: "1,9 Go".to_string(),
-            source_name: "Van Gestel RLV".to_string(),
-            page_url: VANGESTEL_CATALOG_URL.to_string(),
-            download_url: None,
-            installed: false,
-        },
     ]
+}
+
+fn map_country_code(code: Option<&str>, title: &str) -> String {
+    let normalized = code.unwrap_or("").trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "fr" | "france" => "France".to_string(),
+        "de" | "germany" | "deutschland" | "allemagne" => "Allemagne".to_string(),
+        "be" | "belgium" | "belgique" => "Belgique".to_string(),
+        "it" | "italy" | "italie" => "Italie".to_string(),
+        "gr" | "greece" | "grece" | "grèce" => "Grèce".to_string(),
+        "es" | "spain" | "espagne" => "Espagne".to_string(),
+        "ch" | "switzerland" | "suisse" => "Suisse".to_string(),
+        "at" | "austria" | "autriche" => "Autriche".to_string(),
+        "nl" | "netherlands" | "pays-bas" => "Pays-Bas".to_string(),
+        "" => {
+            let upper = title.to_ascii_uppercase();
+            if upper.starts_with("FR_") || upper.starts_with("FR ") {
+                "France".to_string()
+            } else if upper.starts_with("DE_") || upper.starts_with("DE ") {
+                "Allemagne".to_string()
+            } else if upper.starts_with("BE_") || upper.starts_with("BE ") {
+                "Belgique".to_string()
+            } else if upper.starts_with("IT_") || upper.starts_with("IT ") {
+                "Italie".to_string()
+            } else if upper.starts_with("GR_") || upper.starts_with("GR ") {
+                "Grèce".to_string()
+            } else {
+                "Europe".to_string()
+            }
+        }
+        other => other.to_uppercase(),
+    }
+}
+
+fn normalize_incyclist_title(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("LaonParis") {
+        "Laon – Paris".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn infer_region_for_title(title: &str, country: &str) -> String {
+    let lower = title.to_ascii_lowercase();
+    if lower.contains("menglonnais") {
+        "Drôme · Vercors".to_string()
+    } else if lower.contains("landes") {
+        "Landes · Nouvelle-Aquitaine".to_string()
+    } else if lower.contains("laon") && lower.contains("paris") {
+        "Aisne · Île-de-France".to_string()
+    } else if lower.contains("nienstedter") || lower.contains("deister") {
+        "Basse-Saxe · Deister".to_string()
+    } else if lower.contains("polygyros") {
+        "Chalcidique".to_string()
+    } else if lower.contains("arnbach") {
+        "Bavière".to_string()
+    } else {
+        country.to_string()
+    }
+}
+
+fn is_playable_mp4_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let path_part = lower.split(['?', '#']).next().unwrap_or("");
+    (lower.starts_with("https://") || lower.starts_with("http://")) && path_part.ends_with(".mp4")
+}
+
+fn parse_incyclist_api_list(
+    items: Vec<IncyclistListRoute>,
+    base_api_url: &str,
+    id_prefix: &str,
+    source_name: &str,
+    default_page_url: &str,
+) -> Vec<CatalogEntry> {
+    let mut entries = Vec::new();
+    for item in items {
+        let has_playable_mp4 = item
+            .video
+            .as_ref()
+            .and_then(|v| v.url.as_deref())
+            .is_some_and(is_playable_mp4_url);
+        if !has_playable_mp4 {
+            continue;
+        }
+        if item
+            .video
+            .as_ref()
+            .and_then(|v| v.format.as_deref())
+            .is_some_and(|fmt| fmt.eq_ignore_ascii_case("mov"))
+        {
+            continue;
+        }
+
+        let name = normalize_incyclist_title(&item.title);
+        let country = map_country_code(item.country.as_deref(), &name);
+        let region = infer_region_for_title(&name, &country);
+        let distance_m = item.distance.unwrap_or(15_000.0).max(100.0);
+        let elevation_gain_m = item.elevation.unwrap_or(0.0).max(0.0);
+        let difficulty = if elevation_gain_m >= 500.0 {
+            Difficulty::Montagne
+        } else if elevation_gain_m >= 150.0 {
+            Difficulty::Vallonne
+        } else {
+            Difficulty::Plat
+        };
+        let page_url = item
+            .provider
+            .as_ref()
+            .and_then(|p| p.url.clone())
+            .filter(|u| u.starts_with("http"))
+            .or_else(|| item.preview_url.clone().filter(|u| u.starts_with("http")))
+            .unwrap_or_else(|| default_page_url.to_string());
+
+        entries.push(CatalogEntry {
+            id: format!("{id_prefix}-{}", item.id),
+            name,
+            region,
+            country,
+            distance_m,
+            elevation_gain_m,
+            difficulty,
+            codec: "H.264 Streaming".to_string(),
+            size_label: "Streaming HD".to_string(),
+            source_name: source_name.to_string(),
+            page_url,
+            download_url: Some(format!(
+                "{}/{}",
+                base_api_url.trim_end_matches('/'),
+                item.id
+            )),
+            installed: false,
+        });
+    }
+
+    if id_prefix == "incyclist" {
+        entries.sort_by_key(|entry| {
+            let lower = entry.name.to_ascii_lowercase();
+            let fr_rank = if lower.contains("menglonnais") {
+                0u8
+            } else if lower.contains("landes") {
+                1u8
+            } else if lower.contains("laon") {
+                2u8
+            } else if entry.country == "France" {
+                3u8
+            } else {
+                4u8
+            };
+            (fr_rank, entry.name.clone())
+        });
+    }
+
+    entries
+}
+
+fn interpolate_video_mapping(table: &[(f64, f64)], dist_m: f64) -> Option<f64> {
+    if table.is_empty() {
+        return None;
+    }
+    if table.len() == 1 || dist_m <= table[0].0 {
+        return Some(table[0].1);
+    }
+    let last = table[table.len() - 1];
+    if dist_m >= last.0 {
+        return Some(last.1);
+    }
+    let idx = table
+        .partition_point(|&(d, _)| d <= dist_m)
+        .clamp(1, table.len() - 1);
+    let (d0, t0) = table[idx - 1];
+    let (d1, t1) = table[idx];
+    if (d1 - d0).abs() < 1e-6 {
+        Some(t0)
+    } else {
+        let frac = (dist_m - d0) / (d1 - d0);
+        Some(t0 + (t1 - t0) * frac)
+    }
+}
+
+fn build_manifest_from_incyclist_detail(
+    detail: IncyclistDetailRoute,
+    id_slug: &str,
+    fallback_title: &str,
+    fallback_country: &str,
+    fallback_video_url: Option<&str>,
+    fallback_preview_url: Option<&str>,
+) -> Result<RouteManifest> {
+    let video_url = detail
+        .video
+        .as_ref()
+        .and_then(|v| v.url.as_deref())
+        .filter(|u| is_playable_mp4_url(u))
+        .or_else(|| fallback_video_url.filter(|u| is_playable_mp4_url(u)))
+        .map(ToString::to_string)
+        .ok_or_else(|| {
+            VelowayError::InvalidRoute(
+                "Aucune URL vidéo MP4 valide pour ce parcours streaming".to_string(),
+            )
+        })?;
+
+    let preview_url = detail
+        .preview_url
+        .as_deref()
+        .filter(|u| u.starts_with("http"))
+        .or_else(|| fallback_preview_url.filter(|u| u.starts_with("http")))
+        .map(ToString::to_string);
+
+    let raw_points = detail.points.or(detail.decoded).unwrap_or_default();
+    if raw_points.len() < 2 {
+        return Err(VelowayError::InvalidRoute(
+            "Le parcours API ne contient pas assez de points GPS".to_string(),
+        ));
+    }
+
+    let mut points = Vec::with_capacity(raw_points.len());
+    let mut cum_dist = 0.0_f64;
+    let mut prev_coords: Option<(f64, f64)> = None;
+    let mut has_explicit_slopes = false;
+
+    for raw in &raw_points {
+        let lat = raw.lat.unwrap_or(0.0);
+        let lon = raw.lng.unwrap_or(0.0);
+        let dist_m = if let Some(rd) = raw.route_distance.filter(|d| d.is_finite() && *d >= 0.0) {
+            cum_dist = cum_dist.max(rd);
+            cum_dist
+        } else if let Some(step) = raw.distance.filter(|d| d.is_finite() && *d >= 0.0) {
+            cum_dist += step;
+            cum_dist
+        } else if let Some((plat, plon)) = prev_coords {
+            cum_dist += haversine_distance_m(plat, plon, lat, lon);
+            cum_dist
+        } else {
+            0.0
+        };
+        prev_coords = Some((lat, lon));
+
+        let slope = raw
+            .slope
+            .filter(|s| s.is_finite())
+            .map(|s| s.clamp(-25.0, 25.0));
+        if slope.is_some_and(|s| s.abs() > 1e-4) {
+            has_explicit_slopes = true;
+        }
+
+        let alt_m = raw.elevation.filter(|e| e.is_finite()).unwrap_or(0.0);
+        let heading = raw
+            .heading
+            .filter(|h| h.is_finite())
+            .map(|h| h.rem_euclid(360.0))
+            .unwrap_or(f64::NAN);
+
+        points.push(RoutePoint {
+            dist_m,
+            lat,
+            lon,
+            alt_m,
+            grade_pct: slope.unwrap_or(0.0),
+            bearing_deg: heading,
+            video_sec: None,
+            pano_url: None,
+        });
+    }
+
+    for i in 0..points.len() {
+        if !points[i].bearing_deg.is_finite() {
+            if i + 1 < points.len() {
+                points[i].bearing_deg = bearing_deg(
+                    points[i].lat,
+                    points[i].lon,
+                    points[i + 1].lat,
+                    points[i + 1].lon,
+                );
+            } else if i > 0 {
+                points[i].bearing_deg = points[i - 1].bearing_deg;
+            } else {
+                points[i].bearing_deg = 0.0;
+            }
+        }
+    }
+
+    let (elevation_gain_m, max_grade_pct, avg_grade_pct, difficulty) = if has_explicit_slopes {
+        let mut max_g = 0.0_f64;
+        for pt in &points {
+            if pt.grade_pct > max_g {
+                max_g = pt.grade_pct;
+            }
+        }
+        let mut gain = 0.0_f64;
+        let mut ref_alt = points[0].alt_m;
+        for pt in &points[1..] {
+            if pt.alt_m >= ref_alt + 1.5 {
+                gain += pt.alt_m - ref_alt;
+                ref_alt = pt.alt_m;
+            } else if pt.alt_m <= ref_alt - 1.5 {
+                ref_alt = pt.alt_m;
+            }
+        }
+        let total_gain = if gain > 1.0 {
+            gain
+        } else {
+            detail.elevation.unwrap_or(0.0).max(0.0)
+        };
+        let total_dist = points
+            .last()
+            .map(|p| p.dist_m)
+            .unwrap_or(detail.distance.unwrap_or(1.0))
+            .max(1.0);
+        let avg_g = (total_gain / total_dist) * 100.0;
+        let gain_per_km = total_gain / (total_dist / 1000.0);
+        let diff = if total_gain >= 500.0 || max_g >= 9.0 || gain_per_km >= 30.0 {
+            Difficulty::Montagne
+        } else if total_gain >= 150.0 || max_g >= 5.0 || gain_per_km >= 10.0 {
+            Difficulty::Vallonne
+        } else {
+            Difficulty::Plat
+        };
+        (total_gain, max_g, avg_g, diff)
+    } else {
+        let stats = compute_grades_and_gain(&mut points);
+        (
+            stats.total_gain_m,
+            stats.max_grade_pct,
+            stats.avg_grade_pct,
+            stats.difficulty,
+        )
+    };
+
+    let mut mapping_table: Vec<(f64, f64)> = detail
+        .video
+        .as_ref()
+        .map(|v| {
+            let mut pairs = Vec::with_capacity(v.mappings.len());
+            for m in &v.mappings {
+                if let (Some(d), Some(t)) = (m.distance, m.time) {
+                    if d.is_finite() && t.is_finite() && d >= 0.0 && t >= 0.0 {
+                        pairs.push((d, t));
+                    }
+                }
+            }
+            pairs
+        })
+        .unwrap_or_default();
+    mapping_table.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let distance_m = points
+        .last()
+        .map(|p| p.dist_m)
+        .filter(|&d| d > 0.0)
+        .or(detail.distance)
+        .unwrap_or(0.0);
+
+    if mapping_table.len() >= 2 {
+        for pt in &mut points {
+            pt.video_sec = interpolate_video_mapping(&mapping_table, pt.dist_m);
+        }
+    } else {
+        let est_duration = (distance_m / 6.5).max(60.0);
+        assign_slope_weighted_video_times(&mut points, est_duration);
+    }
+
+    let raw_title = detail
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or(fallback_title);
+    let name = normalize_incyclist_title(raw_title);
+
+    let mapped_country = map_country_code(detail.country.as_deref(), &name);
+    let country = if mapped_country == "Europe" && !fallback_country.trim().is_empty() {
+        fallback_country.to_string()
+    } else {
+        mapped_country
+    };
+    let region = infer_region_for_title(&name, &country);
+
+    Ok(RouteManifest {
+        id: slugify(id_slug),
+        name,
+        region,
+        country,
+        visual_mode: VisualMode::Video,
+        distance_m,
+        elevation_gain_m,
+        max_grade_pct,
+        avg_grade_pct,
+        difficulty,
+        video_file: None,
+        video_url: Some(video_url),
+        thumbnail_file: Some("thumb.svg".to_string()),
+        thumbnail_url: preview_url,
+        points,
+    })
+}
+
+pub async fn install_incyclist_api_route(
+    detail_url: &str,
+    id_slug: &str,
+    fallback_title: &str,
+    fallback_country: &str,
+    fallback_video_url: Option<&str>,
+    fallback_preview_url: Option<&str>,
+    library: &RouteLibrary,
+) -> Result<RouteManifest> {
+    let client = reqwest::Client::builder()
+        .user_agent("Veloway/0.1 (indoor cycling simulator)")
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    let resp = client.get(detail_url).send().await?;
+    if !resp.status().is_success() {
+        return Err(VelowayError::InvalidRoute(format!(
+            "Échec de lecture du parcours API (HTTP {})",
+            resp.status()
+        )));
+    }
+    let detail: IncyclistDetailRoute = resp.json().await?;
+    let manifest = build_manifest_from_incyclist_detail(
+        detail,
+        id_slug,
+        fallback_title,
+        fallback_country,
+        fallback_video_url,
+        fallback_preview_url,
+    )?;
+
+    let dir = library.route_dir(&manifest.id);
+    fs::create_dir_all(&dir)?;
+    let svg = generate_route_thumbnail_svg(&manifest);
+    fs::write(dir.join("thumb.svg"), svg)?;
+    library.save_manifest(&manifest)?;
+
+    Ok(manifest)
 }
 
 fn strip_html_tags(input: &str) -> String {
@@ -209,21 +715,64 @@ fn decode_html_entities(input: &str) -> String {
     text
 }
 
-fn extract_first_href(html: &str) -> Option<String> {
+fn extract_attr_values(html: &str, attr_name: &str) -> Vec<String> {
     let lower = html.to_ascii_lowercase();
-    let idx = lower.find("href=")?;
-    let rest = &html[idx + 5..];
-    let quote = rest.chars().next()?;
-    if quote == '"' || quote == '\'' {
-        let after = &rest[1..];
-        let end = after.find(quote)?;
-        Some(after[..end].to_string())
-    } else {
-        let end = rest
-            .find(|c: char| c.is_whitespace() || c == '>')
-            .unwrap_or(rest.len());
-        Some(rest[..end].to_string())
+    let needle = format!("{attr_name}=");
+    let mut values = Vec::new();
+    let mut cursor = 0usize;
+
+    while let Some(rel) = lower[cursor..].find(&needle) {
+        let start = cursor + rel + needle.len();
+        if start >= html.len() {
+            break;
+        }
+        let rest = &html[start..];
+        let Some(first) = rest.chars().next() else {
+            break;
+        };
+        if first == '"' || first == '\'' {
+            let after = &rest[1..];
+            if let Some(end) = after.find(first) {
+                values.push(after[..end].to_string());
+                cursor = start + 1 + end + 1;
+            } else {
+                break;
+            }
+        } else {
+            let end = rest
+                .find(|c: char| c.is_whitespace() || c == '>')
+                .unwrap_or(rest.len());
+            values.push(rest[..end].to_string());
+            cursor = start + end;
+        }
     }
+
+    values
+}
+
+fn extract_first_href(html: &str) -> Option<String> {
+    extract_attr_values(html, "href").into_iter().next()
+}
+
+fn extract_first_zip_href(html: &str) -> Option<String> {
+    extract_attr_values(html, "href").into_iter().find(|href| {
+        let path = href
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        path.ends_with(".zip")
+    })
+}
+
+fn extract_first_tn_image_src(html: &str) -> Option<String> {
+    extract_attr_values(html, "src").into_iter().find(|src| {
+        let lower = src.to_ascii_lowercase();
+        lower.contains("_tn.jpg")
+            || lower.contains("_tn.jpeg")
+            || lower.contains("_tn.png")
+            || lower.contains("_tn.webp")
+    })
 }
 
 fn extract_tag_segments<'a>(html: &'a str, tag: &str) -> Vec<&'a str> {
@@ -265,6 +814,11 @@ fn parse_first_number(text: &str) -> Option<f64> {
 }
 
 fn resolve_url(base: &str, href: &str) -> String {
+    if let Ok(base_url) = reqwest::Url::parse(base) {
+        if let Ok(joined) = base_url.join(href) {
+            return joined.to_string();
+        }
+    }
     if href.starts_with("http://") || href.starts_with("https://") {
         href.to_string()
     } else if href.starts_with('/') {
@@ -304,9 +858,19 @@ pub fn parse_vangestel_html(html: &str) -> Vec<CatalogEntry> {
 
         let mut distance_m = 0.0;
         let mut elevation_gain_m = 0.0;
-        let mut size_label = "RLV".to_string();
+        let mut size_label = "Archive ZIP".to_string();
         let mut codec = "H.264 MP4".to_string();
-        let mut country = "Europe".to_string();
+        let mut country = if page_url.to_ascii_lowercase().contains("/france/") {
+            "France".to_string()
+        } else if page_url.to_ascii_lowercase().contains("/germany/") {
+            "Allemagne".to_string()
+        } else if page_url.to_ascii_lowercase().contains("/belgium/") {
+            "Belgique".to_string()
+        } else if page_url.to_ascii_lowercase().contains("/italy/") {
+            "Italie".to_string()
+        } else {
+            "Europe".to_string()
+        };
 
         for cell in &cells[1..] {
             let text = strip_html_tags(cell);
@@ -375,6 +939,45 @@ pub fn parse_vangestel_html(html: &str) -> Vec<CatalogEntry> {
     entries
 }
 
+async fn fetch_incyclist_entries(
+    client: &reqwest::Client,
+    base_api_url: &str,
+    id_prefix: &str,
+    source_name: &str,
+    default_page_url: &str,
+) -> Vec<CatalogEntry> {
+    let url = format!("{base_api_url}?type=video");
+    let Ok(resp) = client.get(&url).send().await else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(items) = resp.json::<Vec<IncyclistListRoute>>().await else {
+        return Vec::new();
+    };
+    parse_incyclist_api_list(
+        items,
+        base_api_url,
+        id_prefix,
+        source_name,
+        default_page_url,
+    )
+}
+
+async fn fetch_vangestel_entries(client: &reqwest::Client) -> Vec<CatalogEntry> {
+    let Ok(resp) = client.get(VANGESTEL_CATALOG_URL).send().await else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(html) = resp.text().await else {
+        return Vec::new();
+    };
+    parse_vangestel_html(&html)
+}
+
 pub async fn fetch_catalog(
     library: &RouteLibrary,
     custom_index_url: Option<&str>,
@@ -431,19 +1034,43 @@ pub async fn fetch_catalog(
         }
     }
 
-    if let Ok(resp) = client.get(VANGESTEL_CATALOG_URL).send().await {
-        if resp.status().is_success() {
-            if let Ok(html) = resp.text().await {
-                for entry in parse_vangestel_html(&html) {
-                    if seen.insert(entry.id.clone()) {
-                        entries.push(entry);
-                    }
-                }
-            }
+    let (incyclist_entries, meisterlampe_entries, vangestel_entries) = tokio::join!(
+        fetch_incyclist_entries(
+            &client,
+            INCYCLIST_PUBLIC_API,
+            "incyclist",
+            "Incyclist RLV",
+            "https://incyclist.com/",
+        ),
+        fetch_incyclist_entries(
+            &client,
+            MEISTERLAMPE_API,
+            "meisterlampe",
+            "Meisterlampe RLV",
+            "https://meisterlampe0082.ebeling-hoppe.de/rlv/",
+        ),
+        fetch_vangestel_entries(&client),
+    );
+
+    for entry in incyclist_entries {
+        if seen.insert(entry.id.clone()) {
+            entries.push(entry);
+        }
+    }
+
+    for entry in meisterlampe_entries {
+        if seen.insert(entry.id.clone()) {
+            entries.push(entry);
         }
     }
 
     for entry in curated_catalog_entries() {
+        if seen.insert(entry.id.clone()) {
+            entries.push(entry);
+        }
+    }
+
+    for entry in vangestel_entries {
         if seen.insert(entry.id.clone()) {
             entries.push(entry);
         }
@@ -458,7 +1085,10 @@ pub async fn fetch_catalog(
 
     for entry in &mut entries {
         let mapped_id = preset_route_id(&entry.id);
-        entry.installed = installed_ids.contains(&entry.id) || installed_ids.contains(mapped_id);
+        let slug_id = slugify(&entry.id);
+        entry.installed = installed_ids.contains(&entry.id)
+            || installed_ids.contains(mapped_id)
+            || installed_ids.contains(&slug_id);
     }
 
     entries
@@ -493,6 +1123,28 @@ fn build_preset_manifest(entry: &CatalogEntry) -> RouteManifest {
     }
 }
 
+async fn resolve_vangestel_zip_and_thumb(
+    client: &reqwest::Client,
+    page_url: &str,
+) -> Result<(String, Option<String>)> {
+    let resp = client.get(page_url).send().await?;
+    if !resp.status().is_success() {
+        return Err(VelowayError::InvalidRoute(format!(
+            "Page Van Gestel inaccessible (HTTP {})",
+            resp.status()
+        )));
+    }
+    let html = resp.text().await?;
+    let zip_href = extract_first_zip_href(&html).ok_or_else(|| {
+        VelowayError::InvalidRoute(
+            "Aucun lien d'archive ZIP trouvé sur la page Van Gestel".to_string(),
+        )
+    })?;
+    let zip_url = resolve_url(page_url, &zip_href);
+    let thumb_url = extract_first_tn_image_src(&html).map(|src| resolve_url(page_url, &src));
+    Ok((zip_url, thumb_url))
+}
+
 pub async fn install_catalog_entry<F>(
     entry: &CatalogEntry,
     library: &RouteLibrary,
@@ -501,7 +1153,80 @@ pub async fn install_catalog_entry<F>(
 where
     F: Fn(DownloadProgress) + Send + Sync,
 {
-    if let Some(ref download_url) = entry.download_url {
+    if entry.id.starts_with("incyclist-") || entry.id.starts_with("meisterlampe-") {
+        let detail_url = entry.download_url.as_deref().ok_or_else(|| {
+            VelowayError::InvalidRoute("URL de détail API manquante pour ce parcours".to_string())
+        })?;
+        on_progress(DownloadProgress {
+            catalog_id: entry.id.clone(),
+            status: DownloadStatus::Downloading,
+            progress_pct: 25.0,
+            message: format!("Récupération du profil et du flux HD de {}…", entry.name),
+        });
+        let manifest = match install_incyclist_api_route(
+            detail_url,
+            &entry.id,
+            &entry.name,
+            &entry.country,
+            None,
+            None,
+            library,
+        )
+        .await
+        {
+            Ok(m) => m,
+            Err(err) => {
+                on_progress(DownloadProgress {
+                    catalog_id: entry.id.clone(),
+                    status: DownloadStatus::Error,
+                    progress_pct: 0.0,
+                    message: err.to_string(),
+                });
+                return Err(err);
+            }
+        };
+        on_progress(DownloadProgress {
+            catalog_id: entry.id.clone(),
+            status: DownloadStatus::Ready,
+            progress_pct: 100.0,
+            message: "Parcours streaming HD prêt".to_string(),
+        });
+        return Ok(manifest);
+    }
+
+    let mut resolved_zip_url = entry.download_url.clone();
+    let mut scraped_thumb_url: Option<String> = None;
+
+    if entry.id.starts_with("vg-") && resolved_zip_url.is_none() {
+        on_progress(DownloadProgress {
+            catalog_id: entry.id.clone(),
+            status: DownloadStatus::Downloading,
+            progress_pct: 3.0,
+            message: format!("Recherche de l'archive ZIP pour {}…", entry.name),
+        });
+        let scrape_client = reqwest::Client::builder()
+            .user_agent("Veloway/0.1 (indoor cycling simulator)")
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        match resolve_vangestel_zip_and_thumb(&scrape_client, &entry.page_url).await {
+            Ok((zip_url, thumb_url)) => {
+                resolved_zip_url = Some(zip_url);
+                scraped_thumb_url = thumb_url;
+            }
+            Err(err) => {
+                on_progress(DownloadProgress {
+                    catalog_id: entry.id.clone(),
+                    status: DownloadStatus::Error,
+                    progress_pct: 0.0,
+                    message: err.to_string(),
+                });
+                return Err(err);
+            }
+        }
+    }
+
+    if let Some(ref download_url) = resolved_zip_url {
         on_progress(DownloadProgress {
             catalog_id: entry.id.clone(),
             status: DownloadStatus::Downloading,
@@ -559,6 +1284,7 @@ where
         fs::create_dir_all(&dir)?;
 
         let mut video_file: Option<String> = None;
+        let mut thumbnail_file: Option<String> = None;
         let mut parsed_points = None;
 
         let cursor = Cursor::new(bytes);
@@ -578,6 +1304,23 @@ where
                 let mut out = fs::File::create(&target)?;
                 out.write_all(&buf)?;
                 video_file = Some("video.mp4".to_string());
+            } else if thumbnail_file.is_none()
+                && (lower.ends_with(".jpg")
+                    || lower.ends_with(".jpeg")
+                    || lower.ends_with(".png")
+                    || lower.ends_with(".webp"))
+            {
+                let ext = if lower.ends_with(".png") {
+                    "png"
+                } else if lower.ends_with(".webp") {
+                    "webp"
+                } else {
+                    "jpg"
+                };
+                let fname = format!("thumb.{ext}");
+                let mut out = fs::File::create(dir.join(&fname))?;
+                out.write_all(&buf)?;
+                thumbnail_file = Some(fname);
             } else if lower.ends_with(".epm") || lower.ends_with(".xml") {
                 if let Ok(text) = String::from_utf8(buf) {
                     if let Ok(pts) = parse_epm_or_rlv_xml(&text) {
@@ -601,6 +1344,7 @@ where
         let stats = compute_grades_and_gain(&mut points);
         let distance_m = points.last().map(|p| p.dist_m).unwrap_or(entry.distance_m);
 
+        let final_thumb_file = thumbnail_file.unwrap_or_else(|| "thumb.svg".to_string());
         let manifest = RouteManifest {
             id: route_id.clone(),
             name: entry.name.clone(),
@@ -617,12 +1361,16 @@ where
             avg_grade_pct: stats.avg_grade_pct,
             difficulty: stats.difficulty,
             video_file,
-            thumbnail_file: Some("thumb.svg".to_string()),
+            video_url: None,
+            thumbnail_file: Some(final_thumb_file.clone()),
+            thumbnail_url: scraped_thumb_url,
             points,
         };
 
-        let svg = generate_route_thumbnail_svg(&manifest);
-        fs::write(dir.join("thumb.svg"), svg)?;
+        if final_thumb_file == "thumb.svg" {
+            let svg = generate_route_thumbnail_svg(&manifest);
+            fs::write(dir.join("thumb.svg"), svg)?;
+        }
         library.save_manifest(&manifest)?;
 
         on_progress(DownloadProgress {
@@ -638,10 +1386,22 @@ where
         catalog_id: entry.id.clone(),
         status: DownloadStatus::Downloading,
         progress_pct: 25.0,
-        message: format!("Préparation de {}…", entry.name),
+        message: format!("Préparation de la route réelle pour {}…", entry.name),
     });
 
-    let mut manifest = build_preset_manifest(entry);
+    let base_manifest = build_preset_manifest(entry);
+    let mut manifest = if let Some(waypoints) = preset_waypoints(&base_manifest.id) {
+        build_snapped_manifest(
+            &base_manifest.id,
+            &base_manifest.name,
+            &base_manifest.region,
+            &base_manifest.country,
+            waypoints,
+        )
+        .await
+    } else {
+        base_manifest
+    };
     let dir = library.route_dir(&manifest.id);
     fs::create_dir_all(&dir)?;
 
@@ -654,10 +1414,11 @@ where
 
     let panoramax = PanoramaxClient::new();
     let _ = tokio::time::timeout(
-        Duration::from_secs(4),
-        panoramax.populate_route_panoramas(&mut manifest.points, 250.0),
+        Duration::from_secs(8),
+        panoramax.populate_window(&mut manifest.points, 0.0, 2000.0, 60.0),
     )
     .await;
+    manifest.thumbnail_url = manifest.points.iter().find_map(|p| p.pano_url.clone());
 
     let svg = generate_route_thumbnail_svg(&manifest);
     fs::write(dir.join("thumb.svg"), svg)?;
@@ -703,6 +1464,134 @@ mod tests {
             .download_url
             .as_deref()
             .is_some_and(|u| u.ends_with("col-des-aravis.zip")));
+    }
+
+    #[test]
+    fn extracts_zip_and_thumbnail_from_vangestel_detail_page() {
+        let html = r#"
+        <html><body>
+          <img src="../../../../img/source_drome_3_track.png" />
+          <img src="../../../../img/source_drome_3_tn.jpg" />
+          <a href="https://cycling.vangestel.online/rlv/FR_Source_Drome_Part_3.zip">Download ZIP</a>
+        </body></html>
+        "#;
+        let base = "https://cycling.vangestel.online/indoor/videos/france/source-3/";
+        let zip = extract_first_zip_href(html).expect("zip");
+        assert_eq!(
+            resolve_url(base, &zip),
+            "https://cycling.vangestel.online/rlv/FR_Source_Drome_Part_3.zip"
+        );
+        let tn = extract_first_tn_image_src(html).expect("tn");
+        assert_eq!(
+            resolve_url(base, &tn),
+            "https://cycling.vangestel.online/img/source_drome_3_tn.jpg"
+        );
+    }
+
+    #[test]
+    fn parses_incyclist_list_filters_mov_and_prioritizes_french_routes() {
+        let json = r#"[
+            {
+                "id": "aaa",
+                "title": "Hannover Mov",
+                "distance": 25000,
+                "elevation": 120,
+                "country": "de",
+                "video": { "url": "https://example.com/h.mov", "format": "mov" }
+            },
+            {
+                "id": "bbb",
+                "title": "GR_Polygyros",
+                "distance": 40166,
+                "elevation": 723,
+                "country": "GR",
+                "video": { "url": "https://videos.incyclist.com/GR_Polygyros.mp4", "format": "mp4" }
+            },
+            {
+                "id": "ccc",
+                "title": "No Video",
+                "distance": 13000,
+                "elevation": 770,
+                "country": "IT",
+                "video": { "format": "mp4" }
+            },
+            {
+                "id": "ddd",
+                "title": "Menglonnais",
+                "distance": 11992,
+                "elevation": 154,
+                "country": "FR",
+                "previewUrl": "https://cycling.vangestel.online/img/le_petit_menglonnais_preview.png",
+                "video": { "url": "https://cycling.vangestel.online/incyclist/FR_Le_petit_Menglonnais.mp4", "format": "mp4" }
+            }
+        ]"#;
+
+        let items: Vec<IncyclistListRoute> = serde_json::from_str(json).expect("parse list");
+        let entries = parse_incyclist_api_list(
+            items,
+            INCYCLIST_PUBLIC_API,
+            "incyclist",
+            "Incyclist RLV",
+            "https://incyclist.com/",
+        );
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].id, "incyclist-ddd");
+        assert_eq!(entries[0].country, "France");
+        assert_eq!(entries[0].codec, "H.264 Streaming");
+        assert_eq!(entries[0].size_label, "Streaming HD");
+        assert_eq!(
+            entries[0].download_url.as_deref(),
+            Some("https://dlws.incyclist.com/api/v1/routes/ddd")
+        );
+        assert_eq!(entries[1].id, "incyclist-bbb");
+        assert_eq!(entries[1].country, "Grèce");
+    }
+
+    #[test]
+    fn builds_incyclist_detail_manifest_with_interpolated_video_mappings() {
+        let json = r#"{
+            "title": "Menglonnais",
+            "distance": 200,
+            "elevation": 20,
+            "country": "FR",
+            "previewUrl": "https://example.com/preview.png",
+            "decoded": [
+                { "lat": 44.660, "lng": 5.420, "elevation": 500.0, "routeDistance": 0.0, "slope": 2.0, "heading": 45.0 },
+                { "lat": 44.661, "lng": 5.421, "elevation": 505.0, "routeDistance": 100.0, "slope": 5.0, "heading": 46.0 },
+                { "lat": 44.662, "lng": 5.422, "elevation": 510.0, "routeDistance": 200.0, "slope": 5.0, "heading": 47.0 }
+            ],
+            "video": {
+                "url": "https://example.com/ride.mp4",
+                "mappings": [
+                    { "time": 0.0, "distance": 0.0, "videoSpeed": 18.0 },
+                    { "time": 20.0, "distance": 200.0, "videoSpeed": 18.0 }
+                ]
+            }
+        }"#;
+        let detail: IncyclistDetailRoute = serde_json::from_str(json).expect("detail");
+        let manifest = build_manifest_from_incyclist_detail(
+            detail,
+            "incyclist-menglonnais",
+            "Menglonnais",
+            "France",
+            None,
+            None,
+        )
+        .expect("manifest");
+
+        assert_eq!(manifest.visual_mode, VisualMode::Video);
+        assert!(manifest.video_file.is_none());
+        assert_eq!(
+            manifest.video_url.as_deref(),
+            Some("https://example.com/ride.mp4")
+        );
+        assert_eq!(
+            manifest.thumbnail_url.as_deref(),
+            Some("https://example.com/preview.png")
+        );
+        assert_eq!(manifest.points.len(), 3);
+        assert!((manifest.points[1].video_sec.expect("video_sec") - 10.0).abs() < 1e-6);
+        assert!((manifest.points[1].grade_pct - 5.0).abs() < 1e-6);
     }
 
     #[test]
