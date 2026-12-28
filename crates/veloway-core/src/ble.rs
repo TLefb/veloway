@@ -41,6 +41,16 @@ const REMOTE_DEBUG_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 const REMOTE_DEBUG_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(30);
 #[cfg(feature = "ble")]
 const FTMS_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(feature = "ble")]
+const BLE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(feature = "ble")]
+const BLE_DISCOVER_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(feature = "ble")]
+const BLE_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(8);
+#[cfg(feature = "ble")]
+const BLE_SCAN_LOG_INTERVAL: Duration = Duration::from_secs(10);
+#[cfg(any(feature = "ble", test))]
+const TRAINER_CONNECT_FAIL_REFRESH_THRESHOLD: u8 = 2;
 #[cfg(any(feature = "ble", test))]
 const FTMS_REACQUIRE_BACKOFF: Duration = Duration::from_secs(15);
 #[cfg(any(feature = "ble", test))]
@@ -51,6 +61,8 @@ const HR_SCAN_BACKOFF_MID_SECS: u64 = 15;
 const HR_SCAN_BACKOFF_MAX_SECS: u64 = 30;
 #[cfg(feature = "ble")]
 const BLE_RX_LOG_INTERVAL: Duration = Duration::from_millis(450);
+#[cfg(feature = "ble")]
+const BLE_HR_RX_LOG_INTERVAL: Duration = Duration::from_secs(5);
 #[cfg(any(feature = "ble", test))]
 const TRAINER_SILENT_WATCHDOG: Duration = Duration::from_secs(20);
 #[cfg(any(feature = "ble", test))]
@@ -180,8 +192,12 @@ pub struct SensorReading {
 
 pub fn format_ride_debug_line(telemetry: &RideTelemetry) -> String {
     let route = telemetry.route_id.as_deref().unwrap_or("-");
+    let hr = telemetry
+        .heart_rate_bpm
+        .map(|v| format!("{v}bpm"))
+        .unwrap_or_else(|| "-".to_string());
     format!(
-        "RIDE state={:?} route={} dist={:.0}m grade={:+.1}% sent={:+.1}% pwr={:.0}W cad={:.0}rpm v={:.1}km/h rate={:.2}x autopause={}",
+        "RIDE state={:?} route={} dist={:.0}m grade={:+.1}% sent={:+.1}% pwr={:.0}W cad={:.0}rpm hr={} v={:.1}km/h rate={:.2}x autopause={} pause={:.0}s",
         telemetry.state,
         route,
         telemetry.distance_m,
@@ -189,10 +205,22 @@ pub fn format_ride_debug_line(telemetry: &RideTelemetry) -> String {
         telemetry.sent_grade_pct,
         telemetry.power_w,
         telemetry.cadence_rpm,
+        hr,
         telemetry.speed_kmh,
         telemetry.video_playback_rate,
         telemetry.auto_paused,
+        telemetry.current_pause_sec,
     )
+}
+
+#[cfg(any(feature = "ble", test))]
+fn format_short_uuid(uuid: Uuid) -> String {
+    let s = uuid.to_string();
+    if s.ends_with("-0000-1000-8000-00805f9b34fb") && s.starts_with("0000") {
+        s[4..8].to_ascii_uppercase()
+    } else {
+        s
+    }
 }
 
 #[cfg(any(feature = "ble", test))]
@@ -301,6 +329,27 @@ fn is_silent_watchdog_triggered(
         return false;
     }
     last_notif_at.is_none_or(|ts| now.saturating_duration_since(ts) >= timeout)
+}
+
+#[cfg(any(feature = "ble", test))]
+fn select_visible_ble_error(
+    trainer_connected: bool,
+    hr_connected: bool,
+    trainer_err: Option<String>,
+    hr_err: Option<String>,
+) -> Option<String> {
+    if !trainer_connected && trainer_err.is_some() {
+        return trainer_err;
+    }
+    if !hr_connected {
+        return hr_err;
+    }
+    None
+}
+
+#[cfg(any(feature = "ble", test))]
+fn should_refresh_adapters_after_trainer_failure(consecutive_failures: u8) -> bool {
+    consecutive_failures >= TRAINER_CONNECT_FAIL_REFRESH_THRESHOLD
 }
 
 #[derive(Debug, Default)]
@@ -1003,6 +1052,8 @@ impl BtleplugBackend {
         let mut trainer_cmd_rx = self.hub.inner.trainer_cmd_tx.subscribe();
         let mut hr_missing_backoff_secs: u64 = HR_SCAN_BACKOFF_MIN_SECS;
         let mut last_scan_at: Option<Instant> = None;
+        let mut last_scan_log_at: Option<Instant> = None;
+        let mut trainer_connect_failures: u8 = 0;
         let mut manual_scan_requested = false;
 
         loop {
@@ -1027,6 +1078,8 @@ impl BtleplugBackend {
                 }
                 hr_missing_backoff_secs = HR_SCAN_BACKOFF_MIN_SECS;
                 last_scan_at = None;
+                last_scan_log_at = None;
+                trainer_connect_failures = 0;
                 manual_scan_requested = false;
                 tokio::select! {
                     _ = self.hub.inner.scan_notify.notified() => {}
@@ -1045,21 +1098,25 @@ impl BtleplugBackend {
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
                     .last_trainer_at;
+                let now = Instant::now();
                 let watchdog_tripped = is_silent_watchdog_triggered(
                     conn.connected_at,
                     last_notif,
-                    Instant::now(),
+                    now,
                     TRAINER_SILENT_WATCHDOG,
                 );
                 if !connected || !stream_ok || watchdog_tripped {
+                    let silent_s = now
+                        .saturating_duration_since(last_notif.unwrap_or(conn.connected_at))
+                        .as_secs_f64();
                     if watchdog_tripped {
-                        self.hub.record_debug_line(
-                            "BLE WATCHDOG trainer silent >20s — disconnecting to allow auto-reconnect"
-                                .to_string(),
-                        );
+                        self.hub.record_debug_line(format!(
+                            "BLE WATCHDOG trainer connected={connected} stream_ok={stream_ok} silent={silent_s:.1}s"
+                        ));
                     } else {
-                        self.hub
-                            .record_debug_line("BLE DISCONNECT trainer".to_string());
+                        self.hub.record_debug_line(format!(
+                            "BLE DISCONNECT trainer connected={connected} stream_ok={stream_ok} silent={silent_s:.1}s"
+                        ));
                     }
                     if connected || watchdog_tripped {
                         let _ = conn.peripheral.disconnect().await;
@@ -1090,20 +1147,25 @@ impl BtleplugBackend {
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
                     .last_hr_at;
+                let now = Instant::now();
                 let watchdog_tripped = is_silent_watchdog_triggered(
                     conn.connected_at,
                     last_notif,
-                    Instant::now(),
+                    now,
                     HR_SILENT_WATCHDOG,
                 );
                 if !connected || !stream_ok || watchdog_tripped {
+                    let silent_s = now
+                        .saturating_duration_since(last_notif.unwrap_or(conn.connected_at))
+                        .as_secs_f64();
                     if watchdog_tripped {
-                        self.hub.record_debug_line(
-                            "BLE WATCHDOG hr silent >30s — disconnecting to allow auto-reconnect"
-                                .to_string(),
-                        );
+                        self.hub.record_debug_line(format!(
+                            "BLE WATCHDOG hr connected={connected} stream_ok={stream_ok} silent={silent_s:.1}s"
+                        ));
                     } else {
-                        self.hub.record_debug_line("BLE DISCONNECT hr".to_string());
+                        self.hub.record_debug_line(format!(
+                            "BLE DISCONNECT hr connected={connected} stream_ok={stream_ok} silent={silent_s:.1}s"
+                        ));
                     }
                     if connected || watchdog_tripped {
                         let _ = conn.peripheral.disconnect().await;
@@ -1156,6 +1218,8 @@ impl BtleplugBackend {
                             cached_adapters = adapters;
                         }
                         Err(err) => {
+                            self.hub
+                                .record_debug_line(format!("BLE ADAPTER ERROR: {err}"));
                             self.hub.update_state(|s| {
                                 s.scanning = false;
                                 s.last_error = Some(err);
@@ -1165,15 +1229,32 @@ impl BtleplugBackend {
                 }
                 if !cached_adapters.is_empty() {
                     if let Err(err) = self
-                        .scan_once(&cached_adapters, &mut trainer, &mut hr_strap)
+                        .scan_once(
+                            &cached_adapters,
+                            &mut trainer,
+                            &mut hr_strap,
+                            &mut trainer_connect_failures,
+                            &mut last_scan_log_at,
+                        )
                         .await
                     {
+                        self.hub.record_debug_line(format!("BLE SCAN ERROR: {err}"));
                         cached_adapters.clear();
                         self.hub.update_state(|s| {
                             s.scanning = false;
                             s.last_error = Some(err);
                         });
                     }
+                }
+                if trainer.is_some() {
+                    trainer_connect_failures = 0;
+                } else if should_refresh_adapters_after_trainer_failure(trainer_connect_failures) {
+                    self.hub.record_debug_line(
+                        "BLE ADAPTER REFRESH after consecutive trainer connect failures"
+                            .to_string(),
+                    );
+                    cached_adapters.clear();
+                    trainer_connect_failures = 0;
                 }
                 last_scan_at = Some(Instant::now());
                 if trainer.is_some() && hr_strap.is_none() {
@@ -1230,6 +1311,8 @@ impl BtleplugBackend {
         adapters: &[Adapter],
         trainer: &mut Option<ConnectedTrainer>,
         hr_strap: &mut Option<ConnectedHr>,
+        trainer_connect_failures: &mut u8,
+        last_scan_log_at: &mut Option<Instant>,
     ) -> std::result::Result<(), String> {
         self.hub.update_state(|s| {
             s.scanning = true;
@@ -1277,10 +1360,12 @@ impl BtleplugBackend {
                 .unwrap_or_else(|| "Échec lecture périphériques Bluetooth".to_string()));
         }
 
+        let total_peripherals = peripherals.len();
         let mut priority_discovered: Vec<String> = Vec::new();
         let mut other_discovered: Vec<String> = Vec::new();
         let mut trainer_id: Option<PeripheralId> = trainer.as_ref().map(|c| c.peripheral.id());
-        let mut last_connect_err: Option<String> = None;
+        let mut last_trainer_connect_err: Option<String> = None;
+        let mut last_hr_connect_err: Option<String> = None;
 
         for peripheral in peripherals {
             let props = match peripheral.properties().await {
@@ -1316,9 +1401,14 @@ impl BtleplugBackend {
                     Ok(connected_trainer) => {
                         trainer_id = Some(peripheral.id());
                         *trainer = Some(connected_trainer);
+                        *trainer_connect_failures = 0;
                     }
                     Err(err) => {
-                        last_connect_err = Some(err);
+                        *trainer_connect_failures = trainer_connect_failures.saturating_add(1);
+                        self.hub.record_debug_line(format!(
+                            "BLE CONNECT ERROR trainer={name:?}: {err}"
+                        ));
+                        last_trainer_connect_err = Some(err);
                     }
                 }
             }
@@ -1331,10 +1421,31 @@ impl BtleplugBackend {
                         *hr_strap = Some(connected_hr);
                     }
                     Err(err) => {
-                        last_connect_err = Some(err);
+                        self.hub
+                            .record_debug_line(format!("BLE CONNECT ERROR hr={name:?}: {err}"));
+                        last_hr_connect_err = Some(err);
                     }
                 }
             }
+        }
+
+        let now = Instant::now();
+        if trainer.is_none()
+            && last_scan_log_at
+                .is_none_or(|ts| now.saturating_duration_since(ts) >= BLE_SCAN_LOG_INTERVAL)
+        {
+            *last_scan_log_at = Some(now);
+            let matched = if priority_discovered.is_empty() {
+                "-".to_string()
+            } else {
+                priority_discovered.join(" | ")
+            };
+            self.hub.record_debug_line(format!(
+                "BLE SCAN adapters={} total={} matched=[{}]",
+                active_adapters.len(),
+                total_peripherals,
+                matched
+            ));
         }
 
         let mut discovered = priority_discovered;
@@ -1348,14 +1459,17 @@ impl BtleplugBackend {
         }
         discovered.truncate(MAX_DISCOVERED_DEVICES);
 
-        let no_sensors = trainer.is_none() && hr_strap.is_none();
+        let visible_err = select_visible_ble_error(
+            trainer.is_some(),
+            hr_strap.is_some(),
+            last_trainer_connect_err,
+            last_hr_connect_err,
+        );
         self.hub.update_state(|s| {
             s.scanning = false;
             s.discovered_devices = discovered;
-            if no_sensors {
-                if let Some(err) = last_connect_err {
-                    s.last_error = Some(err);
-                }
+            if let Some(err) = visible_err {
+                s.last_error = Some(err);
             }
         });
         Ok(())
@@ -1366,92 +1480,75 @@ impl BtleplugBackend {
         peripheral: &Peripheral,
         name: &str,
     ) -> std::result::Result<ConnectedTrainer, String> {
-        if !peripheral.is_connected().await.unwrap_or(false) {
-            peripheral
-                .connect()
+        let already_connected =
+            tokio::time::timeout(Duration::from_secs(3), peripheral.is_connected())
                 .await
-                .map_err(|e| format!("Connexion trainer échouée : {e}"))?;
-        }
-        peripheral
-            .discover_services()
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(false);
+        let rssi_label = peripheral
+            .properties()
             .await
-            .map_err(|e| format!("Découverte services trainer échouée : {e}"))?;
+            .ok()
+            .flatten()
+            .and_then(|p| p.rssi)
+            .map(|r| format!("{r}dBm"))
+            .unwrap_or_else(|| "-".to_string());
+        self.hub.record_debug_line(format!(
+            "BLE CONNECTING trainer={name:?} id={} rssi={rssi_label} already_connected={already_connected}",
+            peripheral.id()
+        ));
+        if !already_connected {
+            match tokio::time::timeout(BLE_CONNECT_TIMEOUT, peripheral.connect()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    return Err(format!("Connexion trainer échouée : {e}"));
+                }
+                Err(_) => {
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(2), peripheral.disconnect()).await;
+                    return Err("Connexion trainer expirée (timeout 10 s)".to_string());
+                }
+            }
+        }
 
-        let chars = peripheral.characteristics();
-        let bike_data = chars.iter().find(|c| c.uuid == INDOOR_BIKE_DATA).cloned();
-        let control_point = chars.iter().find(|c| c.uuid == FTMS_CONTROL_POINT).cloned();
-        let cps_char = chars
+        match tokio::time::timeout(BLE_DISCOVER_TIMEOUT, peripheral.discover_services()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), peripheral.disconnect()).await;
+                return Err(format!("Découverte services trainer échouée : {e}"));
+            }
+            Err(_) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), peripheral.disconnect()).await;
+                return Err("Découverte services trainer expirée (timeout 10 s)".to_string());
+            }
+        }
+
+        let mut chars = peripheral.characteristics();
+        let mut bike_data = chars.iter().find(|c| c.uuid == INDOOR_BIKE_DATA).cloned();
+        let mut control_point = chars.iter().find(|c| c.uuid == FTMS_CONTROL_POINT).cloned();
+        let mut cps_char = chars
             .iter()
             .find(|c| c.uuid == CYCLING_POWER_MEASUREMENT)
             .cloned();
 
         if bike_data.is_none() && cps_char.is_none() {
-            let _ = peripheral.disconnect().await;
-            return Err(format!("Aucun service FTMS ou CPS détecté sur {name}"));
-        }
-
-        if let Some(ref ctrl) = control_point {
-            let _ = peripheral.subscribe(ctrl).await;
-            let req = encode_request_control();
-            if !self
-                .write_ftms(
-                    peripheral,
-                    ctrl,
-                    &req,
-                    WriteType::WithResponse,
-                    "InitRequestControl",
-                )
-                .await
+            self.hub.record_debug_line(format!(
+                "BLE SERVICES RETRY trainer={name:?} first_count={}",
+                chars.len()
+            ));
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            if let Ok(Ok(())) =
+                tokio::time::timeout(BLE_DISCOVER_TIMEOUT, peripheral.discover_services()).await
             {
-                let _ = self
-                    .write_ftms(
-                        peripheral,
-                        ctrl,
-                        &req,
-                        WriteType::WithoutResponse,
-                        "InitRequestControl(no-resp)",
-                    )
-                    .await;
+                chars = peripheral.characteristics();
+                bike_data = chars.iter().find(|c| c.uuid == INDOOR_BIKE_DATA).cloned();
+                control_point = chars.iter().find(|c| c.uuid == FTMS_CONTROL_POINT).cloned();
+                cps_char = chars
+                    .iter()
+                    .find(|c| c.uuid == CYCLING_POWER_MEASUREMENT)
+                    .cloned();
             }
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            let start = encode_start_resume();
-            let _ = self
-                .write_ftms(
-                    peripheral,
-                    ctrl,
-                    &start,
-                    WriteType::WithResponse,
-                    "InitStartResume",
-                )
-                .await;
-        }
-
-        let mut subscribed_any = false;
-        let mut sub_err: Option<String> = None;
-
-        if let Some(ref data_char) = bike_data {
-            match peripheral.subscribe(data_char).await {
-                Ok(()) => subscribed_any = true,
-                Err(e) => sub_err = Some(format!("Abonnement Indoor Bike Data échoué : {e}")),
-            }
-        }
-
-        if let Some(ref cps) = cps_char {
-            match peripheral.subscribe(cps).await {
-                Ok(()) => subscribed_any = true,
-                Err(e) => {
-                    if sub_err.is_none() {
-                        sub_err = Some(format!("Abonnement Cycling Power échoué : {e}"));
-                    }
-                }
-            }
-        }
-
-        if !subscribed_any {
-            let _ = peripheral.disconnect().await;
-            return Err(sub_err.unwrap_or_else(|| {
-                "Impossible de s'abonner aux données du home trainer".to_string()
-            }));
         }
 
         let mut found_chars = Vec::new();
@@ -1465,15 +1562,82 @@ impl BtleplugBackend {
             found_chars.push("2A63");
         }
         self.hub.record_debug_line(format!(
-            "BLE CONNECT trainer={name:?} chars=[{}]",
+            "BLE SERVICES trainer={name:?} total={} chars=[{}]",
+            chars.len(),
             found_chars.join(",")
         ));
+
+        if bike_data.is_none() && cps_char.is_none() {
+            let all_uuids: Vec<String> = chars
+                .iter()
+                .take(24)
+                .map(|c| format_short_uuid(c.uuid))
+                .collect();
+            self.hub.record_debug_line(format!(
+                "BLE SERVICES MISSING trainer={name:?} all_uuids=[{}]",
+                all_uuids.join(",")
+            ));
+            let _ = tokio::time::timeout(Duration::from_secs(2), peripheral.disconnect()).await;
+            return Err(format!("Aucun service FTMS ou CPS détecté sur {name}"));
+        }
+
+        let mut subscribed_any = false;
+        let mut sub_err: Option<String> = None;
+
+        if let Some(ref data_char) = bike_data {
+            match tokio::time::timeout(BLE_SUBSCRIBE_TIMEOUT, peripheral.subscribe(data_char)).await
+            {
+                Ok(Ok(())) => subscribed_any = true,
+                Ok(Err(e)) => {
+                    self.hub
+                        .record_debug_line(format!("BLE SUBSCRIBE ERROR 2AD2: {e}"));
+                    sub_err = Some(format!("Abonnement Indoor Bike Data échoué : {e}"));
+                }
+                Err(_) => {
+                    self.hub
+                        .record_debug_line("BLE SUBSCRIBE TIMEOUT 2AD2".to_string());
+                    sub_err = Some("Abonnement Indoor Bike Data expiré (timeout 8 s)".to_string());
+                }
+            }
+        }
+
+        if let Some(ref cps) = cps_char {
+            match tokio::time::timeout(BLE_SUBSCRIBE_TIMEOUT, peripheral.subscribe(cps)).await {
+                Ok(Ok(())) => subscribed_any = true,
+                Ok(Err(e)) => {
+                    self.hub
+                        .record_debug_line(format!("BLE SUBSCRIBE ERROR 2A63: {e}"));
+                    if sub_err.is_none() {
+                        sub_err = Some(format!("Abonnement Cycling Power échoué : {e}"));
+                    }
+                }
+                Err(_) => {
+                    self.hub
+                        .record_debug_line("BLE SUBSCRIBE TIMEOUT 2A63".to_string());
+                    if sub_err.is_none() {
+                        sub_err = Some("Abonnement Cycling Power expiré (timeout 8 s)".to_string());
+                    }
+                }
+            }
+        }
+
+        if !subscribed_any {
+            let _ = tokio::time::timeout(Duration::from_secs(2), peripheral.disconnect()).await;
+            return Err(sub_err.unwrap_or_else(|| {
+                "Impossible de s'abonner aux données du home trainer".to_string()
+            }));
+        }
 
         let has_bike_data = bike_data.is_some();
         let stream_alive = Arc::new(AtomicBool::new(false));
         let reacquire_control = Arc::new(AtomicBool::new(false));
-        let notif_task = match peripheral.notifications().await {
-            Ok(mut stream) => {
+        let notif_task = match tokio::time::timeout(
+            BLE_SUBSCRIBE_TIMEOUT,
+            peripheral.notifications(),
+        )
+        .await
+        {
+            Ok(Ok(mut stream)) => {
                 stream_alive.store(true, Ordering::Release);
                 let hub = self.hub.clone();
                 let alive_flag = stream_alive.clone();
@@ -1591,11 +1755,66 @@ impl BtleplugBackend {
                     hub.inner.scan_notify.notify_one();
                 })
             }
-            Err(e) => {
-                let _ = peripheral.disconnect().await;
+            Ok(Err(e)) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), peripheral.disconnect()).await;
                 return Err(format!("Notifications trainer échouées : {e}"));
             }
+            Err(_) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), peripheral.disconnect()).await;
+                return Err("Notifications trainer expirées (timeout 8 s)".to_string());
+            }
         };
+
+        if let Some(ref ctrl) = control_point {
+            match tokio::time::timeout(Duration::from_secs(5), peripheral.subscribe(ctrl)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    self.hub
+                        .record_debug_line(format!("BLE SUBSCRIBE WARN 2AD9: {e}"));
+                }
+                Err(_) => {
+                    self.hub
+                        .record_debug_line("BLE SUBSCRIBE WARN 2AD9 timeout".to_string());
+                }
+            }
+            let req = encode_request_control();
+            if !self
+                .write_ftms(
+                    peripheral,
+                    ctrl,
+                    &req,
+                    WriteType::WithResponse,
+                    "InitRequestControl",
+                )
+                .await
+            {
+                let _ = self
+                    .write_ftms(
+                        peripheral,
+                        ctrl,
+                        &req,
+                        WriteType::WithoutResponse,
+                        "InitRequestControl(no-resp)",
+                    )
+                    .await;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let start = encode_start_resume();
+            let _ = self
+                .write_ftms(
+                    peripheral,
+                    ctrl,
+                    &start,
+                    WriteType::WithResponse,
+                    "InitStartResume",
+                )
+                .await;
+        }
+
+        self.hub.record_debug_line(format!(
+            "BLE CONNECT trainer={name:?} chars=[{}]",
+            found_chars.join(",")
+        ));
 
         self.hub.update_state(|s| {
             s.trainer_connected = true;
@@ -1619,16 +1838,36 @@ impl BtleplugBackend {
         peripheral: &Peripheral,
         name: &str,
     ) -> std::result::Result<ConnectedHr, String> {
-        if !peripheral.is_connected().await.unwrap_or(false) {
-            peripheral
-                .connect()
+        let already_connected =
+            tokio::time::timeout(Duration::from_secs(3), peripheral.is_connected())
                 .await
-                .map_err(|e| format!("Connexion ceinture FC échouée : {e}"))?;
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(false);
+        if !already_connected {
+            match tokio::time::timeout(BLE_CONNECT_TIMEOUT, peripheral.connect()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    return Err(format!("Connexion ceinture FC échouée : {e}"));
+                }
+                Err(_) => {
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(2), peripheral.disconnect()).await;
+                    return Err("Connexion ceinture FC expirée (timeout 10 s)".to_string());
+                }
+            }
         }
-        peripheral
-            .discover_services()
-            .await
-            .map_err(|e| format!("Découverte services FC échouée : {e}"))?;
+        match tokio::time::timeout(BLE_DISCOVER_TIMEOUT, peripheral.discover_services()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), peripheral.disconnect()).await;
+                return Err(format!("Découverte services FC échouée : {e}"));
+            }
+            Err(_) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), peripheral.disconnect()).await;
+                return Err("Découverte services FC expirée (timeout 10 s)".to_string());
+            }
+        }
 
         let chars = peripheral.characteristics();
         let Some(hr_char) = chars
@@ -1636,51 +1875,74 @@ impl BtleplugBackend {
             .find(|c| c.uuid == HEART_RATE_MEASUREMENT)
             .cloned()
         else {
-            let _ = peripheral.disconnect().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), peripheral.disconnect()).await;
             return Err("Caractéristique Heart Rate Measurement introuvable".to_string());
         };
 
-        peripheral
-            .subscribe(&hr_char)
-            .await
-            .map_err(|e| format!("Abonnement FC échoué : {e}"))?;
+        match tokio::time::timeout(BLE_SUBSCRIBE_TIMEOUT, peripheral.subscribe(&hr_char)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), peripheral.disconnect()).await;
+                return Err(format!("Abonnement FC échoué : {e}"));
+            }
+            Err(_) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), peripheral.disconnect()).await;
+                return Err("Abonnement FC expiré (timeout 8 s)".to_string());
+            }
+        }
 
         self.hub
             .record_debug_line(format!("BLE CONNECT hr={name:?} chars=[2A37]"));
 
         let stream_alive = Arc::new(AtomicBool::new(false));
-        let notif_task = match peripheral.notifications().await {
-            Ok(mut stream) => {
-                stream_alive.store(true, Ordering::Release);
-                let hub = self.hub.clone();
-                let alive_flag = stream_alive.clone();
-                tokio::spawn(async move {
-                    while let Some(notif) = stream.next().await {
-                        if notif.uuid == HEART_RATE_MEASUREMENT {
-                            if let Ok(bpm) = parse_heart_rate_measurement(&notif.value) {
-                                let now = Instant::now();
-                                hub.update_live_reading(|live| {
-                                    live.reading.heart_rate_bpm = Some(bpm);
-                                    live.last_hr_at = Some(now);
-                                });
+        let notif_task =
+            match tokio::time::timeout(BLE_SUBSCRIBE_TIMEOUT, peripheral.notifications()).await {
+                Ok(Ok(mut stream)) => {
+                    stream_alive.store(true, Ordering::Release);
+                    let hub = self.hub.clone();
+                    let alive_flag = stream_alive.clone();
+                    tokio::spawn(async move {
+                        let mut last_hr_log_at: Option<Instant> = None;
+                        while let Some(notif) = stream.next().await {
+                            if notif.uuid == HEART_RATE_MEASUREMENT {
+                                if let Ok(bpm) = parse_heart_rate_measurement(&notif.value) {
+                                    let now = Instant::now();
+                                    hub.update_live_reading(|live| {
+                                        live.reading.heart_rate_bpm = Some(bpm);
+                                        live.last_hr_at = Some(now);
+                                    });
+                                    if last_hr_log_at.is_none_or(|ts| {
+                                        now.saturating_duration_since(ts) >= BLE_HR_RX_LOG_INTERVAL
+                                    }) {
+                                        last_hr_log_at = Some(now);
+                                        hub.record_debug_line(format!("BLE RX 2A37 bpm={bpm}"));
+                                    }
+                                }
                             }
                         }
-                    }
-                    alive_flag.store(false, Ordering::Release);
-                    hub.record_debug_line("BLE STREAM ENDED hr".to_string());
-                    hub.inner.scan_notify.notify_one();
-                })
-            }
-            Err(e) => {
-                let _ = peripheral.disconnect().await;
-                return Err(format!("Notifications FC échouées : {e}"));
-            }
-        };
+                        alive_flag.store(false, Ordering::Release);
+                        hub.record_debug_line("BLE STREAM ENDED hr".to_string());
+                        hub.inner.scan_notify.notify_one();
+                    })
+                }
+                Ok(Err(e)) => {
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(2), peripheral.disconnect()).await;
+                    return Err(format!("Notifications FC échouées : {e}"));
+                }
+                Err(_) => {
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(2), peripheral.disconnect()).await;
+                    return Err("Notifications FC expirées (timeout 8 s)".to_string());
+                }
+            };
 
         self.hub.update_state(|s| {
             s.hr_connected = true;
             s.hr_name = Some(name.to_string());
-            s.last_error = None;
+            if s.trainer_connected {
+                s.last_error = None;
+            }
         });
 
         Ok(ConnectedHr {
@@ -2187,5 +2449,39 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner())
             .len();
         assert_eq!(remaining_queue_len, 0);
+    }
+
+    #[test]
+    fn visible_ble_error_preserves_trainer_error_when_hr_connected() {
+        assert_eq!(
+            select_visible_ble_error(
+                false,
+                true,
+                Some("Connexion trainer échouée".to_string()),
+                None
+            ),
+            Some("Connexion trainer échouée".to_string())
+        );
+        assert_eq!(
+            select_visible_ble_error(true, false, None, Some("Connexion FC échouée".to_string())),
+            Some("Connexion FC échouée".to_string())
+        );
+        assert_eq!(
+            select_visible_ble_error(
+                true,
+                true,
+                Some("Ancienne erreur".to_string()),
+                Some("Ancienne erreur FC".to_string())
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn adapter_refresh_triggers_after_consecutive_trainer_failures() {
+        assert!(!should_refresh_adapters_after_trainer_failure(0));
+        assert!(!should_refresh_adapters_after_trainer_failure(1));
+        assert!(should_refresh_adapters_after_trainer_failure(2));
+        assert!(should_refresh_adapters_after_trainer_failure(5));
     }
 }
