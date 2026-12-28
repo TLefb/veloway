@@ -1,4 +1,4 @@
-import { useId } from "react";
+import { useId, useState } from "react";
 import type { ProfilePreviewPoint, RideSample } from "../types";
 import {
   formatDistanceKm,
@@ -42,23 +42,23 @@ function downsample<T>(items: T[], maxPoints: number): T[] {
   return result;
 }
 
-function interpolateAltitude(
+function interpolatePoint(
   points: ProfilePreviewPoint[],
   distM: number
-): number {
+): ProfilePreviewPoint {
   if (points.length === 0) {
-    return 0;
+    return { distM, altM: 0, gradePct: 0 };
   }
   const first = points[0];
   const last = points[points.length - 1];
   if (!first || !last) {
-    return 0;
+    return { distM, altM: 0, gradePct: 0 };
   }
   if (distM <= first.distM) {
-    return first.altM;
+    return { distM, altM: first.altM, gradePct: first.gradePct };
   }
   if (distM >= last.distM) {
-    return last.altM;
+    return { distM, altM: last.altM, gradePct: last.gradePct };
   }
   for (let i = 1; i < points.length; i += 1) {
     const prev = points[i - 1];
@@ -66,10 +66,34 @@ function interpolateAltitude(
     if (prev && curr && curr.distM >= distM) {
       const span = Math.max(1e-6, curr.distM - prev.distM);
       const t = (distM - prev.distM) / span;
-      return prev.altM + (curr.altM - prev.altM) * t;
+      return {
+        distM,
+        altM: prev.altM + (curr.altM - prev.altM) * t,
+        gradePct: prev.gradePct + (curr.gradePct - prev.gradePct) * t,
+      };
     }
   }
-  return last.altM;
+  return { distM, altM: last.altM, gradePct: last.gradePct };
+}
+
+function interpolateAltitude(
+  points: ProfilePreviewPoint[],
+  distM: number
+): number {
+  return interpolatePoint(points, distM).altM;
+}
+
+function sliceWindowPoints(
+  points: ProfilePreviewPoint[],
+  startM: number,
+  endM: number
+): ProfilePreviewPoint[] {
+  const inside = points.filter((p) => p.distM > startM && p.distM < endM);
+  return [
+    interpolatePoint(points, startM),
+    ...inside,
+    interpolatePoint(points, endM),
+  ];
 }
 
 export function ElevationProfile({
@@ -83,6 +107,7 @@ export function ElevationProfile({
   className = "",
 }: ElevationProfileProps) {
   const uid = useId().replace(/:/g, "");
+  const [zoomed, setZoomed] = useState(false);
 
   const sourcePoints: ProfilePreviewPoint[] =
     points.length >= 2
@@ -98,8 +123,32 @@ export function ElevationProfile({
             { distM: Math.max(1000, totalDistanceM), altM: 100, gradePct: 0 },
           ];
 
+  const maxDist = Math.max(
+    1,
+    totalDistanceM,
+    sourcePoints[sourcePoints.length - 1]?.distM ?? 1
+  );
+
+  const canZoom = variant === "cockpit" && maxDist > 4000;
+  const activeZoom = canZoom && zoomed;
+
+  let viewStart = 0;
+  let viewEnd = maxDist;
+  if (activeZoom) {
+    viewStart = Math.max(0, currentDistanceM - 250);
+    viewEnd = Math.min(maxDist, currentDistanceM + 2750);
+    if (viewEnd - viewStart < 1500) {
+      viewStart = Math.max(0, viewEnd - 3000);
+    }
+  }
+  const viewSpan = Math.max(1, viewEnd - viewStart);
+
+  const windowedSource = activeZoom
+    ? sliceWindowPoints(sourcePoints, viewStart, viewEnd)
+    : sourcePoints;
+
   const sampled = downsample(
-    sourcePoints,
+    windowedSource,
     variant === "card" ? 72 : variant === "cockpit" ? 160 : 180
   );
 
@@ -111,12 +160,6 @@ export function ElevationProfile({
   const padBottom = variant === "summary" ? 28 : 2;
   const plotW = width - padLeft - padRight;
   const plotH = height - padTop - padBottom;
-
-  const maxDist = Math.max(
-    1,
-    totalDistanceM,
-    sampled[sampled.length - 1]?.distM ?? 1
-  );
 
   let minAlt = Infinity;
   let maxAlt = -Infinity;
@@ -133,7 +176,9 @@ export function ElevationProfile({
   const altRange = altSpan * 1.2;
 
   const toX = (distM: number) =>
-    padLeft + (Math.min(Math.max(distM, 0), maxDist) / maxDist) * plotW;
+    padLeft +
+    ((Math.min(Math.max(distM, viewStart), viewEnd) - viewStart) / viewSpan) *
+      plotW;
   const toY = (altM: number) =>
     padTop + plotH - ((altM - altFloor) / altRange) * plotH;
 
@@ -162,7 +207,12 @@ export function ElevationProfile({
   const riderAlt = interpolateAltitude(sourcePoints, currentDistanceM);
   const riderY = toY(riderAlt);
 
-  const hasGhost = ghostDistanceM !== null && variant === "cockpit";
+  const hasGhost =
+    ghostDistanceM !== null &&
+    variant === "cockpit" &&
+    ghostDistanceM >= viewStart &&
+    ghostDistanceM <= viewEnd;
+  const hasCardStartPin = variant === "card" && currentDistanceM > 0;
   const ghostX = hasGhost ? toX(ghostDistanceM) : 0;
   const ghostAlt = hasGhost
     ? interpolateAltitude(sourcePoints, ghostDistanceM)
@@ -221,15 +271,31 @@ export function ElevationProfile({
 
   return (
     <div className={`elevation-chart elevation-chart--${variant} ${className}`}>
-      {variant === "cockpit" && ghostDeltaSec !== null && (
-        <div
-          className={`ghost-delta-pill ${
-            ghostDeltaSec <= 0
-              ? "ghost-delta-pill--ahead"
-              : "ghost-delta-pill--behind"
-          }`}
-        >
-          <span>Fantôme : {formatGhostDelta(ghostDeltaSec)}</span>
+      {variant === "cockpit" && (ghostDeltaSec !== null || canZoom) && (
+        <div className="elevation-cockpit-badges">
+          {ghostDeltaSec !== null && (
+            <div
+              className={`ghost-delta-pill ${
+                ghostDeltaSec <= 0
+                  ? "ghost-delta-pill--ahead"
+                  : "ghost-delta-pill--behind"
+              }`}
+            >
+              <span>Fantôme : {formatGhostDelta(ghostDeltaSec)}</span>
+            </div>
+          )}
+          {canZoom && (
+            <button
+              type="button"
+              className={`elevation-zoom-btn ${
+                zoomed ? "elevation-zoom-btn--active" : ""
+              }`}
+              aria-pressed={zoomed}
+              onClick={() => setZoomed((prev) => !prev)}
+            >
+              {zoomed ? "Parcours complet" : "Zoom 3 km"}
+            </button>
+          )}
         </div>
       )}
 
@@ -408,6 +474,34 @@ export function ElevationProfile({
               fill="#E8B923"
               stroke="#14171A"
               strokeWidth={2.5}
+            />
+          </g>
+        )}
+
+        {hasCardStartPin && (
+          <g>
+            <rect
+              x={padLeft}
+              y={0}
+              width={Math.max(0, riderX - padLeft)}
+              height={baselineY}
+              fill="rgba(20, 23, 26, 0.48)"
+            />
+            <line
+              x1={riderX}
+              y1={Math.max(2, padTop - 8)}
+              x2={riderX}
+              y2={baselineY}
+              stroke="#E8B923"
+              strokeWidth={2}
+            />
+            <circle
+              cx={riderX}
+              cy={riderY}
+              r={4.5}
+              fill="#E8B923"
+              stroke="#14171A"
+              strokeWidth={2}
             />
           </g>
         )}

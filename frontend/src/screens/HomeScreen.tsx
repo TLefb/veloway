@@ -24,6 +24,7 @@ import {
   formatMinutesEstimate,
   formatRouteLocation,
   formatSpeed,
+  formatTotalHoursMinutes,
   formatVisualModeLabel,
 } from "../utils/format";
 
@@ -172,6 +173,26 @@ export function HomeScreen({
     ? resolveMediaUrl(featuredRoute.thumbnailUrl)
     : null;
 
+  const historyTotals = useMemo(() => {
+    let totalDistanceM = 0;
+    let totalElevationM = 0;
+    let totalDurationSec = 0;
+    let totalKilojoules = 0;
+    for (const item of history) {
+      totalDistanceM += item.distanceM;
+      totalElevationM += item.elevationGainM;
+      totalDurationSec += item.durationSec;
+      totalKilojoules += item.kilojoules ?? 0;
+    }
+    return {
+      count: history.length,
+      totalDistanceM,
+      totalElevationM,
+      totalDurationSec,
+      totalKilojoules,
+    };
+  }, [history]);
+
   const hasActiveSubfilter =
     territory !== "all" || searchQuery.trim().length > 0 || filter !== "tous";
 
@@ -269,6 +290,12 @@ export function HomeScreen({
                 </div>
 
                 <div className="hero-tags">
+                  {featuredRoute.resumeDistanceM !== null &&
+                    featuredRoute.resumeDistanceM >= 300 && (
+                      <span className="tag-chip tag-chip--gold tabular">
+                        Reprendre km {formatDistanceKm(featuredRoute.resumeDistanceM, 1)}
+                      </span>
+                    )}
                   <span className="tag-chip tag-chip--dark">
                     {formatDifficultyLabel(featuredRoute.difficulty)}
                   </span>
@@ -455,53 +482,102 @@ export function HomeScreen({
               </button>
             </div>
           ) : (
-            <ul className="history-list">
-              {history.map((record) => (
-                <li key={record.id}>
-                  <button
-                    type="button"
-                    className="history-row"
-                    onClick={() => onSelectHistory(record)}
-                  >
-                    <div className="history-row-title-col">
-                      <span className="history-route-name">
-                        {record.routeName}
-                      </span>
-                      <span className="history-date">
-                        {formatDateFr(record.startedAtIso)}
-                      </span>
-                    </div>
+            <div className="history-view">
+              <section
+                className="history-dashboard"
+                aria-label="Tableau de bord personnel"
+              >
+                <h2 className="history-dashboard-title">
+                  Tableau de bord personnel
+                </h2>
+                <dl className="history-dashboard-grid">
+                  <div className="history-dashboard-cell">
+                    <dt>Sorties</dt>
+                    <dd className="tabular">{historyTotals.count}</dd>
+                  </div>
+                  <div className="history-dashboard-cell">
+                    <dt>Distance totale</dt>
+                    <dd className="tabular">
+                      {formatDistanceKm(historyTotals.totalDistanceM, 1)} km
+                    </dd>
+                  </div>
+                  <div className="history-dashboard-cell">
+                    <dt>Dénivelé cumulé</dt>
+                    <dd className="tabular">
+                      +{formatElevation(historyTotals.totalElevationM)}
+                    </dd>
+                  </div>
+                  <div className="history-dashboard-cell">
+                    <dt>Temps total</dt>
+                    <dd className="tabular">
+                      {formatTotalHoursMinutes(historyTotals.totalDurationSec)}
+                    </dd>
+                  </div>
+                  <div className="history-dashboard-cell">
+                    <dt>Énergie cumulée</dt>
+                    <dd className="tabular">
+                      {Math.round(historyTotals.totalKilojoules).toLocaleString(
+                        "fr-FR"
+                      )}{" "}
+                      kJ
+                    </dd>
+                  </div>
+                </dl>
+              </section>
 
-                    <div className="history-row-metrics">
-                      <span className="history-metric tabular">
-                        {formatDuration(record.durationSec)}
-                      </span>
-                      <span className="history-metric tabular">
-                        {formatDistanceKm(record.distanceM)} km
-                      </span>
-                      <span className="history-metric tabular">
-                        {formatSpeed(record.avgSpeedKmh)} km/h
-                      </span>
-                      <span className="history-metric tabular">
-                        {Math.round(record.avgPowerW)} W
-                      </span>
-                      <span className="history-metric tabular">
-                        {record.avgHrBpm !== null
-                          ? `${Math.round(record.avgHrBpm)} bpm`
-                          : "--"}
-                      </span>
-                    </div>
+              <ul className="history-list">
+                {history.map((record) => (
+                  <li key={record.id}>
+                    <button
+                      type="button"
+                      className="history-row"
+                      onClick={() => onSelectHistory(record)}
+                    >
+                      <div className="history-row-title-col">
+                        <span className="history-route-name">
+                          {record.routeName}
+                        </span>
+                        <span className="history-date">
+                          {formatDateFr(record.startedAtIso)}
+                        </span>
+                      </div>
 
-                    {record.isPersonalBest && (
-                      <span className="tag-chip tag-chip--gold">
-                        <TrophyIcon size={14} />
-                        Record
-                      </span>
-                    )}
-                  </button>
-                </li>
-              ))}
-            </ul>
+                      <div className="history-row-metrics">
+                        <span className="history-metric tabular">
+                          {formatDuration(record.durationSec)}
+                        </span>
+                        <span className="history-metric tabular">
+                          {formatDistanceKm(record.distanceM)} km
+                        </span>
+                        <span className="history-metric tabular">
+                          {formatSpeed(record.avgSpeedKmh)} km/h
+                        </span>
+                        <span className="history-metric tabular">
+                          {Math.round(record.avgPowerW)} W
+                        </span>
+                        <span className="history-metric tabular">
+                          {record.avgHrBpm !== null
+                            ? `${Math.round(record.avgHrBpm)} bpm`
+                            : "--"}
+                        </span>
+                      </div>
+
+                      <div className="history-row-badges">
+                        {record.workoutName && (
+                          <span className="tag-chip">{record.workoutName}</span>
+                        )}
+                        {record.isPersonalBest && (
+                          <span className="tag-chip tag-chip--gold">
+                            <TrophyIcon size={14} />
+                            Record
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
           )
         ) : filteredRoutes.length === 0 ? (
           <div className="empty-panel">
@@ -563,9 +639,17 @@ export function HomeScreen({
                       />
                     </div>
                     <div className="route-card-top-badges">
-                      <span className="tag-chip tag-chip--dark">
-                        {formatVisualModeLabel(route.visualMode)}
-                      </span>
+                      <div className="route-card-top-left">
+                        <span className="tag-chip tag-chip--dark">
+                          {formatVisualModeLabel(route.visualMode)}
+                        </span>
+                        {route.resumeDistanceM !== null &&
+                          route.resumeDistanceM >= 300 && (
+                            <span className="tag-chip tag-chip--gold tabular">
+                              Reprendre km {formatDistanceKm(route.resumeDistanceM, 1)}
+                            </span>
+                          )}
+                      </div>
                       <button
                         type="button"
                         className={`fav-btn ${

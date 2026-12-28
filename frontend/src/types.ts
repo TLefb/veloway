@@ -4,6 +4,8 @@ export interface UserProfile {
   bikeWeightKg: number;
   maxHr: number;
   restingHr: number;
+  ftpWatts: number;
+  autoPause: boolean;
   slopeIntensityPct: number;
   googleStreetViewApiKey: string;
   streetViewProvider: "panoramax" | "google";
@@ -46,6 +48,7 @@ export interface RouteSummary {
   thumbnailUrl: string | null;
   bestTimeSec: number | null;
   rideCount: number;
+  resumeDistanceM: number | null;
   profilePreview: ProfilePreviewPoint[];
 }
 
@@ -71,6 +74,48 @@ export type GhostConfig =
   | { mode: "personalBest" }
   | { mode: "pacer"; targetWatts: number };
 
+export interface WorkoutBlock {
+  label: string;
+  durationSec: number;
+  targetFtpPct: number;
+  cadenceHintRpm: number | null;
+}
+
+export interface WorkoutPreset {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  totalDurationSec: number;
+  blocks: WorkoutBlock[];
+}
+
+export interface ActiveWorkoutState {
+  workoutId: string;
+  workoutName: string;
+  blockIndex: number;
+  totalBlocks: number;
+  blockLabel: string;
+  blockElapsedSec: number;
+  blockRemainingSec: number;
+  blockDurationSec: number;
+  targetWatts: number;
+  cadenceHintRpm: number | null;
+  nextBlockLabel: string | null;
+  nextTargetWatts: number | null;
+  biasPct: number;
+  totalElapsedSec: number;
+  totalDurationSec: number;
+  completed: boolean;
+  blocks: WorkoutBlock[];
+}
+
+export interface ExportedRideFile {
+  filename: string;
+  mimeType: string;
+  content: string;
+}
+
 export type RideState = "idle" | "running" | "paused" | "finished";
 
 export interface RideTelemetry {
@@ -82,11 +127,17 @@ export interface RideTelemetry {
   progressPct: number;
   speedKmh: number;
   powerW: number;
+  power3sW: number;
+  wattsPerKg: number;
   cadenceRpm: number;
   heartRateBpm: number | null;
   hrZone: number | null;
   gradePct: number;
   sentGradePct: number;
+  upcomingGradePct: number;
+  etaSec: number | null;
+  kilojoules: number;
+  autoPaused: boolean;
   altitudeM: number;
   elevationGainSoFarM: number;
   lat: number;
@@ -102,6 +153,7 @@ export interface RideTelemetry {
   avgPowerW: number;
   avgHrBpm: number | null;
   maxHrBpm: number | null;
+  workout: ActiveWorkoutState | null;
 }
 
 export interface RideSample {
@@ -126,8 +178,13 @@ export interface RideRecord {
   avgSpeedKmh: number;
   avgPowerW: number;
   maxPowerW: number;
+  normalizedPowerW: number;
+  kilojoules: number;
+  avgCadenceRpm: number;
   avgHrBpm: number | null;
   maxHrBpm: number | null;
+  hrZoneSec: [number, number, number, number, number];
+  workoutName: string | null;
   isPersonalBest: boolean;
   previousBestSec: number | null;
   samples: RideSample[];

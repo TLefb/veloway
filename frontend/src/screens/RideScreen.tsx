@@ -6,6 +6,7 @@ import {
   HeartIcon,
   PauseIcon,
   PlayIcon,
+  SkipForwardIcon,
 } from "../components/Icons";
 import { RouteMinimap } from "../components/RouteMinimap";
 import { SimulatorBar } from "../components/SimulatorBar";
@@ -18,12 +19,15 @@ import type {
   SensorState,
   SimulatorInput,
 } from "../types";
+import { playMilestoneChime } from "../utils/audio";
 import {
   formatClock,
   formatDistanceKm,
   formatElevation,
+  formatEta,
   formatGrade,
   formatSpeed,
+  formatWattsPerKg,
   getHrZoneColor,
   getSlopeColor,
 } from "../utils/format";
@@ -37,6 +41,8 @@ interface RideScreenProps {
   onPause: () => void;
   onResume: () => void;
   onChangeSlopeIntensity: (pct: number) => void;
+  onSetWorkoutBias: (biasPct: number) => void;
+  onSkipWorkoutBlock: () => void;
   onFinish: () => void;
   onSimulatorInput: (input: SimulatorInput) => void;
 }
@@ -52,15 +58,31 @@ export function RideScreen({
   onPause,
   onResume,
   onChangeSlopeIntensity,
+  onSetWorkoutBias,
+  onSkipWorkoutBlock,
   onFinish,
   onSimulatorInput,
 }: RideScreenProps) {
   const [controlsVisible, setControlsVisible] = useState(true);
   const [confirmFinishOpen, setConfirmFinishOpen] = useState(false);
   const hideTimerRef = useRef<number | null>(null);
+  const prevWorkoutBlockRef = useRef<number | null>(null);
   const confirmTitleId = useId();
 
   const isPaused = telemetry.state === "paused";
+  const stagePaused = isPaused || telemetry.autoPaused;
+
+  useEffect(() => {
+    const idx = telemetry.workout?.blockIndex ?? null;
+    if (
+      idx !== null &&
+      prevWorkoutBlockRef.current !== null &&
+      idx !== prevWorkoutBlockRef.current
+    ) {
+      playMilestoneChime();
+    }
+    prevWorkoutBlockRef.current = idx;
+  }, [telemetry.workout?.blockIndex]);
 
   const { dialogRef: finishDialogRef, dialogProps: finishDialogProps } =
     useModalDialog({
@@ -128,6 +150,33 @@ export function RideScreen({
   const slopeColor = getSlopeColor(telemetry.gradePct);
   const hrZoneColor = getHrZoneColor(telemetry.hrZone);
   const clampedSlopeAngle = Math.max(-20, Math.min(20, telemetry.gradePct * 1.4));
+  const displayedPowerW = Math.round(telemetry.power3sW || telemetry.powerW);
+  const showUpcomingGrade =
+    Math.abs(telemetry.upcomingGradePct - telemetry.gradePct) >= 1.5 ||
+    telemetry.upcomingGradePct >= 4.0;
+  const upcomingSlopeColor = getSlopeColor(telemetry.upcomingGradePct);
+  const activeWorkout = telemetry.workout;
+  const workoutTargetW = activeWorkout
+    ? Math.round(activeWorkout.targetWatts)
+    : 0;
+  const workoutDeltaW = activeWorkout ? displayedPowerW - workoutTargetW : 0;
+  const workoutDeltaTone =
+    Math.abs(workoutDeltaW) <= 10
+      ? "on-target"
+      : Math.abs(workoutDeltaW) <= 25
+        ? "near"
+        : "off";
+  const workoutBlockProgressPct = activeWorkout
+    ? Math.min(
+        100,
+        Math.max(
+          0,
+          (activeWorkout.blockElapsedSec /
+            Math.max(1, activeWorkout.blockDurationSec)) *
+            100
+        )
+      )
+    : 0;
 
   const profilePoints =
     route.points.length >= 2
@@ -156,7 +205,7 @@ export function RideScreen({
           altitudeM={telemetry.altitudeM}
           videoTargetSec={telemetry.videoTargetSec}
           videoPlaybackRate={telemetry.videoPlaybackRate}
-          paused={isPaused}
+          paused={stagePaused}
         />
       ) : (
         <StreetViewStage
@@ -168,7 +217,7 @@ export function RideScreen({
           gradePct={telemetry.gradePct}
           altitudeM={telemetry.altitudeM}
           bearingDeg={telemetry.bearingDeg}
-          paused={isPaused}
+          paused={stagePaused}
         />
       )}
 
@@ -182,11 +231,16 @@ export function RideScreen({
           </div>
 
           <div className="hud-secondary-pair">
-            <div className="hud-metric-block">
-              <span className="hud-metric-value tabular">
-                {Math.round(telemetry.powerW)}
+            <div className="hud-power-col">
+              <div className="hud-metric-block">
+                <span className="hud-metric-value tabular">
+                  {displayedPowerW}
+                </span>
+                <span className="hud-metric-unit">W</span>
+              </div>
+              <span className="hud-wkg-sub tabular">
+                {formatWattsPerKg(telemetry.wattsPerKg)} W/kg
               </span>
-              <span className="hud-metric-unit">W</span>
             </div>
             <div className="hud-metric-divider" aria-hidden="true" />
             <div className="hud-metric-block">
@@ -198,51 +252,201 @@ export function RideScreen({
           </div>
         </section>
 
-        {!isPaused && (
-          <div
-            className={`cockpit-controls ${
-              controlsVisible ? "cockpit-controls--visible" : ""
-            }`}
-          >
-            <span className="cockpit-route-name">{route.name}</span>
-
-            <div className="cockpit-control-actions">
-              <button
-                type="button"
-                className="btn btn--secondary"
-                onClick={onPause}
-              >
-                <PauseIcon size={16} />
-                <span>Mettre en pause</span>
-              </button>
-
-              <div className="slope-toggle-group" role="group" aria-label="Intensité des côtes">
-                {SLOPE_OPTIONS.map((pct) => (
-                  <button
-                    key={pct}
-                    type="button"
-                    className={`slope-toggle-btn tabular ${
-                      slopeIntensityPct === pct ? "slope-toggle-btn--active" : ""
-                    }`}
-                    aria-pressed={slopeIntensityPct === pct}
-                    onClick={() => onChangeSlopeIntensity(pct)}
-                  >
-                    {pct} %
-                  </button>
-                ))}
+        <div className="cockpit-center-stack">
+          {!isPaused && activeWorkout && (
+            <section
+              className="workout-hud"
+              aria-label={`Séance ERG : ${activeWorkout.workoutName}`}
+            >
+              <div className="workout-hud-top">
+                <div className="workout-hud-title-row">
+                  <span className="workout-hud-label">
+                    {activeWorkout.blockLabel}
+                  </span>
+                  <span className="workout-hud-step tabular">
+                    {activeWorkout.blockIndex + 1}/{activeWorkout.totalBlocks}
+                  </span>
+                  {activeWorkout.cadenceHintRpm !== null && (
+                    <span className="workout-cadence-pill tabular">
+                      {activeWorkout.cadenceHintRpm} rpm
+                    </span>
+                  )}
+                </div>
+                <span className="workout-hud-countdown tabular">
+                  {formatClock(activeWorkout.blockRemainingSec)}
+                </span>
               </div>
 
-              <button
-                type="button"
-                className="btn btn--danger"
-                onClick={() => setConfirmFinishOpen(true)}
-              >
-                <FlagIcon size={16} />
-                <span>Terminer la sortie</span>
-              </button>
+              <div className="workout-hud-main">
+                <div className="workout-target-readout">
+                  <span className="workout-target-value tabular">
+                    {workoutTargetW} W
+                  </span>
+                  <span
+                    className={`workout-delta-pill workout-delta-pill--${workoutDeltaTone} tabular`}
+                  >
+                    {Math.abs(workoutDeltaW) <= 8
+                      ? "Dans la cible"
+                      : `${workoutDeltaW > 0 ? "+" : ""}${workoutDeltaW} W`}
+                  </span>
+                </div>
+
+                <div className="workout-hud-actions">
+                  <button
+                    type="button"
+                    className="workout-ctrl-btn tabular"
+                    disabled={activeWorkout.biasPct <= 80}
+                    onClick={() =>
+                      onSetWorkoutBias(Math.max(80, activeWorkout.biasPct - 5))
+                    }
+                    aria-label="Réduire la cible ERG de 5 pour cent"
+                  >
+                    -5 %
+                  </button>
+                  {activeWorkout.biasPct !== 100 && (
+                    <span className="workout-bias-badge tabular">
+                      {activeWorkout.biasPct} %
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className="workout-ctrl-btn tabular"
+                    disabled={activeWorkout.biasPct >= 120}
+                    onClick={() =>
+                      onSetWorkoutBias(Math.min(120, activeWorkout.biasPct + 5))
+                    }
+                    aria-label="Augmenter la cible ERG de 5 pour cent"
+                  >
+                    +5 %
+                  </button>
+                  <button
+                    type="button"
+                    className="workout-ctrl-btn workout-ctrl-btn--skip"
+                    disabled={activeWorkout.completed}
+                    onClick={onSkipWorkoutBlock}
+                  >
+                    <SkipForwardIcon size={14} />
+                    <span>Bloc suivant</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="workout-progress-blocks" aria-hidden="true">
+                {activeWorkout.blocks.length > 0 ? (
+                  activeWorkout.blocks.map((blk, idx) => {
+                    const flexGrow = Math.max(1, blk.durationSec);
+                    const fillPct =
+                      idx < activeWorkout.blockIndex || activeWorkout.completed
+                        ? 100
+                        : idx === activeWorkout.blockIndex
+                          ? workoutBlockProgressPct
+                          : 0;
+                    return (
+                      <div
+                        key={idx}
+                        className={`workout-block-track ${
+                          idx === activeWorkout.blockIndex &&
+                          !activeWorkout.completed
+                            ? "workout-block-track--active"
+                            : ""
+                        }`}
+                        style={{ flexGrow }}
+                      >
+                        <div
+                          className="workout-progress-fill"
+                          style={{ width: `${fillPct.toFixed(1)}%` }}
+                        />
+                      </div>
+                    );
+                  })
+                ) : (
+                  <div className="workout-progress-track">
+                    <div
+                      className="workout-progress-fill"
+                      style={{ width: `${workoutBlockProgressPct.toFixed(1)}%` }}
+                    />
+                  </div>
+                )}
+              </div>
+
+              <div className="workout-hud-footer">
+                <span className="workout-next-preview tabular">
+                  {activeWorkout.nextBlockLabel
+                    ? `Suivant : ${activeWorkout.nextBlockLabel} · ${Math.round(activeWorkout.nextTargetWatts ?? 0)} W`
+                    : activeWorkout.completed
+                      ? "Séance terminée"
+                      : "Dernier bloc"}
+                </span>
+                <span className="workout-name-sub">
+                  {activeWorkout.workoutName}
+                </span>
+              </div>
+            </section>
+          )}
+
+          {telemetry.autoPaused && !isPaused && (
+            <div role="status" className="autopause-banner">
+              <span className="autopause-dot" aria-hidden="true" />
+              <span>
+                Pause automatique — reprenez le pédalage pour continuer
+              </span>
             </div>
-          </div>
-        )}
+          )}
+
+          {!isPaused && (
+            <div
+              className={`cockpit-controls ${
+                controlsVisible ? "cockpit-controls--visible" : ""
+              }`}
+            >
+              <span className="cockpit-route-name">{route.name}</span>
+
+              <div className="cockpit-control-actions">
+                <button
+                  type="button"
+                  className="btn btn--secondary"
+                  onClick={onPause}
+                >
+                  <PauseIcon size={16} />
+                  <span>Mettre en pause</span>
+                </button>
+
+                {!activeWorkout && (
+                  <div
+                    className="slope-toggle-group"
+                    role="group"
+                    aria-label="Intensité des côtes"
+                  >
+                    {SLOPE_OPTIONS.map((pct) => (
+                      <button
+                        key={pct}
+                        type="button"
+                        className={`slope-toggle-btn tabular ${
+                          slopeIntensityPct === pct
+                            ? "slope-toggle-btn--active"
+                            : ""
+                        }`}
+                        aria-pressed={slopeIntensityPct === pct}
+                        onClick={() => onChangeSlopeIntensity(pct)}
+                      >
+                        {pct} %
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  className="btn btn--danger"
+                  onClick={() => setConfirmFinishOpen(true)}
+                >
+                  <FlagIcon size={16} />
+                  <span>Terminer la sortie</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
 
         <section className="hud-cluster hud-cluster--right" aria-label="Fréquence cardiaque, pente et progression">
           <div className="hud-right-top">
@@ -327,10 +531,21 @@ export function RideScreen({
               <span className="hud-altitude-sub tabular">
                 Alt. {formatElevation(telemetry.altitudeM)}
               </span>
+              {showUpcomingGrade && (
+                <span
+                  className="hud-upcoming-grade tabular"
+                  style={{
+                    color: upcomingSlopeColor,
+                    borderColor: upcomingSlopeColor,
+                  }}
+                >
+                  300 m : {formatGrade(telemetry.upcomingGradePct)}
+                </span>
+              )}
             </div>
           </div>
 
-          <div className="hud-progress-line">
+          <div className="hud-progress-line hud-progress-line--four">
             <div className="hud-progress-cell">
               <span className="hud-progress-label">Restant</span>
               <span className="hud-progress-val tabular">
@@ -344,9 +559,21 @@ export function RideScreen({
               </span>
             </div>
             <div className="hud-progress-cell">
-              <span className="hud-progress-label">Parcouru</span>
+              <span className="hud-progress-label">D+</span>
               <span className="hud-progress-val tabular">
-                {formatDistanceKm(telemetry.distanceM)} km
+                +{formatElevation(telemetry.elevationGainSoFarM)}
+              </span>
+            </div>
+            <div className="hud-progress-cell">
+              <span className="hud-progress-label">
+                {telemetry.etaSec !== null && telemetry.etaSec > 0
+                  ? "Arrivée"
+                  : "Parcouru"}
+              </span>
+              <span className="hud-progress-val tabular">
+                {telemetry.etaSec !== null && telemetry.etaSec > 0
+                  ? formatEta(telemetry.etaSec)
+                  : `${formatDistanceKm(telemetry.distanceM)} km`}
               </span>
             </div>
           </div>

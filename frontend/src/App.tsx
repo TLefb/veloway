@@ -17,7 +17,9 @@ import type {
   SensorState,
   SimulatorInput,
   UserProfile,
+  WorkoutPreset,
 } from "./types";
+import { playFinishChime } from "./utils/audio";
 
 type Screen = "home" | "ride" | "summary";
 
@@ -27,6 +29,8 @@ const DEFAULT_PROFILE: UserProfile = {
   bikeWeightKg: 8.5,
   maxHr: 185,
   restingHr: 55,
+  ftpWatts: 200,
+  autoPause: true,
   slopeIntensityPct: 100,
   googleStreetViewApiKey: "",
   streetViewProvider: "panoramax",
@@ -53,11 +57,17 @@ const DEFAULT_TELEMETRY: RideTelemetry = {
   progressPct: 0,
   speedKmh: 0,
   powerW: 0,
+  power3sW: 0,
+  wattsPerKg: 0,
   cadenceRpm: 0,
   heartRateBpm: null,
   hrZone: null,
   gradePct: 0,
   sentGradePct: 0,
+  upcomingGradePct: 0,
+  etaSec: null,
+  kilojoules: 0,
+  autoPaused: false,
   altitudeM: 0,
   elevationGainSoFarM: 0,
   lat: 0,
@@ -73,7 +83,17 @@ const DEFAULT_TELEMETRY: RideTelemetry = {
   avgPowerW: 0,
   avgHrBpm: null,
   maxHrBpm: null,
+  workout: null,
 };
+
+function normalizeProfile(loaded: UserProfile): UserProfile {
+  return {
+    ...DEFAULT_PROFILE,
+    ...loaded,
+    ftpWatts: loaded.ftpWatts ?? DEFAULT_PROFILE.ftpWatts,
+    autoPause: loaded.autoPause ?? DEFAULT_PROFILE.autoPause,
+  };
+}
 
 export function App() {
   const [screen, setScreen] = useState<Screen>("home");
@@ -81,6 +101,7 @@ export function App() {
   const [sensors, setSensors] = useState<SensorState>(DEFAULT_SENSORS);
   const [routes, setRoutes] = useState<RouteSummary[]>([]);
   const [history, setHistory] = useState<RideRecord[]>([]);
+  const [workouts, setWorkouts] = useState<WorkoutPreset[]>([]);
   const [loading, setLoading] = useState(true);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
@@ -118,23 +139,31 @@ export function App() {
     const bootstrap = async () => {
       setLoading(true);
       try {
-        const [loadedProfile, loadedSensors, loadedRoutes, loadedHistory] =
-          await Promise.all([
-            velowayApi.getProfile(),
-            velowayApi.getSensorState(),
-            velowayApi.listRoutes(),
-            velowayApi.listHistory(),
-          ]);
+        const [
+          loadedProfile,
+          loadedSensors,
+          loadedRoutes,
+          loadedHistory,
+          loadedWorkouts,
+        ] = await Promise.all([
+          velowayApi.getProfile(),
+          velowayApi.getSensorState(),
+          velowayApi.listRoutes(),
+          velowayApi.listHistory(),
+          velowayApi.listWorkouts().catch(() => [] as WorkoutPreset[]),
+        ]);
 
         if (cancelled) {
           return;
         }
 
-        setProfile(loadedProfile);
-        setRideSlopeIntensity(loadedProfile.slopeIntensityPct);
+        const normalizedProfile = normalizeProfile(loadedProfile);
+        setProfile(normalizedProfile);
+        setRideSlopeIntensity(normalizedProfile.slopeIntensityPct);
         setSensors(loadedSensors);
         setRoutes(loadedRoutes);
         setHistory(loadedHistory);
+        setWorkouts(loadedWorkouts);
 
         const currentTel = await velowayApi.getTelemetry().catch(() => null);
         if (
@@ -180,6 +209,7 @@ export function App() {
     setFinishingRide(true);
     try {
       const record = await velowayApi.finishRide();
+      playFinishChime();
       setSummaryRecord(record);
       setScreen("summary");
       await refreshRoutesAndHistory();
@@ -260,7 +290,7 @@ export function App() {
   const handleSaveProfile = async (nextProfile: UserProfile) => {
     setSavingProfile(true);
     try {
-      const saved = await velowayApi.saveProfile(nextProfile);
+      const saved = normalizeProfile(await velowayApi.saveProfile(nextProfile));
       setProfile(saved);
       setRideSlopeIntensity(saved.slopeIntensityPct);
       const nextSensors = await velowayApi.getSensorState().catch(() => null);
@@ -290,15 +320,22 @@ export function App() {
   const handleStartRide = async (
     route: RouteSummary,
     ghost: GhostConfig,
-    slopeIntensityPct: number
+    slopeIntensityPct: number,
+    options: { startDistanceM: number; workoutId: string | null }
   ) => {
     setStartingRide(true);
     setErrorBanner(null);
     autoFinishTriggeredRef.current = false;
     try {
       const detail = await velowayApi.getRoute(route.id);
-      await velowayApi.setSlopeIntensity(slopeIntensityPct);
-      const initialTelemetry = await velowayApi.startRide(route.id, ghost);
+      if (!options.workoutId) {
+        await velowayApi.setSlopeIntensity(slopeIntensityPct);
+      }
+      const initialTelemetry = await velowayApi.startRide(
+        route.id,
+        ghost,
+        options
+      );
       setActiveRoute(detail);
       setRideSlopeIntensity(slopeIntensityPct);
       setTelemetry(initialTelemetry);
@@ -352,6 +389,45 @@ export function App() {
           : "Impossible de régler l'intensité des côtes."
       );
     }
+  };
+
+  const handleSetWorkoutBias = async (biasPct: number) => {
+    try {
+      const next = await velowayApi.setWorkoutBias(biasPct);
+      setTelemetry(next);
+    } catch (err: unknown) {
+      setErrorBanner(
+        err instanceof Error
+          ? err.message
+          : "Impossible d'ajuster la puissance cible ERG."
+      );
+    }
+  };
+
+  const handleSkipWorkoutBlock = async () => {
+    try {
+      const next = await velowayApi.skipWorkoutBlock();
+      setTelemetry(next);
+    } catch (err: unknown) {
+      setErrorBanner(
+        err instanceof Error
+          ? err.message
+          : "Impossible de passer au bloc suivant."
+      );
+    }
+  };
+
+  const handleExportRide = async (rideId: string, format: "gpx" | "tcx") => {
+    const exported = await velowayApi.exportRide(rideId, format);
+    const blob = new Blob([exported.content], { type: exported.mimeType });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = exported.filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleSimulatorInput = (input: SimulatorInput) => {
@@ -418,6 +494,8 @@ export function App() {
           onPause={() => void handlePauseRide()}
           onResume={() => void handleResumeRide()}
           onChangeSlopeIntensity={(pct) => void handleChangeSlopeIntensity(pct)}
+          onSetWorkoutBias={(biasPct) => void handleSetWorkoutBias(biasPct)}
+          onSkipWorkoutBlock={() => void handleSkipWorkoutBlock()}
           onFinish={() => void handleFinishRide()}
           onSimulatorInput={handleSimulatorInput}
         />
@@ -427,6 +505,7 @@ export function App() {
         <SummaryScreen
           record={summaryRecord}
           routeProfilePoints={summaryRouteProfile}
+          onExportRide={handleExportRide}
           onBackHome={() => {
             setSummaryRecord(null);
             setActiveRoute(null);
@@ -438,9 +517,13 @@ export function App() {
       <StartRideDialog
         route={selectedRoute}
         defaultSlopeIntensityPct={profile.slopeIntensityPct}
+        workouts={workouts}
+        ftpWatts={profile.ftpWatts}
         starting={startingRide}
         onClose={() => setSelectedRoute(null)}
-        onStart={(route, ghost, pct) => void handleStartRide(route, ghost, pct)}
+        onStart={(route, ghost, pct, options) =>
+          void handleStartRide(route, ghost, pct, options)
+        }
       />
 
       <CatalogDialog
