@@ -3,6 +3,16 @@
 Toutes les évolutions notables de **Veloway** sont documentées dans ce fichier.
 Ce projet suit la gestion de version sémantique ([SemVer](https://semver.org/lang/fr/)).
 
+## [1.0.2] - 2026-12-28
+
+### Stabilité home-trainer, physique en descente & diagnostic Homy
+- **Descente & pause automatique sans à-coups** : roue libre naturelle pendant 10 s en descente (`≤ -1 %`) avant freinage virtuel progressif jusqu'à `0 km/h` ; sur plat et côte, décélération douce jusqu'à `0 km/h` avant la mise en pause automatique (fin du saut brutal vitesse → `0`). `CdA` ajusté à `0.41` pour des vitesses plus réalistes.
+- **Reconnexion Bluetooth fiable après pause prolongée** : détection de fermeture du flux GATT Windows WinRT + watchdog silence (`20 s` trainer, `30 s` ceinture) qui libère proprement les connexions endormies pour reprendre au premier coup de pédale.
+- **Durcissement BLE & FTMS** : expiration indépendante de la puissance et de la cadence (`1,5 s`), filtre anti-pic Tacx Flux à `0 rpm`, backoff du scan BLE (`4 s → 15 s → 30 s`) quand le home-trainer est déjà connecté, et re-demande automatique de `Request Control` sur réponse FTMS `Control Not Permitted` (`0x05`).
+- **Anti-veille écran Windows** : maintien de l'écran allumé pendant toute sortie active (`keepawake`).
+- **Recadrage YouTube HD** : recadrage propre (`scale(1.18)`) masquant le bandeau de titre coupé en haut pendant les pauses.
+- **Diagnostic BLE & flux optionnel vers Homy** : journal local `%LOCALAPPDATA%\Veloway\debug-telemetry.log` + bouton **« Copier le log de diagnostic »** dans **Capteurs Bluetooth**, et option désactivée par défaut dans **Réglages** pour envoyer le flux de debug toutes les 3 s vers Homy (`https://veloway.homylab.dev/v1/telemetry`).
+
 ## [1.0.1] - 2026-12-28
 
 ### Correctifs Bluetooth Windows & lecture vidéo
