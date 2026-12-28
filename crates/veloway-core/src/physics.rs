@@ -1,7 +1,7 @@
 use crate::types::UserProfile;
 
 pub const DEFAULT_CRR: f64 = 0.004;
-pub const DEFAULT_CDA: f64 = 0.36;
+pub const DEFAULT_CDA: f64 = 0.41;
 pub const DEFAULT_AIR_DENSITY: f64 = 1.225;
 pub const GRAVITY_MPS2: f64 = 9.80665;
 pub const DRIVETRAIN_EFFICIENCY: f64 = 0.97;

@@ -1,13 +1,14 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { velowayApi } from "../api/client";
 import { useModalDialog } from "../hooks/useModalDialog";
-import type { SensorState, UserProfile } from "../types";
+import type { DebugLogSnapshot, SensorState, UserProfile } from "../types";
 import { getHrZoneColor } from "../utils/format";
 import {
   BikeIcon,
   BluetoothIcon,
   CheckIcon,
   CloseIcon,
+  CopyIcon,
   HeartIcon,
 } from "./Icons";
 
@@ -93,15 +94,29 @@ export function SensorDialog({
   const [scanningPending, setScanningPending] = useState(false);
   const [togglingSimulator, setTogglingSimulator] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [debugSnapshot, setDebugSnapshot] = useState<DebugLogSnapshot | null>(
+    null
+  );
+  const [debugExpanded, setDebugExpanded] = useState(false);
+  const [debugLoading, setDebugLoading] = useState(false);
+  const [debugCopied, setDebugCopied] = useState(false);
   const feedbackTimerRef = useRef<number | null>(null);
+  const debugCopyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (!open) {
       setErrorMsg(null);
       setTestConfirmed(false);
+      setDebugExpanded(false);
+      setDebugCopied(false);
+      setDebugLoading(false);
       if (feedbackTimerRef.current !== null) {
         window.clearTimeout(feedbackTimerRef.current);
         feedbackTimerRef.current = null;
+      }
+      if (debugCopyTimerRef.current !== null) {
+        window.clearTimeout(debugCopyTimerRef.current);
+        debugCopyTimerRef.current = null;
       }
       return;
     }
@@ -133,6 +148,9 @@ export function SensorDialog({
     return () => {
       if (feedbackTimerRef.current !== null) {
         window.clearTimeout(feedbackTimerRef.current);
+      }
+      if (debugCopyTimerRef.current !== null) {
+        window.clearTimeout(debugCopyTimerRef.current);
       }
     };
   }, []);
@@ -222,6 +240,72 @@ export function SensorDialog({
       setTogglingSimulator(false);
     }
   };
+
+  const handleCopyDebugLog = async () => {
+    setDebugLoading(true);
+    setErrorMsg(null);
+    if (debugCopyTimerRef.current !== null) {
+      window.clearTimeout(debugCopyTimerRef.current);
+      debugCopyTimerRef.current = null;
+    }
+    try {
+      const snapshot = await velowayApi.getDebugLog();
+      setDebugSnapshot(snapshot);
+      try {
+        if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+          throw new Error("Clipboard unavailable");
+        }
+        await navigator.clipboard.writeText(snapshot.log);
+        setDebugCopied(true);
+        debugCopyTimerRef.current = window.setTimeout(() => {
+          setDebugCopied(false);
+          debugCopyTimerRef.current = null;
+        }, 2500);
+      } catch {
+        setDebugCopied(false);
+        setDebugExpanded(true);
+      }
+    } catch (err: unknown) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : "Impossible de lire le journal de diagnostic."
+      );
+    } finally {
+      setDebugLoading(false);
+    }
+  };
+
+  const handleToggleDebugLog = async () => {
+    if (debugExpanded) {
+      setDebugExpanded(false);
+      return;
+    }
+    setDebugExpanded(true);
+    setDebugLoading(true);
+    setErrorMsg(null);
+    try {
+      const snapshot = await velowayApi.getDebugLog();
+      setDebugSnapshot(snapshot);
+    } catch (err: unknown) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : "Impossible de lire le journal de diagnostic."
+      );
+    } finally {
+      setDebugLoading(false);
+    }
+  };
+
+  const displayedDebugLines = (() => {
+    const raw = debugSnapshot?.log.trim();
+    if (!raw) {
+      return "Aucune entrée de diagnostic enregistrée pour le moment.";
+    }
+    const lines = raw.split(/\r?\n/);
+    return lines.slice(-200).join("\n");
+  })();
 
   const displayedError =
     errorMsg ?? (!sensors.simulatorActive ? sensors.lastError : null);
@@ -438,6 +522,61 @@ export function SensorDialog({
           <p className="sensor-tip-box">
             Pédalez 2 tours de pédalier pour réveiller votre Tacx Flux 2 et humidifiez les électrodes du Polar H10 avant de lancer la recherche.
           </p>
+
+          <section
+            className="sensor-debug-row"
+            aria-label="Journal de diagnostic (BLE & physique)"
+          >
+            <div className="sensor-debug-header">
+              <div className="sensor-debug-heading">
+                <span className="sensor-debug-title">
+                  Journal de diagnostic (BLE &amp; physique)
+                </span>
+                {profile.remoteDebugEnabled && (
+                  <span className="sensor-homy-pill" role="status">
+                    <span className="sensor-dot" aria-hidden="true" />
+                    <span>Flux Homy actif</span>
+                  </span>
+                )}
+              </div>
+              <div className="sensor-debug-actions">
+                <button
+                  type="button"
+                  className="btn btn--secondary btn--compact"
+                  disabled={debugLoading}
+                  onClick={() => void handleCopyDebugLog()}
+                >
+                  {!debugCopied && <CopyIcon size={14} />}
+                  <span>
+                    {debugCopied ? "Log copié ✓" : "Copier le log de diagnostic"}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--ghost btn--compact"
+                  aria-expanded={debugExpanded}
+                  disabled={debugLoading && !debugExpanded}
+                  onClick={() => void handleToggleDebugLog()}
+                >
+                  {debugExpanded ? "Masquer le log" : "Afficher le log"}
+                </button>
+              </div>
+            </div>
+            {debugExpanded && (
+              <>
+                <p className="sensor-debug-path">
+                  Fichier :{" "}
+                  {debugSnapshot?.filePath ??
+                    "%LOCALAPPDATA%\\Veloway\\debug-telemetry.log"}
+                </p>
+                <pre className="sensor-debug-pre">
+                  {debugLoading && !debugSnapshot
+                    ? "Chargement du journal…"
+                    : displayedDebugLines}
+                </pre>
+              </>
+            )}
+          </section>
         </div>
 
         <div className="modal-footer modal-footer--split">

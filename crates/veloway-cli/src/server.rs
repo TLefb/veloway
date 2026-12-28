@@ -22,11 +22,12 @@ use tracing::{info, warn};
 use veloway_core::catalog::{curated_catalog_entries, fetch_catalog, install_catalog_entry};
 use veloway_core::{
     all_workouts, cache_and_optimize_route_video, ensure_demo_routes, ensure_starter_routes,
-    export_ride_gpx, export_ride_tcx, french_youtube_catalog_entries, is_ffmpeg_available,
-    CatalogEntry, DownloadProgress, ExportedRideFile, GhostConfig, PanoramaxClient, RideEngine,
-    RideRecord, RideState, RideTelemetry, RouteDetail, RouteLibrary, RouteManifest, RoutePoint,
-    RouteSummary, SensorHub, SensorState, SimulatorInput, Storage, SystemCapabilities,
-    TrainerCommand, UpdateCheckResult, UserProfile, VelowayError, VisualMode, WorkoutPreset,
+    export_ride_gpx, export_ride_tcx, format_ride_debug_line, french_youtube_catalog_entries,
+    is_ffmpeg_available, CatalogEntry, DebugLogSnapshot, DownloadProgress, ExportedRideFile,
+    GhostConfig, PanoramaxClient, RideEngine, RideRecord, RideState, RideTelemetry, RouteDetail,
+    RouteLibrary, RouteManifest, RoutePoint, RouteSummary, SensorHub, SensorState, SimulatorInput,
+    Storage, SystemCapabilities, TrainerCommand, UpdateCheckResult, UserProfile, VelowayError,
+    VisualMode, WorkoutPreset,
 };
 
 use crate::media::{
@@ -279,6 +280,12 @@ pub async fn build_server(config: &ServerConfig) -> Result<ServerRuntime> {
     }
 
     let sensor_hub = SensorHub::new(simulator_enabled);
+    sensor_hub.set_debug_log_file(config.data_dir.join("debug-telemetry.log"));
+    sensor_hub.configure_remote_debug(
+        profile.remote_debug_enabled,
+        profile.remote_debug_url.clone(),
+        profile.remote_debug_token.clone(),
+    );
     if simulator_enabled {
         sensor_hub.set_simulator_input(SimulatorInput {
             power_w: DEFAULT_SIM_POWER_W,
@@ -302,10 +309,12 @@ pub async fn build_server(config: &ServerConfig) -> Result<ServerRuntime> {
         offline_seed: config.offline_seed,
     });
 
-    let mut tasks = Vec::new();
-    tasks.push(state.sensor_hub.spawn_background_loop());
-    tasks.push(spawn_sensor_event_bridge(state.clone()));
-    tasks.push(spawn_engine_loop(state.clone()));
+    let mut tasks = vec![
+        state.sensor_hub.spawn_background_loop(),
+        state.sensor_hub.spawn_remote_debug_loop(),
+        spawn_sensor_event_bridge(state.clone()),
+        spawn_engine_loop(state.clone()),
+    ];
     if !config.offline_seed {
         tasks.push(spawn_panoramax_lookahead(state.clone()));
     }
@@ -366,6 +375,7 @@ fn spawn_engine_loop(state: SharedState) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(100));
         let mut last_tick = Instant::now();
+        let mut last_debug_log_at: Option<Instant> = None;
         loop {
             interval.tick().await;
             let now = Instant::now();
@@ -390,6 +400,19 @@ fn spawn_engine_loop(state: SharedState) -> JoinHandle<()> {
                         state.sensor_hub.send_target_power(watts);
                     }
                 }
+            }
+
+            if matches!(telemetry.state, RideState::Running | RideState::Paused) {
+                if last_debug_log_at
+                    .is_none_or(|ts| now.saturating_duration_since(ts) >= Duration::from_secs(1))
+                {
+                    last_debug_log_at = Some(now);
+                    state
+                        .sensor_hub
+                        .record_debug_line(format_ride_debug_line(&telemetry));
+                }
+            } else {
+                last_debug_log_at = None;
             }
 
             if should_emit {
@@ -511,6 +534,7 @@ fn build_router(state: SharedState, static_dir: Option<&PathBuf>) -> Router {
         .route("/api/simulator/input", post(set_simulator_input))
         .route("/api/system/capabilities", get(get_system_capabilities))
         .route("/api/system/update-check", get(get_update_check))
+        .route("/api/system/debug-log", get(get_debug_log))
         .route("/api/routes", get(list_routes))
         .route("/api/routes/import-gpx", post(import_gpx))
         .route("/api/routes/{id}", get(get_route).delete(delete_route))
@@ -601,6 +625,13 @@ async fn get_update_check() -> Json<UpdateCheckResult> {
     })
 }
 
+async fn get_debug_log(State(state): State<SharedState>) -> Json<DebugLogSnapshot> {
+    Json(DebugLogSnapshot {
+        log: state.sensor_hub.debug_log_text(),
+        file_path: state.sensor_hub.debug_log_path(),
+    })
+}
+
 async fn cache_route_video(
     State(state): State<SharedState>,
     AxumPath(id): AxumPath<String>,
@@ -649,6 +680,11 @@ async fn save_profile(
         engine.reload_profile(profile.clone());
     }
     state.sensor_hub.set_use_simulator(profile.use_simulator);
+    state.sensor_hub.configure_remote_debug(
+        profile.remote_debug_enabled,
+        profile.remote_debug_url.clone(),
+        profile.remote_debug_token.clone(),
+    );
     Ok(Json(profile))
 }
 

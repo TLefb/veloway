@@ -12,6 +12,9 @@ export interface UserProfile {
   useSimulator: boolean;
   routesDir: string;
   weeklyGoalKm: number;
+  remoteDebugEnabled?: boolean;
+  remoteDebugUrl?: string;
+  remoteDebugToken?: string;
 }
 
 export interface SensorState {
@@ -64,6 +67,11 @@ export interface SystemCapabilities {
   ffmpegAvailable: boolean;
   appVersion?: string;
   updaterSupported?: boolean;
+}
+
+export interface DebugLogSnapshot {
+  log: string;
+  filePath: string | null;
 }
 
 export interface UpdateCheckResult {

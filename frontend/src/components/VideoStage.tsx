@@ -557,6 +557,7 @@ function YouTubeVideoStage({
     );
   }
 
+  const cropPausedChrome = !playing || paused || speedKmh < 0.5;
   const showWaitingPedal =
     !hasError && playerReady && !playing && shouldPause && !paused;
   const showLoading =
@@ -568,7 +569,12 @@ function YouTubeVideoStage({
       className="video-stage"
       data-player-type="youtube"
     >
-      <div ref={wrapperRef} className="youtube-stage-wrapper" />
+      <div
+        ref={wrapperRef}
+        className={`youtube-stage-wrapper ${
+          cropPausedChrome ? "youtube-stage-wrapper--paused" : ""
+        }`}
+      />
       {showWaitingPedal && (
         <div
           className="stage-fallback-caption"

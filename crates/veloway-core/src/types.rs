@@ -20,6 +20,10 @@ fn default_weekly_goal_km() -> f64 {
     80.0
 }
 
+fn default_remote_debug_url() -> String {
+    "https://veloway.homylab.dev/v1/telemetry".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserProfile {
@@ -39,6 +43,12 @@ pub struct UserProfile {
     pub auto_pause: bool,
     #[serde(default = "default_weekly_goal_km")]
     pub weekly_goal_km: f64,
+    #[serde(default)]
+    pub remote_debug_enabled: bool,
+    #[serde(default = "default_remote_debug_url")]
+    pub remote_debug_url: String,
+    #[serde(default)]
+    pub remote_debug_token: String,
 }
 
 impl Default for UserProfile {
@@ -57,6 +67,9 @@ impl Default for UserProfile {
             ftp_watts: default_ftp_watts(),
             auto_pause: default_auto_pause(),
             weekly_goal_km: default_weekly_goal_km(),
+            remote_debug_enabled: false,
+            remote_debug_url: default_remote_debug_url(),
+            remote_debug_token: String::new(),
         }
     }
 }
@@ -144,6 +157,13 @@ pub struct SystemCapabilities {
     pub app_version: String,
     #[serde(default)]
     pub updater_supported: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DebugLogSnapshot {
+    pub log: String,
+    pub file_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -529,5 +549,50 @@ mod tests {
             val.get("videoOptimized60fps"),
             Some(&serde_json::json!(true))
         );
+
+        let dbg = DebugLogSnapshot {
+            log: "line1\nline2".to_string(),
+            file_path: Some("/tmp/debug-telemetry.log".to_string()),
+        };
+        assert_eq!(
+            serde_json::to_string(&dbg).expect("debug log snapshot"),
+            r#"{"log":"line1\nline2","filePath":"/tmp/debug-telemetry.log"}"#
+        );
+    }
+
+    #[test]
+    fn user_profile_remote_debug_fields_default_on_legacy_json() {
+        let legacy = r#"{
+            "riderName": "Thibault",
+            "weightKg": 74.0,
+            "bikeWeightKg": 8.5,
+            "maxHr": 182,
+            "restingHr": 55,
+            "slopeIntensityPct": 100.0,
+            "googleStreetViewApiKey": "",
+            "streetViewProvider": "panoramax",
+            "useSimulator": false,
+            "routesDir": ""
+        }"#;
+        let parsed: UserProfile = serde_json::from_str(legacy).expect("deserialize legacy profile");
+        assert!(!parsed.remote_debug_enabled);
+        assert_eq!(
+            parsed.remote_debug_url,
+            "https://veloway.homylab.dev/v1/telemetry"
+        );
+        assert_eq!(parsed.remote_debug_token, "");
+
+        let val = serde_json::to_value(&parsed).expect("serialize profile");
+        assert_eq!(
+            val.get("remoteDebugEnabled"),
+            Some(&serde_json::json!(false))
+        );
+        assert_eq!(
+            val.get("remoteDebugUrl"),
+            Some(&serde_json::json!(
+                "https://veloway.homylab.dev/v1/telemetry"
+            ))
+        );
+        assert_eq!(val.get("remoteDebugToken"), Some(&serde_json::json!("")));
     }
 }

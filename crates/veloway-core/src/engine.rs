@@ -23,7 +23,11 @@ const PLAYBACK_RATE_EMA_ALPHA: f64 = 0.12;
 const FTMS_INTERVAL_SEC: f64 = 1.0;
 const SAMPLE_INTERVAL_SEC: f64 = 1.0;
 const LIVE_GAIN_HYSTERESIS_M: f64 = 1.5;
-const AUTO_PAUSE_DELAY_SEC: f64 = 3.0;
+const DOWNHILL_COAST_GRADE_PCT: f64 = -1.0;
+const DOWNHILL_COAST_GRACE_SEC: f64 = 10.0;
+const FLAT_BRAKE_START_SEC: f64 = 2.0;
+const VIRTUAL_BRAKE_DECEL_MPS2: f64 = 2.2;
+const AUTO_PAUSE_STOP_SPEED_MPS: f64 = 0.28;
 const POWER_WINDOW_SEC: f64 = 3.0;
 const NP_WINDOW_SAMPLES: usize = 30;
 const CHECKPOINT_MIN_DIST_M: f64 = 300.0;
@@ -134,6 +138,7 @@ pub struct RideEngine {
     np_pow4_sum: f64,
     np_pow4_count: u64,
     idle_zero_sec: f64,
+    braking_active: bool,
     has_pedaled: bool,
     auto_paused: bool,
     committed_paused_sec: f64,
@@ -190,6 +195,7 @@ impl RideEngine {
             np_pow4_sum: 0.0,
             np_pow4_count: 0,
             idle_zero_sec: 0.0,
+            braking_active: false,
             has_pedaled: false,
             auto_paused: false,
             committed_paused_sec: 0.0,
@@ -358,6 +364,7 @@ impl RideEngine {
         self.np_pow4_sum = 0.0;
         self.np_pow4_count = 0;
         self.idle_zero_sec = 0.0;
+        self.braking_active = false;
         self.has_pedaled = false;
         self.auto_paused = false;
         self.committed_paused_sec = 0.0;
@@ -447,6 +454,23 @@ impl RideEngine {
         Ok(self.last_telemetry.clone())
     }
 
+    fn update_paused_telemetry(&mut self, reading: &SensorReading) {
+        self.last_telemetry.speed_kmh = 0.0;
+        self.last_telemetry.power_w = reading.power_w.max(0.0);
+        self.last_telemetry.cadence_rpm = reading.cadence_rpm.max(0.0);
+        self.last_telemetry.heart_rate_bpm = reading.heart_rate_bpm;
+        self.last_telemetry.hr_zone = reading
+            .heart_rate_bpm
+            .map(|bpm| heart_rate_zone(bpm, self.profile.max_hr, self.profile.resting_hr));
+        self.last_telemetry.video_playback_rate = 0.0;
+        self.last_telemetry.auto_paused = true;
+        self.last_telemetry.eta_sec = None;
+        self.last_telemetry.vam_mph = None;
+        self.last_telemetry.current_pause_sec = self.pending_pause_sec;
+        self.last_telemetry.paused_sec = self.committed_paused_sec;
+        self.last_telemetry.pause_count = self.committed_pause_count;
+    }
+
     fn commit_pending_pause(&mut self) {
         if self.pending_pause_sec > 0.0 {
             self.committed_paused_sec += self.pending_pause_sec;
@@ -470,6 +494,7 @@ impl RideEngine {
         self.state = RideState::Paused;
         self.auto_paused = false;
         self.idle_zero_sec = 0.0;
+        self.braking_active = false;
         self.smoothed_vam_mph = None;
         self.video_playback_rate = 0.0;
         self.last_telemetry.state = RideState::Paused;
@@ -492,6 +517,7 @@ impl RideEngine {
         self.state = RideState::Running;
         self.auto_paused = false;
         self.idle_zero_sec = 0.0;
+        self.braking_active = false;
         self.ftms_initialized = false;
         if self.workout.as_ref().is_some_and(|w| !w.is_completed()) {
             self.workout_force_erg_send = true;
@@ -552,9 +578,13 @@ impl RideEngine {
             self.has_pedaled = true;
         }
 
+        let before = sample_at_distance(&route.points, self.distance_m);
+        let grade_before = before.as_ref().map(|s| s.grade_pct).unwrap_or(0.0);
+
         if self.profile.auto_pause {
             if is_pedaling {
                 self.idle_zero_sec = 0.0;
+                self.braking_active = false;
                 if self.auto_paused {
                     self.commit_pending_pause();
                     self.auto_paused = false;
@@ -563,38 +593,53 @@ impl RideEngine {
                         self.workout_force_erg_send = true;
                     }
                 }
+                self.speed_mps = self.physics.step_speed_mps(
+                    self.speed_mps,
+                    reading.power_w,
+                    grade_before,
+                    dt_sec,
+                );
+            } else if self.auto_paused {
+                self.pending_pause_sec += dt_sec;
+                self.speed_mps = 0.0;
+                self.smoothed_vam_mph = None;
+                self.video_playback_rate = 0.0;
+                self.update_paused_telemetry(reading);
+                return (self.last_telemetry.clone(), None);
             } else {
-                let was_auto_paused = self.auto_paused;
                 self.idle_zero_sec += dt_sec;
-                if self.idle_zero_sec >= AUTO_PAUSE_DELAY_SEC {
+                let brake_start_sec = if grade_before <= DOWNHILL_COAST_GRADE_PCT {
+                    DOWNHILL_COAST_GRACE_SEC
+                } else {
+                    FLAT_BRAKE_START_SEC
+                };
+                if self.idle_zero_sec >= brake_start_sec {
+                    self.braking_active = true;
+                }
+                if self.braking_active {
+                    self.speed_mps = (self.speed_mps - VIRTUAL_BRAKE_DECEL_MPS2 * dt_sec).max(0.0);
+                } else {
+                    self.speed_mps = self.physics.step_speed_mps(
+                        self.speed_mps,
+                        reading.power_w,
+                        grade_before,
+                        dt_sec,
+                    );
+                }
+                if self.braking_active && self.speed_mps <= AUTO_PAUSE_STOP_SPEED_MPS {
+                    self.braking_active = false;
                     self.auto_paused = true;
                     self.pending_pause_sec += dt_sec;
                     self.speed_mps = 0.0;
                     self.smoothed_vam_mph = None;
                     self.video_playback_rate = 0.0;
-                    self.last_telemetry.speed_kmh = 0.0;
-                    self.last_telemetry.power_w = reading.power_w.max(0.0);
-                    self.last_telemetry.cadence_rpm = reading.cadence_rpm.max(0.0);
-                    self.last_telemetry.heart_rate_bpm = reading.heart_rate_bpm;
-                    self.last_telemetry.hr_zone = reading.heart_rate_bpm.map(|bpm| {
-                        heart_rate_zone(bpm, self.profile.max_hr, self.profile.resting_hr)
-                    });
-                    self.last_telemetry.video_playback_rate = 0.0;
-                    self.last_telemetry.auto_paused = true;
-                    self.last_telemetry.eta_sec = None;
-                    self.last_telemetry.vam_mph = None;
-                    self.last_telemetry.current_pause_sec = self.pending_pause_sec;
-                    self.last_telemetry.paused_sec = self.committed_paused_sec;
-                    self.last_telemetry.pause_count = self.committed_pause_count;
-                    if !was_auto_paused {
-                        self.sent_grade_pct = 0.0;
-                        self.last_telemetry.sent_grade_pct = 0.0;
-                        return (
-                            self.last_telemetry.clone(),
-                            Some(TrainerCommand::SimGrade(0.0)),
-                        );
-                    }
-                    return (self.last_telemetry.clone(), None);
+                    self.sent_grade_pct = 0.0;
+                    self.last_telemetry.sent_grade_pct = 0.0;
+                    self.update_paused_telemetry(reading);
+                    return (
+                        self.last_telemetry.clone(),
+                        Some(TrainerCommand::SimGrade(0.0)),
+                    );
                 }
             }
         } else {
@@ -603,14 +648,12 @@ impl RideEngine {
             }
             self.auto_paused = false;
             self.idle_zero_sec = 0.0;
+            self.braking_active = false;
+            self.speed_mps =
+                self.physics
+                    .step_speed_mps(self.speed_mps, reading.power_w, grade_before, dt_sec);
         }
 
-        let before = sample_at_distance(&route.points, self.distance_m);
-        let grade_before = before.as_ref().map(|s| s.grade_pct).unwrap_or(0.0);
-
-        self.speed_mps =
-            self.physics
-                .step_speed_mps(self.speed_mps, reading.power_w, grade_before, dt_sec);
         self.elapsed_sec += dt_sec;
         self.distance_m = (self.distance_m + self.speed_mps * dt_sec).min(route.distance_m);
 
@@ -985,6 +1028,7 @@ impl RideEngine {
         self.smoothed_vam_mph = None;
         self.auto_paused = false;
         self.idle_zero_sec = 0.0;
+        self.braking_active = false;
         self.committed_paused_sec = 0.0;
         self.committed_pause_count = 0;
         self.pending_pause_sec = 0.0;
@@ -1364,13 +1408,11 @@ mod tests {
 
         let (t1, _) = engine.tick(1.0, &idle);
         assert!(!t1.auto_paused);
-        let (t2, _) = engine.tick(1.0, &idle);
-        assert!(!t2.auto_paused);
-        let (t3, cmd3) = engine.tick(1.0, &idle);
-        assert!(t3.auto_paused);
-        assert_eq!(cmd3, Some(TrainerCommand::SimGrade(0.0)));
-        assert!((t3.current_pause_sec - 1.0).abs() < 1e-6);
-        assert_eq!(t3.pause_count, 0);
+        let (t2, cmd2) = engine.tick(1.0, &idle);
+        assert!(t2.auto_paused);
+        assert_eq!(cmd2, Some(TrainerCommand::SimGrade(0.0)));
+        assert!((t2.current_pause_sec - 1.0).abs() < 1e-6);
+        assert_eq!(t2.pause_count, 0);
 
         for _ in 0..4 {
             let (t_idle, _) = engine.tick(1.0, &idle);
@@ -1419,7 +1461,7 @@ mod tests {
         for _ in 0..8 {
             let _ = engine.tick(1.0, &pedaling);
         }
-        for _ in 0..10 {
+        for _ in 0..9 {
             let _ = engine.tick(1.0, &idle);
         }
 
@@ -1458,7 +1500,7 @@ mod tests {
             let _ = engine.tick(1.0, &pedaling);
         }
 
-        for _ in 0..6 {
+        for _ in 0..5 {
             let _ = engine.tick(1.0, &idle);
         }
         assert!(engine.telemetry().auto_paused);
@@ -1473,7 +1515,7 @@ mod tests {
             let _ = engine.tick(1.0, &pedaling);
         }
 
-        for _ in 0..5 {
+        for _ in 0..4 {
             let _ = engine.tick(1.0, &idle);
         }
         assert!(engine.telemetry().auto_paused);
@@ -1580,5 +1622,370 @@ mod tests {
         assert!(active_tel.elapsed_sec > 0.0);
         assert!(active_tel.speed_kmh > 0.0);
         assert!(active_tel.video_playback_rate > 0.0);
+    }
+
+    #[test]
+    fn downhill_coasting_does_not_snap_to_pause_immediately_and_brakes_smoothly() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Storage::new(dir.path().to_path_buf());
+        let library = RouteLibrary::new(storage.routes_dir());
+
+        let points: Vec<RoutePoint> = (0..=60)
+            .map(|i| {
+                let dist_m = f64::from(i) * 50.0;
+                let alt_m = 1000.0 - dist_m * 0.05;
+                RoutePoint {
+                    dist_m,
+                    lat: 45.0 + f64::from(i) * 0.0004,
+                    lon: 6.0,
+                    alt_m,
+                    grade_pct: -5.0,
+                    bearing_deg: 0.0,
+                    video_sec: Some(f64::from(i) * 5.0),
+                    pano_url: None,
+                }
+            })
+            .collect();
+
+        let manifest = RouteManifest {
+            id: "downhill-coast-test".to_string(),
+            name: "Downhill Coast Test".to_string(),
+            region: "Alpes".to_string(),
+            country: "France".to_string(),
+            visual_mode: VisualMode::Video,
+            distance_m: 3000.0,
+            elevation_gain_m: 0.0,
+            max_grade_pct: -5.0,
+            avg_grade_pct: -5.0,
+            difficulty: crate::types::Difficulty::Plat,
+            video_file: None,
+            video_url: None,
+            thumbnail_file: None,
+            thumbnail_url: None,
+            points,
+        };
+        library.save_manifest(&manifest).expect("save downhill");
+
+        let mut engine = RideEngine::new(storage, library).expect("engine");
+        let _ = engine
+            .start_ride("downhill-coast-test", GhostConfig::None)
+            .expect("start ride");
+
+        let pedaling = SensorReading {
+            power_w: 220.0,
+            cadence_rpm: 86.0,
+            heart_rate_bpm: Some(140),
+            trainer_speed_kmh: 0.0,
+        };
+        for _ in 0..120 {
+            let _ = engine.tick(0.1, &pedaling);
+        }
+        let mut prev_speed_kmh = engine.telemetry().speed_kmh;
+        assert!(prev_speed_kmh > 25.0);
+
+        let idle = SensorReading::default();
+        for _ in 0..50 {
+            let (tel, _) = engine.tick(0.1, &idle);
+            assert!(!tel.auto_paused);
+            assert!((tel.speed_kmh - prev_speed_kmh).abs() <= 5.0);
+            prev_speed_kmh = tel.speed_kmh;
+        }
+        assert!(prev_speed_kmh > 20.0);
+
+        let mut saw_zero_grade = false;
+        let mut paused = false;
+        for _ in 0..150 {
+            let (tel, cmd) = engine.tick(0.1, &idle);
+            assert!(
+                (tel.speed_kmh - prev_speed_kmh).abs() <= 5.0,
+                "abrupt speed jump from {prev_speed_kmh} to {}",
+                tel.speed_kmh
+            );
+            prev_speed_kmh = tel.speed_kmh;
+            if cmd == Some(TrainerCommand::SimGrade(0.0)) {
+                saw_zero_grade = true;
+            }
+            if tel.auto_paused {
+                paused = true;
+                assert_eq!(tel.speed_kmh, 0.0);
+                break;
+            }
+        }
+        assert!(paused);
+        assert!(saw_zero_grade);
+        assert_eq!(engine.telemetry().speed_kmh, 0.0);
+    }
+
+    #[test]
+    fn descent_to_flat_transition_after_coasting_brakes_smoothly_without_snap() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Storage::new(dir.path().to_path_buf());
+        let library = RouteLibrary::new(storage.routes_dir());
+
+        let mut alt_m = 500.0;
+        let points: Vec<RoutePoint> = (0..=80)
+            .map(|i| {
+                let dist_m = f64::from(i) * 50.0;
+                let grade_pct = if dist_m < 1000.0 { -3.0 } else { 0.0 };
+                if i > 0 {
+                    let prev_grade = if f64::from(i - 1) * 50.0 < 1000.0 {
+                        -3.0
+                    } else {
+                        0.0
+                    };
+                    alt_m += 50.0 * (prev_grade / 100.0);
+                }
+                RoutePoint {
+                    dist_m,
+                    lat: 45.0 + f64::from(i) * 0.0004,
+                    lon: 6.0,
+                    alt_m,
+                    grade_pct,
+                    bearing_deg: 0.0,
+                    video_sec: Some(f64::from(i) * 5.0),
+                    pano_url: None,
+                }
+            })
+            .collect();
+
+        let manifest = RouteManifest {
+            id: "descent-to-flat-test".to_string(),
+            name: "Descent To Flat Test".to_string(),
+            region: "Alpes".to_string(),
+            country: "France".to_string(),
+            visual_mode: VisualMode::Video,
+            distance_m: 4000.0,
+            elevation_gain_m: 0.0,
+            max_grade_pct: 0.0,
+            avg_grade_pct: -0.75,
+            difficulty: crate::types::Difficulty::Plat,
+            video_file: None,
+            video_url: None,
+            thumbnail_file: None,
+            thumbnail_url: None,
+            points,
+        };
+        library.save_manifest(&manifest).expect("save route");
+
+        let mut engine = RideEngine::new(storage, library).expect("engine");
+        let _ = engine
+            .start_ride("descent-to-flat-test", GhostConfig::None)
+            .expect("start ride");
+
+        let pedaling = SensorReading {
+            power_w: 320.0,
+            cadence_rpm: 95.0,
+            heart_rate_bpm: Some(150),
+            trainer_speed_kmh: 0.0,
+        };
+        while engine.telemetry().distance_m < 900.0 {
+            let _ = engine.tick(0.1, &pedaling);
+        }
+        let mut prev_speed_kmh = engine.telemetry().speed_kmh;
+        assert!(prev_speed_kmh > 45.0);
+
+        let idle = SensorReading::default();
+        let mut downhill_coast_sec = 0.0;
+        let mut crossed_to_flat = false;
+        let mut saw_braking_after_flat = false;
+        let mut saw_zero_grade = false;
+        let mut paused = false;
+
+        for tick_idx in 0..300 {
+            let (tel, cmd) = engine.tick(0.1, &idle);
+            let drop_kmh = prev_speed_kmh - tel.speed_kmh;
+            assert!(
+                drop_kmh <= 3.0,
+                "tick {tick_idx}: abrupt speed drop from {prev_speed_kmh} to {} km/h",
+                tel.speed_kmh
+            );
+            prev_speed_kmh = tel.speed_kmh;
+            if !crossed_to_flat && tel.grade_pct > DOWNHILL_COAST_GRADE_PCT {
+                crossed_to_flat = true;
+                assert!(downhill_coast_sec >= 6.0);
+                assert!(!tel.auto_paused);
+                assert!(tel.speed_kmh > 30.0);
+            } else if !crossed_to_flat {
+                downhill_coast_sec += 0.1;
+                assert!(!tel.auto_paused);
+            } else if !tel.auto_paused && tel.speed_kmh > 5.0 {
+                saw_braking_after_flat = true;
+            }
+            if cmd == Some(TrainerCommand::SimGrade(0.0)) {
+                saw_zero_grade = true;
+            }
+            if tel.auto_paused {
+                paused = true;
+                assert_eq!(tel.speed_kmh, 0.0);
+                break;
+            }
+        }
+
+        assert!(crossed_to_flat);
+        assert!(saw_braking_after_flat);
+        assert!(paused);
+        assert!(saw_zero_grade);
+    }
+
+    #[test]
+    fn steep_downhill_high_speed_coasts_grace_then_brakes_smoothly_to_pause() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Storage::new(dir.path().to_path_buf());
+        let library = RouteLibrary::new(storage.routes_dir());
+
+        let points: Vec<RoutePoint> = (0..=100)
+            .map(|i| {
+                let dist_m = f64::from(i) * 50.0;
+                let alt_m = 2000.0 - dist_m * 0.12;
+                RoutePoint {
+                    dist_m,
+                    lat: 45.0 + f64::from(i) * 0.0004,
+                    lon: 6.0,
+                    alt_m,
+                    grade_pct: -12.0,
+                    bearing_deg: 0.0,
+                    video_sec: Some(f64::from(i) * 4.0),
+                    pano_url: None,
+                }
+            })
+            .collect();
+
+        let manifest = RouteManifest {
+            id: "steep-downhill-test".to_string(),
+            name: "Steep Downhill Test".to_string(),
+            region: "Alpes".to_string(),
+            country: "France".to_string(),
+            visual_mode: VisualMode::Video,
+            distance_m: 5000.0,
+            elevation_gain_m: 0.0,
+            max_grade_pct: -12.0,
+            avg_grade_pct: -12.0,
+            difficulty: crate::types::Difficulty::Montagne,
+            video_file: None,
+            video_url: None,
+            thumbnail_file: None,
+            thumbnail_url: None,
+            points,
+        };
+        library
+            .save_manifest(&manifest)
+            .expect("save steep downhill");
+
+        let mut engine = RideEngine::new(storage, library).expect("engine");
+        let _ = engine
+            .start_ride("steep-downhill-test", GhostConfig::None)
+            .expect("start ride");
+
+        let pedaling = SensorReading {
+            power_w: 300.0,
+            cadence_rpm: 95.0,
+            heart_rate_bpm: Some(150),
+            trainer_speed_kmh: 0.0,
+        };
+        for _ in 0..200 {
+            let _ = engine.tick(0.1, &pedaling);
+        }
+        let mut prev_speed_kmh = engine.telemetry().speed_kmh;
+        assert!(prev_speed_kmh >= 65.0);
+
+        let idle = SensorReading::default();
+        for _ in 0..95 {
+            let (tel, _) = engine.tick(0.1, &idle);
+            assert!(!tel.auto_paused);
+            assert!(prev_speed_kmh - tel.speed_kmh <= 3.0);
+            prev_speed_kmh = tel.speed_kmh;
+        }
+        assert!(prev_speed_kmh >= 60.0);
+
+        let mut saw_zero_grade = false;
+        let mut paused = false;
+        for tick_idx in 0..200 {
+            let (tel, cmd) = engine.tick(0.1, &idle);
+            let drop_kmh = prev_speed_kmh - tel.speed_kmh;
+            assert!(
+                drop_kmh <= 3.0,
+                "tick {tick_idx}: abrupt speed drop from {prev_speed_kmh} to {} km/h",
+                tel.speed_kmh
+            );
+            prev_speed_kmh = tel.speed_kmh;
+            if cmd == Some(TrainerCommand::SimGrade(0.0)) {
+                saw_zero_grade = true;
+            }
+            if tel.auto_paused {
+                paused = true;
+                assert_eq!(tel.speed_kmh, 0.0);
+                break;
+            }
+        }
+        assert!(paused);
+        assert!(saw_zero_grade);
+        assert_eq!(engine.telemetry().speed_kmh, 0.0);
+    }
+
+    #[test]
+    fn brief_flat_freewheel_coasts_naturally_without_virtual_braking() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Storage::new(dir.path().to_path_buf());
+        let library = RouteLibrary::new(storage.routes_dir());
+
+        let points: Vec<RoutePoint> = (0..=40)
+            .map(|i| {
+                let dist_m = f64::from(i) * 50.0;
+                RoutePoint {
+                    dist_m,
+                    lat: 45.0 + f64::from(i) * 0.0004,
+                    lon: 6.0,
+                    alt_m: 100.0,
+                    grade_pct: 0.0,
+                    bearing_deg: 0.0,
+                    video_sec: None,
+                    pano_url: None,
+                }
+            })
+            .collect();
+
+        let manifest = RouteManifest {
+            id: "flat-freewheel-test".to_string(),
+            name: "Flat Freewheel Test".to_string(),
+            region: "Loire".to_string(),
+            country: "France".to_string(),
+            visual_mode: VisualMode::StreetView,
+            distance_m: 2000.0,
+            elevation_gain_m: 0.0,
+            max_grade_pct: 0.0,
+            avg_grade_pct: 0.0,
+            difficulty: crate::types::Difficulty::Plat,
+            video_file: None,
+            video_url: None,
+            thumbnail_file: None,
+            thumbnail_url: None,
+            points,
+        };
+        library.save_manifest(&manifest).expect("save flat route");
+
+        let mut engine = RideEngine::new(storage, library).expect("engine");
+        let _ = engine
+            .start_ride("flat-freewheel-test", GhostConfig::None)
+            .expect("start ride");
+
+        let pedaling = SensorReading {
+            power_w: 260.0,
+            cadence_rpm: 90.0,
+            heart_rate_bpm: Some(140),
+            trainer_speed_kmh: 0.0,
+        };
+        for _ in 0..300 {
+            let _ = engine.tick(0.1, &pedaling);
+        }
+        let speed_before_coast = engine.telemetry().speed_kmh;
+        assert!(speed_before_coast > 30.0);
+
+        let idle = SensorReading::default();
+        for _ in 0..15 {
+            let (tel, _) = engine.tick(0.1, &idle);
+            assert!(!tel.auto_paused);
+        }
+        let speed_after_brief_coast = engine.telemetry().speed_kmh;
+        assert!(speed_before_coast - speed_after_brief_coast < 5.0);
     }
 }

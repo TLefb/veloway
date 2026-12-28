@@ -2,6 +2,7 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   CatalogEntry,
+  DebugLogSnapshot,
   DownloadProgress,
   ExportedRideFile,
   GhostConfig,
@@ -193,6 +194,13 @@ export const velowayApi = {
       return invoke<SystemCapabilities>("get_system_capabilities");
     }
     return httpJson<SystemCapabilities>("/api/system/capabilities");
+  },
+
+  getDebugLog(): Promise<DebugLogSnapshot> {
+    if (isTauriRuntime()) {
+      return invoke<DebugLogSnapshot>("get_debug_log");
+    }
+    return httpJson<DebugLogSnapshot>("/api/system/debug-log");
   },
 
   checkForUpdate(): Promise<UpdateCheckResult> {

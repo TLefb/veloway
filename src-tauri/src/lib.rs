@@ -16,11 +16,12 @@ use tokio::time::MissedTickBehavior;
 use veloway_core::{
     all_workouts, cache_and_optimize_route_video, curated_catalog_entries, ensure_demo_routes,
     ensure_starter_routes, export_ride_gpx, export_ride_tcx, fetch_catalog as fetch_remote_catalog,
-    french_youtube_catalog_entries, install_catalog_entry, is_ffmpeg_available, CatalogEntry,
-    ExportedRideFile, GhostConfig, PanoramaxClient, RideEngine, RideRecord, RideState,
-    RideTelemetry, RouteDetail, RouteLibrary, RoutePoint, RouteSummary, SensorHub, SensorState,
-    SimulatorInput, Storage, SystemCapabilities, TrainerCommand, UpdateCheckResult, UpdateProgress,
-    UserProfile, VelowayError, VisualMode, WorkoutPreset,
+    format_ride_debug_line, french_youtube_catalog_entries, install_catalog_entry,
+    is_ffmpeg_available, CatalogEntry, DebugLogSnapshot, ExportedRideFile, GhostConfig,
+    PanoramaxClient, RideEngine, RideRecord, RideState, RideTelemetry, RouteDetail, RouteLibrary,
+    RoutePoint, RouteSummary, SensorHub, SensorState, SimulatorInput, Storage, SystemCapabilities,
+    TrainerCommand, UpdateCheckResult, UpdateProgress, UserProfile, VelowayError, VisualMode,
+    WorkoutPreset,
 };
 
 const EVENT_TELEMETRY: &str = "veloway:telemetry";
@@ -73,6 +74,14 @@ fn get_system_capabilities() -> SystemCapabilities {
         ffmpeg_available: is_ffmpeg_available(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         updater_supported: true,
+    }
+}
+
+#[tauri::command]
+fn get_debug_log(state: State<'_, AppState>) -> DebugLogSnapshot {
+    DebugLogSnapshot {
+        log: state.sensors.debug_log_text(),
+        file_path: state.sensors.debug_log_path(),
     }
 }
 
@@ -223,6 +232,11 @@ fn save_profile(
         .save_profile(&profile)
         .map_err(|e| e.to_string())?;
     state.sensors.set_use_simulator(profile.use_simulator);
+    state.sensors.configure_remote_debug(
+        profile.remote_debug_enabled,
+        profile.remote_debug_url.clone(),
+        profile.remote_debug_token.clone(),
+    );
 
     let new_routes_dir = PathBuf::from(profile.routes_dir.trim());
     let _ = fs::create_dir_all(&new_routes_dir);
@@ -746,6 +760,7 @@ pub fn run() {
         .setup(|app| {
             let data_dir = default_data_dir();
             let _ = fs::create_dir_all(&data_dir);
+            let debug_log_path = data_dir.join("debug-telemetry.log");
 
             let storage = Storage::new(data_dir);
             let profile = storage.load_profile().unwrap_or_else(|_| UserProfile {
@@ -763,6 +778,12 @@ pub fn run() {
 
             let engine = Arc::new(Mutex::new(RideEngine::new(storage.clone(), library)?));
             let sensors = SensorHub::new(profile.use_simulator);
+            sensors.set_debug_log_file(debug_log_path);
+            sensors.configure_remote_debug(
+                profile.remote_debug_enabled,
+                profile.remote_debug_url.clone(),
+                profile.remote_debug_token.clone(),
+            );
 
             let (media_listener, media_port) = media::bind_media_listener()?;
             let media_base_url = format!("http://127.0.0.1:{media_port}/media");
@@ -781,6 +802,7 @@ pub fn run() {
             let app_for_sensors = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 sensors_for_ble.spawn_background_loop();
+                sensors_for_ble.spawn_remote_debug_loop();
                 let mut rx = sensors_for_ble.subscribe_state();
                 let _ = app_for_sensors.emit(EVENT_SENSORS, sensors_for_ble.state());
                 let mut ticker = tokio::time::interval_at(
@@ -816,6 +838,26 @@ pub fn run() {
                 }
             });
 
+            let (awake_tx, awake_rx) = std::sync::mpsc::channel::<bool>();
+            let _ = std::thread::Builder::new()
+                .name("veloway-keepawake".to_string())
+                .spawn(move || {
+                    let mut guard: Option<keepawake::KeepAwake> = None;
+                    while let Ok(keep_awake) = awake_rx.recv() {
+                        if keep_awake {
+                            if guard.is_none() {
+                                guard = keepawake::Builder::default()
+                                    .display(true)
+                                    .idle(true)
+                                    .create()
+                                    .ok();
+                            }
+                        } else {
+                            guard = None;
+                        }
+                    }
+                });
+
             let engine_for_tick = engine.clone();
             let sensors_for_tick = sensors.clone();
             let app_for_tick = app.handle().clone();
@@ -823,6 +865,8 @@ pub fn run() {
                 let mut interval = tokio::time::interval(Duration::from_millis(100));
                 interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
                 let mut last_tick = Instant::now();
+                let mut last_debug_log_at: Option<Instant> = None;
+                let mut last_awake_requested = false;
 
                 loop {
                     interval.tick().await;
@@ -837,6 +881,13 @@ pub fn run() {
                         let guard = engine_for_tick.lock().unwrap_or_else(|e| e.into_inner());
                         guard.state()
                     };
+
+                    let should_keep_awake =
+                        matches!(current_state, RideState::Running | RideState::Paused);
+                    if should_keep_awake != last_awake_requested {
+                        last_awake_requested = should_keep_awake;
+                        let _ = awake_tx.send(should_keep_awake);
+                    }
 
                     match current_state {
                         RideState::Running | RideState::Paused => {
@@ -856,9 +907,20 @@ pub fn run() {
                                     }
                                 }
                             }
+                            if matches!(telemetry.state, RideState::Running | RideState::Paused)
+                                && last_debug_log_at.is_none_or(|ts| {
+                                    now.saturating_duration_since(ts) >= Duration::from_secs(1)
+                                })
+                            {
+                                last_debug_log_at = Some(now);
+                                sensors_for_tick
+                                    .record_debug_line(format_ride_debug_line(&telemetry));
+                            }
                             let _ = app_for_tick.emit(EVENT_TELEMETRY, telemetry);
                         }
-                        RideState::Idle | RideState::Finished => {}
+                        RideState::Idle | RideState::Finished => {
+                            last_debug_log_at = None;
+                        }
                     }
                 }
             });
@@ -988,6 +1050,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_system_capabilities,
+            get_debug_log,
             check_for_update,
             install_update,
             cache_route_video,
