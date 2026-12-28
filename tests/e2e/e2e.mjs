@@ -7,6 +7,9 @@ import { chromium } from "playwright-core";
 
 const repoRoot = path.resolve(import.meta.dirname, "..", "..");
 const frontendDist = path.join(repoRoot, "frontend", "dist");
+const expectedAppVersion = JSON.parse(
+  fs.readFileSync(path.join(repoRoot, "frontend", "package.json"), "utf8")
+).version;
 const screenshotDir =
   process.env.VELOWAY_SCREENSHOT_DIR ||
   path.join(repoRoot, "tests", "e2e", "screenshots");
@@ -73,10 +76,10 @@ try {
 
   const sysCaps = await fetch(`${baseUrl}/api/system/capabilities`).then((r) => r.json());
   assert.equal(typeof sysCaps.ffmpegAvailable, "boolean", "System capabilities must report ffmpegAvailable");
-  assert.equal(sysCaps.appVersion, "1.0.0", `Expected appVersion 1.0.0, got ${sysCaps.appVersion}`);
+  assert.equal(sysCaps.appVersion, expectedAppVersion, `Expected appVersion ${expectedAppVersion}, got ${sysCaps.appVersion}`);
   assert.equal(sysCaps.updaterSupported, false, `Expected updaterSupported false in web server mode, got ${sysCaps.updaterSupported}`);
   const updateCheck = await fetch(`${baseUrl}/api/system/update-check`).then((r) => r.json());
-  assert.equal(updateCheck.currentVersion, "1.0.0", `Expected update-check currentVersion 1.0.0, got ${updateCheck.currentVersion}`);
+  assert.equal(updateCheck.currentVersion, expectedAppVersion, `Expected update-check currentVersion ${expectedAppVersion}, got ${updateCheck.currentVersion}`);
   assert.equal(updateCheck.available, false, `Expected update-check available false, got ${updateCheck.available}`);
   assert.equal(updateCheck.supported, false, `Expected update-check supported false, got ${updateCheck.supported}`);
   console.log(`SYSTEM_CAPS_OK: ffmpegAvailable=${sysCaps.ffmpegAvailable}, appVersion=${sysCaps.appVersion}, updaterSupported=${sysCaps.updaterSupported}`);
@@ -154,8 +157,8 @@ try {
     "Settings dialog must not contain Panoramax/Street View clutter"
   );
   assert(
-    settingsText && settingsText.includes("v1.0.0"),
-    `Settings dialog must display app version v1.0.0, got: ${settingsText}`
+    settingsText && settingsText.includes(`v${expectedAppVersion}`),
+    `Settings dialog must display app version v${expectedAppVersion}, got: ${settingsText}`
   );
   await page.screenshot({ path: path.join(screenshotDir, "02-settings-dialog.png") });
   await page.locator("dialog[open]").getByLabel(/Prénom/i).fill("Papa");
@@ -722,6 +725,135 @@ try {
   console.log(
     `AUTOPAUSE_SUMMARY_OK: pauseCount=${pauseRide.pauseCount}, pausedSec=${pauseRide.pausedSec.toFixed(2)}s, durationSec=${pauseRide.durationSec.toFixed(2)}s`
   );
+
+  async function verifyZeroSpeedStationaryVideo(routeLabel, playerType) {
+    await page.goto(baseUrl, { waitUntil: "networkidle" });
+    await page.waitForSelector("li.route-card");
+    await fetch(`${baseUrl}/api/simulator/input`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ powerW: 0, cadenceRpm: 0, heartRateBpm: 95 }),
+    });
+    await page.waitForTimeout(250);
+
+    await page
+      .locator("li.route-card", { hasText: routeLabel })
+      .locator(".route-card-body")
+      .click();
+    await page.waitForSelector("dialog[open]");
+    await page
+      .locator("dialog[open]")
+      .getByRole("button", { name: /Démarrer la sortie/i })
+      .click();
+    await page.waitForSelector(".hud-primary-speed", { timeout: 15000 });
+    if (playerType === "youtube") {
+      await page.waitForSelector(".video-stage[data-player-type='youtube'] iframe", {
+        timeout: 15000,
+      });
+    } else {
+      await page.waitForSelector("video", { timeout: 15000 });
+    }
+    await page.waitForTimeout(2500);
+
+    const stationaryTel = await fetch(`${baseUrl}/api/ride/telemetry`).then((r) => r.json());
+    assert.equal(
+      stationaryTel.speedKmh,
+      0,
+      `${routeLabel}: speedKmh must stay 0 without pedaling, got ${stationaryTel.speedKmh}`
+    );
+    assert.equal(
+      stationaryTel.distanceM,
+      0,
+      `${routeLabel}: distanceM must stay 0 without pedaling, got ${stationaryTel.distanceM}`
+    );
+
+    if (playerType === "mp4") {
+      const mp4Snap = await page.evaluate(() => {
+        const v = document.querySelector("video");
+        return {
+          exists: Boolean(v),
+          paused: v ? v.paused : false,
+          currentTime: v ? v.currentTime : -1,
+        };
+      });
+      assert(mp4Snap.exists, `${routeLabel}: MP4 video element must exist`);
+      assert.equal(
+        mp4Snap.paused,
+        true,
+        `${routeLabel}: MP4 video must remain paused at 0 km/h`
+      );
+      assert(
+        mp4Snap.currentTime < 0.5,
+        `${routeLabel}: MP4 currentTime must stay < 0.5s at 0 km/h, got ${mp4Snap.currentTime}`
+      );
+    } else {
+      const ytState = await page.evaluate(() => {
+        const stage = document.querySelector(".video-stage[data-player-type='youtube']");
+        return Number(stage?.getAttribute("data-yt-state") ?? "-1");
+      });
+      assert.notEqual(
+        ytState,
+        1,
+        `${routeLabel}: YouTube player must not auto-play at 0 km/h (ytState=${ytState})`
+      );
+    }
+
+    await fetch(`${baseUrl}/api/simulator/input`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ powerW: 280, cadenceRpm: 88, heartRateBpm: 145 }),
+    });
+
+    if (playerType === "mp4") {
+      await page.waitForFunction(
+        () => {
+          const v = document.querySelector("video");
+          return Boolean(v && !v.paused && v.currentTime > 0.25);
+        },
+        null,
+        { timeout: 15000 }
+      );
+    } else {
+      await page.waitForFunction(
+        () => {
+          const stage = document.querySelector(".video-stage[data-player-type='youtube']");
+          return stage?.getAttribute("data-yt-state") === "1";
+        },
+        null,
+        { timeout: 20000 }
+      );
+      const tBefore = await page.evaluate(() =>
+        Number(
+          document
+            .querySelector(".video-stage[data-player-type='youtube']")
+            ?.getAttribute("data-yt-time") || "0"
+        )
+      );
+      await page.waitForTimeout(2000);
+      const ytAfter = await page.evaluate(() => {
+        const stage = document.querySelector(".video-stage[data-player-type='youtube']");
+        return {
+          state: Number(stage?.getAttribute("data-yt-state") ?? "-1"),
+          t: Number(stage?.getAttribute("data-yt-time") || "0"),
+        };
+      });
+      assert.equal(
+        ytAfter.state,
+        1,
+        `${routeLabel}: YouTube player must play once pedaling starts (ytState=${ytAfter.state})`
+      );
+      assert(
+        ytAfter.t > tBefore + 0.4,
+        `${routeLabel}: YouTube time must advance after pedaling starts (${tBefore.toFixed(2)}s -> ${ytAfter.t.toFixed(2)}s)`
+      );
+    }
+
+    console.log(`ZERO_SPEED_STATIONARY_OK [${routeLabel}] (${playerType})`);
+    await fetch(`${baseUrl}/api/ride/finish`, { method: "POST" });
+  }
+
+  await verifyZeroSpeedStationaryVideo("Landes de Gascogne", "mp4");
+  await verifyZeroSpeedStationaryVideo("Alpe d'Huez", "youtube");
 
   assert.equal(pageErrors.length, 0, `Page errors: ${pageErrors.join("; ")}`);
   const realConsoleErrors = consoleErrors.filter(

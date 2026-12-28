@@ -9,6 +9,9 @@ pub const fn bluetooth_uuid(short_id: u16) -> Uuid {
 pub const FTMS_SERVICE: Uuid = bluetooth_uuid(0x1826);
 pub const INDOOR_BIKE_DATA: Uuid = bluetooth_uuid(0x2AD2);
 pub const FTMS_CONTROL_POINT: Uuid = bluetooth_uuid(0x2AD9);
+pub const CPS_SERVICE: Uuid = bluetooth_uuid(0x1818);
+pub const CYCLING_POWER_MEASUREMENT: Uuid = bluetooth_uuid(0x2A63);
+pub const TACX_FEC_SERVICE: Uuid = Uuid::from_u128(0x6e40_fec1_b5a3_f393_e0a9_e50e_24dc_ca9e);
 pub const HRS_SERVICE: Uuid = bluetooth_uuid(0x180D);
 pub const HEART_RATE_MEASUREMENT: Uuid = bluetooth_uuid(0x2A37);
 
@@ -171,6 +174,15 @@ pub fn encode_indoor_bike_simulation(wind_mps: f64, grade_pct: f64, crr: f64, cw
     ]
 }
 
+pub fn parse_cycling_power_measurement(bytes: &[u8]) -> Result<i16> {
+    if bytes.len() < 4 {
+        return Err(VelowayError::Protocol(
+            "trame Cycling Power Measurement tronquée".to_string(),
+        ));
+    }
+    Ok(i16::from_le_bytes([bytes[2], bytes[3]]))
+}
+
 pub fn parse_heart_rate_measurement(bytes: &[u8]) -> Result<u16> {
     if bytes.is_empty() {
         return Err(VelowayError::Protocol(
@@ -213,6 +225,18 @@ mod tests {
         assert_eq!(
             FTMS_CONTROL_POINT.to_string(),
             "00002ad9-0000-1000-8000-00805f9b34fb"
+        );
+        assert_eq!(
+            CPS_SERVICE.to_string(),
+            "00001818-0000-1000-8000-00805f9b34fb"
+        );
+        assert_eq!(
+            CYCLING_POWER_MEASUREMENT.to_string(),
+            "00002a63-0000-1000-8000-00805f9b34fb"
+        );
+        assert_eq!(
+            TACX_FEC_SERVICE.to_string(),
+            "6e40fec1-b5a3-f393-e0a9-e50e24dcca9e"
         );
         assert_eq!(
             HRS_SERVICE.to_string(),
@@ -297,5 +321,23 @@ mod tests {
         );
         assert!(parse_heart_rate_measurement(&[]).is_err());
         assert!(parse_heart_rate_measurement(&[0x01, 0x10]).is_err());
+    }
+
+    #[test]
+    fn parse_cycling_power_measurement_decodes_watts_and_rejects_short_packets() {
+        assert_eq!(
+            parse_cycling_power_measurement(&[0x00, 0x00, 0xFA, 0x00]).expect("250W"),
+            250
+        );
+        assert_eq!(
+            parse_cycling_power_measurement(&[0x2C, 0x00, 0x00, 0x00, 0x01, 0x02]).expect("0W"),
+            0
+        );
+        assert_eq!(
+            parse_cycling_power_measurement(&[0x00, 0x00, 0xF6, 0xFF]).expect("-10W"),
+            -10
+        );
+        assert!(parse_cycling_power_measurement(&[]).is_err());
+        assert!(parse_cycling_power_measurement(&[0x00, 0x00, 0x10]).is_err());
     }
 }

@@ -26,6 +26,7 @@ export interface SensorState {
   liveCadenceRpm: number;
   liveHrBpm: number | null;
   lastTrainerCommand: string | null;
+  discoveredDevices?: string[];
 }
 
 export interface ProfilePreviewPoint {

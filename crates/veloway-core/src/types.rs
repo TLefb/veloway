@@ -79,6 +79,8 @@ pub struct SensorState {
     pub live_hr_bpm: Option<u16>,
     #[serde(default)]
     pub last_trainer_command: Option<String>,
+    #[serde(default)]
+    pub discovered_devices: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

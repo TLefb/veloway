@@ -1,7 +1,9 @@
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch, Notify};
+use uuid::Uuid;
 
+use crate::ftms::{CPS_SERVICE, FTMS_SERVICE, HRS_SERVICE, TACX_FEC_SERVICE};
 use crate::types::{SensorState, SimulatorInput};
 
 #[cfg(feature = "ble")]
@@ -9,19 +11,129 @@ use btleplug::api::{
     Central, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType,
 };
 #[cfg(feature = "ble")]
-use btleplug::platform::{Adapter, Manager, Peripheral};
+use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
 #[cfg(feature = "ble")]
 use futures::StreamExt;
 
 #[cfg(feature = "ble")]
 use crate::ftms::{
     encode_indoor_bike_simulation, encode_request_control, encode_set_target_power,
-    encode_start_resume, parse_heart_rate_measurement, parse_indoor_bike_data, FTMS_CONTROL_POINT,
-    FTMS_SERVICE, HEART_RATE_MEASUREMENT, HRS_SERVICE, INDOOR_BIKE_DATA,
+    encode_start_resume, parse_cycling_power_measurement, parse_heart_rate_measurement,
+    parse_indoor_bike_data, CYCLING_POWER_MEASUREMENT, FTMS_CONTROL_POINT, HEART_RATE_MEASUREMENT,
+    INDOOR_BIKE_DATA,
 };
 
 const TRAINER_STALE_TIMEOUT: Duration = Duration::from_secs(4);
 const HR_STALE_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_DISCOVERED_DEVICES: usize = 12;
+pub const MANUFACTURER_ID_GARMIN_TACX: u16 = 0x0087;
+pub const MANUFACTURER_ID_POLAR: u16 = 0x006B;
+
+const TRAINER_NAME_KEYWORDS: &[&str] = &[
+    "tacx",
+    "flux",
+    "neo",
+    "vortex",
+    "bushido",
+    "flow",
+    "satori",
+    "kickr",
+    "wahoo",
+    "elite",
+    "direto",
+    "suito",
+    "justo",
+    "saris",
+    "hammer",
+    "bkool",
+    "jetblack",
+    "thinkrider",
+    "zwift hub",
+    "van rysel",
+    "d100",
+    "d500",
+    "d900",
+];
+
+const HR_NAME_KEYWORDS: &[&str] = &[
+    "polar",
+    "h10",
+    "h9",
+    "h7",
+    "oh1",
+    "verity",
+    "tickr",
+    "hrm",
+    "coospo",
+    "magene",
+    "geonaute",
+    "kalenji",
+    "decathlon",
+    "suunto",
+    "whoop",
+];
+
+pub fn is_trainer_candidate(name: &str, services: &[Uuid]) -> bool {
+    if services
+        .iter()
+        .any(|u| *u == FTMS_SERVICE || *u == CPS_SERVICE || *u == TACX_FEC_SERVICE)
+    {
+        return true;
+    }
+    let lower = name.to_lowercase();
+    TRAINER_NAME_KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+pub fn is_hr_candidate(name: &str, services: &[Uuid]) -> bool {
+    if services.contains(&HRS_SERVICE) {
+        return true;
+    }
+    let lower = name.to_lowercase();
+    HR_NAME_KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+pub fn is_trainer_manufacturer(manufacturer_ids: &[u16]) -> bool {
+    manufacturer_ids.contains(&MANUFACTURER_ID_GARMIN_TACX)
+}
+
+pub fn is_hr_manufacturer(manufacturer_ids: &[u16]) -> bool {
+    manufacturer_ids.contains(&MANUFACTURER_ID_POLAR)
+}
+
+pub fn is_trainer_device(name: &str, services: &[Uuid], manufacturer_ids: &[u16]) -> bool {
+    is_trainer_candidate(name, services) || is_trainer_manufacturer(manufacturer_ids)
+}
+
+pub fn is_hr_device(name: &str, services: &[Uuid], manufacturer_ids: &[u16]) -> bool {
+    is_hr_candidate(name, services) || is_hr_manufacturer(manufacturer_ids)
+}
+
+pub fn format_discovered_device(name: &str, services: &[Uuid]) -> String {
+    let mut tags = Vec::new();
+    if services.contains(&FTMS_SERVICE) {
+        tags.push("FTMS");
+    }
+    if services.contains(&CPS_SERVICE) {
+        tags.push("CPS");
+    }
+    if services.contains(&TACX_FEC_SERVICE) {
+        tags.push("FE-C");
+    }
+    if services.contains(&HRS_SERVICE) {
+        tags.push("HRS");
+    }
+    let trimmed = name.trim();
+    let label = if trimmed.is_empty() {
+        "Capteur Bluetooth"
+    } else {
+        trimmed
+    };
+    if tags.is_empty() {
+        label.to_string()
+    } else {
+        format!("{label} ({})", tags.join(", "))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TrainerCommand {
@@ -347,6 +459,7 @@ impl BtleplugBackend {
     }
 
     pub async fn run_loop(&self) {
+        let mut cached_adapters: Vec<Adapter> = Vec::new();
         let mut trainer: Option<(Peripheral, Option<Characteristic>)> = None;
         let mut hr_strap: Option<Peripheral> = None;
         let mut trainer_cmd_rx = self.hub.inner.trainer_cmd_tx.subscribe();
@@ -397,9 +510,25 @@ impl BtleplugBackend {
             }
 
             if trainer.is_none() || hr_strap.is_none() {
-                match self.scan_once(&mut trainer, &mut hr_strap).await {
-                    Ok(()) => {}
-                    Err(err) => {
+                if cached_adapters.is_empty() {
+                    match Self::get_adapters().await {
+                        Ok(adapters) => {
+                            cached_adapters = adapters;
+                        }
+                        Err(err) => {
+                            self.hub.update_state(|s| {
+                                s.scanning = false;
+                                s.last_error = Some(err);
+                            });
+                        }
+                    }
+                }
+                if !cached_adapters.is_empty() {
+                    if let Err(err) = self
+                        .scan_once(&cached_adapters, &mut trainer, &mut hr_strap)
+                        .await
+                    {
+                        cached_adapters.clear();
                         self.hub.update_state(|s| {
                             s.scanning = false;
                             s.last_error = Some(err);
@@ -433,7 +562,7 @@ impl BtleplugBackend {
         }
     }
 
-    async fn get_adapter() -> std::result::Result<Adapter, String> {
+    async fn get_adapters() -> std::result::Result<Vec<Adapter>, String> {
         let manager = Manager::new()
             .await
             .map_err(|e| format!("Impossible d'initialiser Bluetooth : {e}"))?;
@@ -441,40 +570,68 @@ impl BtleplugBackend {
             .adapters()
             .await
             .map_err(|e| format!("Impossible de lister les adaptateurs Bluetooth : {e}"))?;
-        adapters
-            .into_iter()
-            .next()
-            .ok_or_else(|| "Aucun adaptateur Bluetooth détecté".to_string())
+        if adapters.is_empty() {
+            return Err("Aucun adaptateur Bluetooth détecté".to_string());
+        }
+        Ok(adapters)
     }
 
     async fn scan_once(
         &self,
+        adapters: &[Adapter],
         trainer: &mut Option<(Peripheral, Option<Characteristic>)>,
         hr_strap: &mut Option<Peripheral>,
     ) -> std::result::Result<(), String> {
-        let adapter = Self::get_adapter().await?;
         self.hub.update_state(|s| {
             s.scanning = true;
             s.last_error = None;
         });
 
-        let filter = ScanFilter {
-            services: vec![FTMS_SERVICE, HRS_SERVICE],
-        };
-        if adapter.start_scan(filter).await.is_err() {
-            adapter
-                .start_scan(ScanFilter::default())
-                .await
-                .map_err(|e| format!("Échec du scan Bluetooth : {e}"))?;
+        let mut active_adapters: Vec<&Adapter> = Vec::new();
+        let mut last_adapter_err: Option<String> = None;
+        for adapter in adapters {
+            match adapter.start_scan(ScanFilter::default()).await {
+                Ok(()) => active_adapters.push(adapter),
+                Err(e) => {
+                    last_adapter_err = Some(format!("Échec du scan Bluetooth : {e}"));
+                }
+            }
+        }
+        if active_adapters.is_empty() {
+            return Err(last_adapter_err.unwrap_or_else(|| {
+                "Aucun adaptateur Bluetooth disponible pour le scan".to_string()
+            }));
         }
 
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        let _ = adapter.stop_scan().await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        for adapter in &active_adapters {
+            let _ = adapter.stop_scan().await;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
 
-        let peripherals = adapter
-            .peripherals()
-            .await
-            .map_err(|e| format!("Échec lecture périphériques Bluetooth : {e}"))?;
+        let mut peripherals = Vec::new();
+        let mut read_any_adapter = false;
+        let mut last_read_err: Option<String> = None;
+        for adapter in &active_adapters {
+            match adapter.peripherals().await {
+                Ok(mut list) => {
+                    read_any_adapter = true;
+                    peripherals.append(&mut list);
+                }
+                Err(e) => {
+                    last_read_err = Some(format!("Échec lecture périphériques Bluetooth : {e}"));
+                }
+            }
+        }
+        if !read_any_adapter {
+            return Err(last_read_err
+                .unwrap_or_else(|| "Échec lecture périphériques Bluetooth".to_string()));
+        }
+
+        let mut priority_discovered: Vec<String> = Vec::new();
+        let mut other_discovered: Vec<String> = Vec::new();
+        let mut trainer_id: Option<PeripheralId> = trainer.as_ref().map(|(p, _)| p.id());
+        let mut last_connect_err: Option<String> = None;
 
         for peripheral in peripherals {
             let props = match peripheral.properties().await {
@@ -482,31 +639,75 @@ impl BtleplugBackend {
                 _ => continue,
             };
 
-            let name = props
-                .local_name
-                .clone()
-                .unwrap_or_else(|| "Capteur Bluetooth".to_string());
+            let raw_name = props.local_name.clone().unwrap_or_default();
+            let has_name = !raw_name.trim().is_empty();
+            let name = if has_name {
+                raw_name.trim().to_string()
+            } else {
+                "Capteur Bluetooth".to_string()
+            };
 
-            let has_ftms = props.services.contains(&FTMS_SERVICE);
-            let has_hrs = props.services.contains(&HRS_SERVICE);
+            let manufacturer_ids: Vec<u16> = props.manufacturer_data.keys().copied().collect();
+            let trainer_match = is_trainer_device(&name, &props.services, &manufacturer_ids);
+            let hr_match = is_hr_device(&name, &props.services, &manufacturer_ids);
 
-            if trainer.is_none() && has_ftms {
-                if let Ok(ctrl) = self.connect_trainer(&peripheral, &name).await {
-                    *trainer = Some((peripheral.clone(), ctrl));
+            if has_name || !props.services.is_empty() || trainer_match || hr_match {
+                let formatted = format_discovered_device(&name, &props.services);
+                if trainer_match || hr_match {
+                    if !priority_discovered.contains(&formatted) {
+                        priority_discovered.push(formatted);
+                    }
+                } else if !other_discovered.contains(&formatted) {
+                    other_discovered.push(formatted);
                 }
             }
 
-            if hr_strap.is_none()
-                && has_hrs
-                && !has_ftms
-                && self.connect_hr(&peripheral, &name).await.is_ok()
-            {
-                *hr_strap = Some(peripheral.clone());
+            if trainer.is_none() && trainer_match {
+                match self.connect_trainer(&peripheral, &name).await {
+                    Ok(ctrl) => {
+                        trainer_id = Some(peripheral.id());
+                        *trainer = Some((peripheral.clone(), ctrl));
+                    }
+                    Err(err) => {
+                        last_connect_err = Some(err);
+                    }
+                }
+            }
+
+            let is_connected_trainer = trainer_id.as_ref().is_some_and(|id| *id == peripheral.id());
+
+            if hr_strap.is_none() && hr_match && !is_connected_trainer {
+                match self.connect_hr(&peripheral, &name).await {
+                    Ok(()) => {
+                        *hr_strap = Some(peripheral.clone());
+                    }
+                    Err(err) => {
+                        last_connect_err = Some(err);
+                    }
+                }
             }
         }
 
+        let mut discovered = priority_discovered;
+        for item in other_discovered {
+            if discovered.len() >= MAX_DISCOVERED_DEVICES {
+                break;
+            }
+            if !discovered.contains(&item) {
+                discovered.push(item);
+            }
+        }
+        discovered.truncate(MAX_DISCOVERED_DEVICES);
+
+        let no_sensors = trainer.is_none() && hr_strap.is_none();
         self.hub.update_state(|s| {
             s.scanning = false;
+            s.discovered_devices = discovered;
+            if no_sensors {
+                if let Some(err) = last_connect_err {
+                    s.last_error = Some(err);
+                }
+            }
         });
         Ok(())
     }
@@ -530,6 +731,15 @@ impl BtleplugBackend {
         let chars = peripheral.characteristics();
         let bike_data = chars.iter().find(|c| c.uuid == INDOOR_BIKE_DATA).cloned();
         let control_point = chars.iter().find(|c| c.uuid == FTMS_CONTROL_POINT).cloned();
+        let cps_char = chars
+            .iter()
+            .find(|c| c.uuid == CYCLING_POWER_MEASUREMENT)
+            .cloned();
+
+        if bike_data.is_none() && cps_char.is_none() {
+            let _ = peripheral.disconnect().await;
+            return Err(format!("Aucun service FTMS ou CPS détecté sur {name}"));
+        }
 
         if let Some(ref ctrl) = control_point {
             let _ = peripheral.subscribe(ctrl).await;
@@ -550,45 +760,81 @@ impl BtleplugBackend {
                 .await;
         }
 
-        if let Some(ref data_char) = bike_data {
-            peripheral
-                .subscribe(data_char)
-                .await
-                .map_err(|e| format!("Abonnement Indoor Bike Data échoué : {e}"))?;
+        let mut subscribed_any = false;
+        let mut sub_err: Option<String> = None;
 
-            if let Ok(mut stream) = peripheral.notifications().await {
-                let hub = self.hub.clone();
-                tokio::spawn(async move {
-                    while let Some(notif) = stream.next().await {
-                        if notif.uuid == INDOOR_BIKE_DATA {
-                            if let Ok(sample) = parse_indoor_bike_data(&notif.value) {
-                                let hr_connected = hub.state().hr_connected;
-                                let now = Instant::now();
-                                hub.update_live_reading(|live| {
-                                    live.last_trainer_at = Some(now);
-                                    if let Some(p) = sample.instantaneous_power_w {
-                                        live.reading.power_w = f64::from(p.max(0));
-                                    }
-                                    if let Some(c) = sample.instantaneous_cadence_rpm {
-                                        live.reading.cadence_rpm = c.max(0.0);
-                                    }
-                                    if let Some(s) = sample.instantaneous_speed_kmh {
-                                        live.reading.trainer_speed_kmh = s.max(0.0);
-                                    }
-                                    if !hr_connected {
-                                        if let Some(hr) = sample.heart_rate_bpm {
-                                            if hr > 0 {
-                                                live.reading.heart_rate_bpm = Some(u16::from(hr));
-                                                live.last_hr_at = Some(now);
-                                            }
+        if let Some(ref data_char) = bike_data {
+            match peripheral.subscribe(data_char).await {
+                Ok(()) => subscribed_any = true,
+                Err(e) => sub_err = Some(format!("Abonnement Indoor Bike Data échoué : {e}")),
+            }
+        }
+
+        if let Some(ref cps) = cps_char {
+            match peripheral.subscribe(cps).await {
+                Ok(()) => subscribed_any = true,
+                Err(e) => {
+                    if sub_err.is_none() {
+                        sub_err = Some(format!("Abonnement Cycling Power échoué : {e}"));
+                    }
+                }
+            }
+        }
+
+        if !subscribed_any {
+            let _ = peripheral.disconnect().await;
+            return Err(sub_err.unwrap_or_else(|| {
+                "Impossible de s'abonner aux données du home trainer".to_string()
+            }));
+        }
+
+        let has_bike_data = bike_data.is_some();
+        if let Ok(mut stream) = peripheral.notifications().await {
+            let hub = self.hub.clone();
+            tokio::spawn(async move {
+                let mut seen_ftms_power = false;
+                while let Some(notif) = stream.next().await {
+                    if notif.uuid == INDOOR_BIKE_DATA {
+                        if let Ok(sample) = parse_indoor_bike_data(&notif.value) {
+                            let hr_connected = hub.state().hr_connected;
+                            let now = Instant::now();
+                            if sample.instantaneous_power_w.is_some() {
+                                seen_ftms_power = true;
+                            }
+                            hub.update_live_reading(|live| {
+                                live.last_trainer_at = Some(now);
+                                if let Some(p) = sample.instantaneous_power_w {
+                                    live.reading.power_w = f64::from(p.max(0));
+                                }
+                                if let Some(c) = sample.instantaneous_cadence_rpm {
+                                    live.reading.cadence_rpm = c.max(0.0);
+                                }
+                                if let Some(s) = sample.instantaneous_speed_kmh {
+                                    live.reading.trainer_speed_kmh = s.max(0.0);
+                                }
+                                if !hr_connected {
+                                    if let Some(hr) = sample.heart_rate_bpm {
+                                        if hr > 0 {
+                                            live.reading.heart_rate_bpm = Some(u16::from(hr));
+                                            live.last_hr_at = Some(now);
                                         }
                                     }
-                                });
-                            }
+                                }
+                            });
+                        }
+                    } else if notif.uuid == CYCLING_POWER_MEASUREMENT {
+                        if let Ok(watts) = parse_cycling_power_measurement(&notif.value) {
+                            let now = Instant::now();
+                            hub.update_live_reading(|live| {
+                                live.last_trainer_at = Some(now);
+                                if !has_bike_data || !seen_ftms_power {
+                                    live.reading.power_w = f64::from(watts.max(0));
+                                }
+                            });
                         }
                     }
-                });
-            }
+                }
+            });
         }
 
         self.hub.update_state(|s| {
@@ -617,11 +863,14 @@ impl BtleplugBackend {
             .map_err(|e| format!("Découverte services FC échouée : {e}"))?;
 
         let chars = peripheral.characteristics();
-        let hr_char = chars
+        let Some(hr_char) = chars
             .iter()
             .find(|c| c.uuid == HEART_RATE_MEASUREMENT)
             .cloned()
-            .ok_or_else(|| "Caractéristique Heart Rate Measurement introuvable".to_string())?;
+        else {
+            let _ = peripheral.disconnect().await;
+            return Err("Caractéristique Heart Rate Measurement introuvable".to_string());
+        };
 
         peripheral
             .subscribe(&hr_char)
@@ -761,5 +1010,60 @@ mod tests {
             hub.state().last_trainer_command.as_deref(),
             Some("ERG 260 W")
         );
+    }
+
+    #[test]
+    fn trainer_and_hr_candidate_detection_covers_names_and_uuids() {
+        assert!(is_trainer_candidate("TACX FLUX 2 12345", &[]));
+        assert!(is_trainer_candidate("Wahoo KICKR CORE", &[]));
+        assert!(is_trainer_candidate("Van Rysel D500", &[]));
+        assert!(is_trainer_candidate("Unknown Device", &[FTMS_SERVICE]));
+        assert!(is_trainer_candidate("Unknown Device", &[CPS_SERVICE]));
+        assert!(is_trainer_candidate("Unknown Device", &[TACX_FEC_SERVICE]));
+        assert!(!is_trainer_candidate("Sony WH-1000XM5", &[]));
+        assert!(!is_trainer_candidate("Polar H10 9A8B7C", &[HRS_SERVICE]));
+
+        assert!(is_hr_candidate("Polar H10 9A8B7C", &[]));
+        assert!(is_hr_candidate("Garmin HRM-Pro", &[]));
+        assert!(is_hr_candidate("Unknown Strap", &[HRS_SERVICE]));
+        assert!(!is_hr_candidate("Sony WH-1000XM5", &[]));
+        assert!(!is_hr_candidate("TACX FLUX 2 12345", &[FTMS_SERVICE]));
+    }
+
+    #[test]
+    fn format_discovered_device_appends_detected_service_tags() {
+        assert_eq!(
+            format_discovered_device("TACX FLUX 2 12345", &[FTMS_SERVICE, CPS_SERVICE]),
+            "TACX FLUX 2 12345 (FTMS, CPS)"
+        );
+        assert_eq!(
+            format_discovered_device("Polar H10 9A8B7C", &[HRS_SERVICE]),
+            "Polar H10 9A8B7C (HRS)"
+        );
+        assert_eq!(
+            format_discovered_device("Tacx Neo", &[TACX_FEC_SERVICE]),
+            "Tacx Neo (FE-C)"
+        );
+        assert_eq!(
+            format_discovered_device("Sony WH-1000XM5", &[]),
+            "Sony WH-1000XM5"
+        );
+        assert_eq!(
+            format_discovered_device("   ", &[FTMS_SERVICE]),
+            "Capteur Bluetooth (FTMS)"
+        );
+    }
+
+    #[test]
+    fn manufacturer_id_matchers_detect_garmin_tacx_and_polar() {
+        assert!(is_trainer_manufacturer(&[0x0087]));
+        assert!(is_trainer_device("Capteur Bluetooth", &[], &[0x0087]));
+        assert!(!is_trainer_manufacturer(&[0x006B]));
+        assert!(!is_trainer_device("Capteur Bluetooth", &[], &[0x004C]));
+
+        assert!(is_hr_manufacturer(&[0x006B]));
+        assert!(is_hr_device("Capteur Bluetooth", &[], &[0x006B]));
+        assert!(!is_hr_manufacturer(&[0x0087]));
+        assert!(!is_hr_device("Capteur Bluetooth", &[], &[0x004C]));
     }
 }

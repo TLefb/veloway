@@ -387,6 +387,35 @@ export function SensorDialog({
             </section>
           </div>
 
+          {!sensors.simulatorActive &&
+            (sensors.discoveredDevices?.length ?? 0) > 0 && (
+              <section
+                className="sensor-discovered-section"
+                aria-label="Périphériques Bluetooth détectés"
+              >
+                <h2 className="sensor-discovered-title">
+                  Périphériques Bluetooth détectés
+                </h2>
+                <ul className="sensor-discovered-list">
+                  {sensors.discoveredDevices?.map((device, idx) => (
+                    <li
+                      key={`${device}-${idx}`}
+                      className="sensor-discovered-chip"
+                    >
+                      {device}
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            )}
+
+          {!sensors.simulatorActive &&
+            (!sensors.trainerConnected || !sensors.hrConnected) && (
+              <p className="sensor-ble-tip">
+                Astuce : fermez Incyclist, Zwift ou Tacx Desktop s&apos;ils sont ouverts en arrière-plan (un capteur Bluetooth ne peut se connecter qu&apos;à une seule application à la fois), puis pédalez 2 tours.
+              </p>
+            )}
+
           <div className="toggle-row">
             <div>
               <label htmlFor={simToggleId} className="toggle-row-title">

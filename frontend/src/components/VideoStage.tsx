@@ -232,6 +232,10 @@ function YouTubeVideoStage({
   const [playing, setPlaying] = useState(false);
   const [hasError, setHasError] = useState(false);
 
+  const shouldPause = paused || speedKmh < 0.5;
+  const shouldPauseRef = useRef(shouldPause);
+  shouldPauseRef.current = shouldPause;
+
   const syncStageDataset = () => {
     const stageEl = stageRef.current;
     if (!stageEl) {
@@ -275,7 +279,7 @@ function YouTubeVideoStage({
         wrapper.appendChild(hostDiv);
 
         const playerVars: Record<string, string | number> = {
-          autoplay: 1,
+          autoplay: 0,
           mute: 1,
           controls: 0,
           rel: 0,
@@ -314,18 +318,34 @@ function YouTubeVideoStage({
               event.target.mute();
               event.target.unloadModule?.("captions");
               event.target.unloadModule?.("cc");
-              event.target.playVideo();
+              if (!shouldPauseRef.current) {
+                event.target.playVideo();
+              } else {
+                event.target.pauseVideo();
+              }
             },
             onStateChange: (event) => {
               if (cancelled) {
                 return;
               }
               const nextState = typeof event.data === "number" ? event.data : -1;
+              if (nextState === 1 && shouldPauseRef.current) {
+                try {
+                  event.target.pauseVideo();
+                } catch {
+                  return;
+                }
+                return;
+              }
               ytStateRef.current = nextState;
               if (stageRef.current) {
                 stageRef.current.dataset.ytState = String(nextState);
               }
-              if (nextState === 1 && !hasStartedPlayingRef.current) {
+              if (
+                nextState === 1 &&
+                !shouldPauseRef.current &&
+                !hasStartedPlayingRef.current
+              ) {
                 hasStartedPlayingRef.current = true;
                 setPlaying(true);
               }
@@ -386,7 +406,13 @@ function YouTubeVideoStage({
         const state = player.getPlayerState();
         if (Number.isFinite(state)) {
           ytStateRef.current = state;
-          if (state === 1 && !hasStartedPlayingRef.current) {
+          if (shouldPauseRef.current && state === 1) {
+            player.pauseVideo();
+          } else if (
+            state === 1 &&
+            !shouldPauseRef.current &&
+            !hasStartedPlayingRef.current
+          ) {
             hasStartedPlayingRef.current = true;
             setPlaying(true);
           }
@@ -421,9 +447,8 @@ function YouTubeVideoStage({
       return;
     }
 
-    const shouldPause = paused || speedKmh < 0.5;
     if (shouldPause) {
-      if (state === 1) {
+      if (state === 1 || state === 3) {
         try {
           player.pauseVideo();
         } catch {
@@ -495,7 +520,7 @@ function YouTubeVideoStage({
       }
     }
 
-    if (state === 2 || state === 5) {
+    if (state === -1 || state === 2 || state === 5) {
       try {
         player.playVideo();
       } catch {
@@ -505,6 +530,7 @@ function YouTubeVideoStage({
   }, [
     playerReady,
     hasError,
+    shouldPause,
     paused,
     speedKmh,
     startSec,
@@ -531,6 +557,11 @@ function YouTubeVideoStage({
     );
   }
 
+  const showWaitingPedal =
+    !hasError && playerReady && !playing && shouldPause && !paused;
+  const showLoading =
+    !hasError && !playing && (!playerReady || (!shouldPause && !paused));
+
   return (
     <div
       ref={stageRef}
@@ -538,7 +569,17 @@ function YouTubeVideoStage({
       data-player-type="youtube"
     >
       <div ref={wrapperRef} className="youtube-stage-wrapper" />
-      {!playing && !hasError && (
+      {showWaitingPedal && (
+        <div
+          className="stage-fallback-caption"
+          role="status"
+          data-waiting-pedal="true"
+        >
+          <span className="stage-fallback-title">{routeName}</span>
+          <span className="stage-fallback-meta">Pédalez pour démarrer</span>
+        </div>
+      )}
+      {showLoading && (
         <div className="stage-fallback-caption" role="status">
           <span className="stage-fallback-title">{routeName}</span>
           <span className="stage-fallback-meta">
@@ -580,6 +621,10 @@ function Html5VideoStage({
   const [hasError, setHasError] = useState(false);
   const [buffering, setBuffering] = useState(true);
 
+  const shouldPause = paused || speedKmh < 0.5;
+  const shouldPauseRef = useRef(shouldPause);
+  shouldPauseRef.current = shouldPause;
+
   useEffect(() => {
     setHasError(false);
     setBuffering(true);
@@ -595,7 +640,6 @@ function Html5VideoStage({
     }
 
     const now = performance.now();
-    const shouldPause = paused || speedKmh < 0.5;
     let drift = 0;
 
     if (
@@ -655,6 +699,7 @@ function Html5VideoStage({
     resolvedSrc,
     hasError,
     buffering,
+    shouldPause,
     paused,
     speedKmh,
     videoTargetSec,
@@ -686,7 +731,12 @@ function Html5VideoStage({
         onLoadedData={() => setBuffering(false)}
         onCanPlay={() => setBuffering(false)}
         onWaiting={() => setBuffering(true)}
-        onPlaying={() => setBuffering(false)}
+        onPlaying={() => {
+          setBuffering(false);
+          if (shouldPauseRef.current) {
+            videoRef.current?.pause();
+          }
+        }}
         onError={() => {
           setBuffering(false);
           setHasError(true);
@@ -698,6 +748,16 @@ function Html5VideoStage({
           <span className="stage-fallback-meta">
             Chargement du flux vidéo HD…
           </span>
+        </div>
+      )}
+      {!buffering && !hasError && !paused && speedKmh < 0.5 && (
+        <div
+          className="stage-fallback-caption"
+          role="status"
+          data-waiting-pedal="true"
+        >
+          <span className="stage-fallback-title">{routeName}</span>
+          <span className="stage-fallback-meta">Pédalez pour démarrer</span>
         </div>
       )}
     </div>

@@ -63,9 +63,10 @@ pub use french_catalog::{
 };
 pub use ftms::{
     encode_indoor_bike_simulation, encode_request_control, encode_reset, encode_set_target_power,
-    encode_start_resume, encode_stop_pause, parse_heart_rate_measurement, parse_indoor_bike_data,
-    IndoorBikeSample, FTMS_CONTROL_POINT, FTMS_SERVICE, HEART_RATE_MEASUREMENT, HRS_SERVICE,
-    INDOOR_BIKE_DATA,
+    encode_start_resume, encode_stop_pause, parse_cycling_power_measurement,
+    parse_heart_rate_measurement, parse_indoor_bike_data, IndoorBikeSample, CPS_SERVICE,
+    CYCLING_POWER_MEASUREMENT, FTMS_CONTROL_POINT, FTMS_SERVICE, HEART_RATE_MEASUREMENT,
+    HRS_SERVICE, INDOOR_BIKE_DATA, TACX_FEC_SERVICE,
 };
 pub use ghost::{GhostStatus, GhostTracker};
 pub use physics::{heart_rate_zone, CyclingPhysics};
