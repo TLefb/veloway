@@ -173,9 +173,10 @@ export function App() {
   }, []);
 
   const handleFinishRide = useCallback(async () => {
-    if (finishingRide) {
+    if (finishingRide || autoFinishTriggeredRef.current) {
       return;
     }
+    autoFinishTriggeredRef.current = true;
     setFinishingRide(true);
     try {
       const record = await velowayApi.finishRide();
@@ -183,6 +184,7 @@ export function App() {
       setScreen("summary");
       await refreshRoutesAndHistory();
     } catch (err: unknown) {
+      autoFinishTriggeredRef.current = false;
       setErrorBanner(
         err instanceof Error
           ? err.message
@@ -200,10 +202,10 @@ export function App() {
           setTelemetry(event.data);
           if (
             event.data.state === "finished" &&
+            event.data.remainingM <= 1 &&
             screenRef.current === "ride" &&
             !autoFinishTriggeredRef.current
           ) {
-            autoFinishTriggeredRef.current = true;
             void handleFinishRide();
           }
           break;

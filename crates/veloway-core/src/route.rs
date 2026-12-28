@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -21,7 +21,14 @@ use crate::types::{
 use crate::{Result, VelowayError};
 
 const RESAMPLE_STEP_M: f64 = 20.0;
+const STREETVIEW_RESAMPLE_STEP_M: f64 = 10.0;
 const REFERENCE_ESTIMATE_POWER_W: f64 = 180.0;
+const CORRIDOR_LEN_M: f64 = 150.0;
+const CORRIDOR_BBOX_PAD_DEG: f64 = 0.00045;
+const CORRIDOR_COLLECTION_MAX_DIST_M: f64 = 60.0;
+const CORRIDOR_PREFERRED_MAX_DIST_M: f64 = 85.0;
+const CORRIDOR_ABSOLUTE_MAX_DIST_M: f64 = 120.0;
+const ALIGNED_AZIMUTH_MAX_DEG: f64 = 75.0;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -193,6 +200,10 @@ pub fn sample_at_distance(points: &[RoutePoint], dist_m: f64) -> Option<SampledP
 }
 
 pub fn parse_gpx(xml: &str) -> Result<Vec<RoutePoint>> {
+    parse_gpx_with_step(xml, RESAMPLE_STEP_M)
+}
+
+fn parse_gpx_with_step(xml: &str, step_m: f64) -> Result<Vec<RoutePoint>> {
     let mut reader = Reader::from_str(xml);
     let mut raw_points: Vec<RawTrackPoint> = Vec::new();
 
@@ -289,7 +300,7 @@ pub fn parse_gpx(xml: &str) -> Result<Vec<RoutePoint>> {
         ));
     }
 
-    let mut resampled = resample_track(&raw_points, RESAMPLE_STEP_M);
+    let mut resampled = resample_track(&raw_points, step_m);
     let altitudes: Vec<f64> = resampled.iter().map(|p| p.alt_m).collect();
     let smoothed = smooth_elevation_savgol(&altitudes);
     for (pt, alt) in resampled.iter_mut().zip(smoothed) {
@@ -508,11 +519,43 @@ struct PanoramaxSearchResponse {
 #[derive(Debug, Deserialize)]
 struct PanoramaxFeature {
     #[serde(default)]
+    collection: Option<String>,
+    #[serde(default)]
     geometry: serde_json::Value,
     #[serde(default)]
     properties: serde_json::Value,
     #[serde(default)]
     assets: serde_json::Value,
+    #[serde(default)]
+    links: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedPanoramaxPhoto {
+    lat: f64,
+    lon: f64,
+    collection: Option<String>,
+    azimuth_deg: Option<f64>,
+    url: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CorridorPoint {
+    idx: usize,
+    dist_m: f64,
+    lat: f64,
+    lon: f64,
+    bearing_deg: f64,
+    needs_pano: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CorridorBatch {
+    points: Vec<CorridorPoint>,
+    min_lat: f64,
+    max_lat: f64,
+    min_lon: f64,
+    max_lon: f64,
 }
 
 fn angular_diff_deg(a: f64, b: f64) -> f64 {
@@ -540,17 +583,316 @@ fn extract_feature_href(feature: &PanoramaxFeature) -> Option<&str> {
         })
 }
 
-fn extract_feature_distance_m(feature: &PanoramaxFeature, lat: f64, lon: f64) -> f64 {
-    let coords = feature
-        .geometry
-        .get("coordinates")
-        .and_then(|v| v.as_array());
-    if let Some(arr) = coords {
-        if arr.len() >= 2 {
-            if let (Some(feat_lon), Some(feat_lat)) = (arr[0].as_f64(), arr[1].as_f64()) {
-                return haversine_distance_m(lat, lon, feat_lat, feat_lon);
+fn extract_feature_coords(feature: &PanoramaxFeature) -> Option<(f64, f64)> {
+    let arr = feature.geometry.get("coordinates")?.as_array()?;
+    if arr.len() < 2 {
+        return None;
+    }
+    let lon = arr[0].as_f64()?;
+    let lat = arr[1].as_f64()?;
+    if lat.is_finite() && lon.is_finite() {
+        Some((lat, lon))
+    } else {
+        None
+    }
+}
+
+fn extract_feature_collection(feature: &PanoramaxFeature) -> Option<String> {
+    if let Some(col) = feature
+        .properties
+        .get("collection")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(col.to_string());
+    }
+    if let Some(col) = feature
+        .collection
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(col.to_string());
+    }
+    for link in &feature.links {
+        if link.get("rel").and_then(|v| v.as_str()) == Some("collection") {
+            if let Some(href) = link
+                .get("href")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let id = href
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(href);
+                if !id.is_empty() {
+                    return Some(id.to_string());
+                }
             }
         }
+    }
+    None
+}
+
+fn parse_panoramax_feature(feature: &PanoramaxFeature) -> Option<ParsedPanoramaxPhoto> {
+    let url = extract_feature_href(feature)?.to_string();
+    let (lat, lon) = extract_feature_coords(feature)?;
+    let collection = extract_feature_collection(feature);
+    let azimuth_deg = feature
+        .properties
+        .get("view:azimuth")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite());
+    Some(ParsedPanoramaxPhoto {
+        lat,
+        lon,
+        collection,
+        azimuth_deg,
+        url,
+    })
+}
+
+fn select_dominant_collection(
+    corridor_points: &[CorridorPoint],
+    photos: &[ParsedPanoramaxPhoto],
+) -> Option<String> {
+    let mut by_collection: HashMap<&str, Vec<&ParsedPanoramaxPhoto>> = HashMap::new();
+    for photo in photos {
+        if let Some(ref col) = photo.collection {
+            by_collection.entry(col.as_str()).or_default().push(photo);
+        }
+    }
+
+    let mut best: Option<(f64, f64, &str)> = None;
+    for (col_id, col_photos) in by_collection {
+        let mut aligned_covered = 0usize;
+        let mut untagged_covered = 0usize;
+        let mut any_covered = 0usize;
+        let mut dist_sum = 0.0_f64;
+
+        for pt in corridor_points {
+            let mut best_aligned_dist: Option<f64> = None;
+            let mut best_untagged_dist: Option<f64> = None;
+            let mut best_any_dist: Option<f64> = None;
+
+            for photo in &col_photos {
+                let d = haversine_distance_m(pt.lat, pt.lon, photo.lat, photo.lon);
+                if d > CORRIDOR_COLLECTION_MAX_DIST_M {
+                    continue;
+                }
+                if best_any_dist.is_none_or(|cur| d < cur) {
+                    best_any_dist = Some(d);
+                }
+                match photo.azimuth_deg {
+                    Some(az) if angular_diff_deg(az, pt.bearing_deg) <= ALIGNED_AZIMUTH_MAX_DEG => {
+                        if best_aligned_dist.is_none_or(|cur| d < cur) {
+                            best_aligned_dist = Some(d);
+                        }
+                    }
+                    None => {
+                        if best_untagged_dist.is_none_or(|cur| d < cur) {
+                            best_untagged_dist = Some(d);
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+
+            if let Some(d) = best_aligned_dist {
+                aligned_covered += 1;
+                any_covered += 1;
+                dist_sum += d;
+            } else if let Some(d) = best_untagged_dist {
+                untagged_covered += 1;
+                any_covered += 1;
+                dist_sum += d;
+            } else if let Some(d) = best_any_dist {
+                any_covered += 1;
+                dist_sum += d;
+            }
+        }
+
+        if any_covered == 0 {
+            continue;
+        }
+
+        let score = (aligned_covered as f64) * 10.0
+            + (untagged_covered as f64) * 2.0
+            + (any_covered as f64);
+        let avg_dist = dist_sum / (any_covered as f64);
+
+        let is_better = match best {
+            None => true,
+            Some((best_score, best_avg_dist, best_id)) => {
+                if (score - best_score).abs() > 1e-6 {
+                    score > best_score
+                } else if (avg_dist - best_avg_dist).abs() > 1e-6 {
+                    avg_dist < best_avg_dist
+                } else {
+                    col_id < best_id
+                }
+            }
+        };
+
+        if is_better {
+            best = Some((score, avg_dist, col_id));
+        }
+    }
+
+    best.map(|(_, _, col_id)| col_id.to_string())
+}
+
+fn score_corridor_photo(
+    pt: &CorridorPoint,
+    photo: &ParsedPanoramaxPhoto,
+    dist_m: f64,
+    dominant_collection: Option<&str>,
+) -> f64 {
+    let collection_penalty = match (dominant_collection, photo.collection.as_deref()) {
+        (Some(dom), Some(col)) if dom == col => 0.0,
+        (Some(_), _) => 10.0,
+        (None, _) => 0.0,
+    };
+
+    let heading_penalty = match photo.azimuth_deg {
+        Some(az) => {
+            let diff = angular_diff_deg(az, pt.bearing_deg);
+            if diff <= ALIGNED_AZIMUTH_MAX_DEG {
+                diff * 0.25
+            } else {
+                80.0 + diff * 0.25
+            }
+        }
+        None => 35.0,
+    };
+
+    dist_m + collection_penalty + heading_penalty
+}
+
+fn pick_best_corridor_photo<'a>(
+    pt: &CorridorPoint,
+    photos: &'a [ParsedPanoramaxPhoto],
+    dominant_collection: Option<&str>,
+    max_dist_m: f64,
+) -> Option<&'a str> {
+    let mut best: Option<(f64, &'a str)> = None;
+    for photo in photos {
+        let dist_m = haversine_distance_m(pt.lat, pt.lon, photo.lat, photo.lon);
+        if dist_m > max_dist_m {
+            continue;
+        }
+        let cost = score_corridor_photo(pt, photo, dist_m, dominant_collection);
+        if best.is_none_or(|(best_cost, _)| cost < best_cost) {
+            best = Some((cost, photo.url.as_str()));
+        }
+    }
+    best.map(|(_, url)| url)
+}
+
+fn match_corridor_panoramas(
+    corridor_points: &[CorridorPoint],
+    photos: &[ParsedPanoramaxPhoto],
+) -> Vec<(usize, String)> {
+    if corridor_points.is_empty() || photos.is_empty() {
+        return Vec::new();
+    }
+
+    let dominant_collection = select_dominant_collection(corridor_points, photos);
+    let dom_ref = dominant_collection.as_deref();
+    let mut matches = Vec::new();
+
+    for pt in corridor_points {
+        if !pt.needs_pano {
+            continue;
+        }
+        let picked = pick_best_corridor_photo(pt, photos, dom_ref, CORRIDOR_PREFERRED_MAX_DIST_M)
+            .or_else(|| {
+                pick_best_corridor_photo(pt, photos, dom_ref, CORRIDOR_ABSOLUTE_MAX_DIST_M)
+            });
+        if let Some(url) = picked {
+            matches.push((pt.idx, url.to_string()));
+        }
+    }
+
+    matches
+}
+
+fn build_corridor_batches(
+    points: &[RoutePoint],
+    start_dist_m: f64,
+    end_dist_m: f64,
+    step_m: f64,
+) -> Vec<CorridorBatch> {
+    let span = (end_dist_m - start_dist_m).max(0.0);
+    let max_bucket = ((span - 1e-6) / CORRIDOR_LEN_M).floor().max(0.0) as usize;
+    let dense_mode = step_m <= 15.0;
+    let sparse_spacing = step_m.max(20.0);
+
+    let mut buckets: BTreeMap<usize, (Vec<CorridorPoint>, bool)> = BTreeMap::new();
+    let mut last_covered_dist: Option<f64> = None;
+
+    for (idx, p) in points.iter().enumerate() {
+        if p.dist_m < start_dist_m || p.dist_m > end_dist_m {
+            continue;
+        }
+        let rel = (p.dist_m - start_dist_m).max(0.0);
+        let bucket = ((rel / CORRIDOR_LEN_M).floor() as usize).min(max_bucket);
+        let entry = buckets.entry(bucket).or_insert_with(|| (Vec::new(), false));
+
+        let needs_pano = p.pano_url.is_none();
+        if p.pano_url.is_some() {
+            last_covered_dist = Some(p.dist_m);
+        } else if dense_mode || last_covered_dist.is_none_or(|d| p.dist_m - d >= sparse_spacing) {
+            entry.1 = true;
+            last_covered_dist = Some(p.dist_m);
+        }
+
+        entry.0.push(CorridorPoint {
+            idx,
+            dist_m: p.dist_m,
+            lat: p.lat,
+            lon: p.lon,
+            bearing_deg: p.bearing_deg,
+            needs_pano,
+        });
+    }
+
+    let mut corridors = Vec::new();
+    for (_bucket_idx, (pts, needs_fetch)) in buckets {
+        if !needs_fetch || pts.is_empty() {
+            continue;
+        }
+        let mut min_lat = f64::INFINITY;
+        let mut max_lat = f64::NEG_INFINITY;
+        let mut min_lon = f64::INFINITY;
+        let mut max_lon = f64::NEG_INFINITY;
+        for p in &pts {
+            min_lat = min_lat.min(p.lat);
+            max_lat = max_lat.max(p.lat);
+            min_lon = min_lon.min(p.lon);
+            max_lon = max_lon.max(p.lon);
+        }
+        let mid_lat = 0.5 * (min_lat + max_lat);
+        let pad_lat = CORRIDOR_BBOX_PAD_DEG;
+        let pad_lon = CORRIDOR_BBOX_PAD_DEG / mid_lat.to_radians().cos().abs().max(0.2);
+        corridors.push(CorridorBatch {
+            points: pts,
+            min_lat: min_lat - pad_lat,
+            max_lat: max_lat + pad_lat,
+            min_lon: min_lon - pad_lon,
+            max_lon: max_lon + pad_lon,
+        });
+    }
+
+    corridors
+}
+
+fn extract_feature_distance_m(feature: &PanoramaxFeature, lat: f64, lon: f64) -> f64 {
+    if let Some((feat_lat, feat_lon)) = extract_feature_coords(feature) {
+        return haversine_distance_m(lat, lon, feat_lat, feat_lon);
     }
     150.0
 }
@@ -665,6 +1007,33 @@ impl PanoramaxClient {
         self.fetch_nearest_panorama(lat, lon, bearing_deg).await
     }
 
+    async fn fetch_corridor_photos(
+        &self,
+        min_lon: f64,
+        min_lat: f64,
+        max_lon: f64,
+        max_lat: f64,
+    ) -> Vec<ParsedPanoramaxPhoto> {
+        let url = format!(
+            "{}?bbox={min_lon:.6},{min_lat:.6},{max_lon:.6},{max_lat:.6}&limit=250",
+            self.base_url
+        );
+        let Ok(resp) = self.client.get(&url).send().await else {
+            return Vec::new();
+        };
+        if !resp.status().is_success() {
+            return Vec::new();
+        }
+        let Ok(parsed) = resp.json::<PanoramaxSearchResponse>().await else {
+            return Vec::new();
+        };
+        parsed
+            .features
+            .iter()
+            .filter_map(parse_panoramax_feature)
+            .collect()
+    }
+
     pub async fn populate_window(
         &self,
         points: &mut [RoutePoint],
@@ -675,65 +1044,63 @@ impl PanoramaxClient {
         if points.is_empty() || end_dist_m < start_dist_m {
             return Vec::new();
         }
-        let spacing = step_m.max(20.0);
-        let mut targets: Vec<(usize, f64, f64, f64)> = Vec::new();
-        let mut last_covered_dist: Option<f64> = None;
 
-        for (idx, p) in points.iter().enumerate() {
-            if p.dist_m < start_dist_m || p.dist_m > end_dist_m {
-                continue;
-            }
-            if p.pano_url.is_some() {
-                last_covered_dist = Some(p.dist_m);
-                continue;
-            }
-            if last_covered_dist.is_none_or(|d| p.dist_m - d >= spacing) {
-                targets.push((idx, p.lat, p.lon, p.bearing_deg));
-                last_covered_dist = Some(p.dist_m);
-            }
+        let corridors = build_corridor_batches(points, start_dist_m, end_dist_m, step_m);
+        if corridors.is_empty() {
+            return Vec::new();
         }
 
-        let fetched: Vec<(usize, Option<String>)> = stream::iter(targets)
-            .map(|(idx, lat, lon, bearing)| async move {
-                let url = self.fetch_nearest_panorama(lat, lon, bearing).await;
-                (idx, url)
+        let fallback_spacing = step_m.max(100.0);
+        let fetched_batches: Vec<Vec<(usize, String)>> = stream::iter(corridors)
+            .map(|corridor| async move {
+                let photos = self
+                    .fetch_corridor_photos(
+                        corridor.min_lon,
+                        corridor.min_lat,
+                        corridor.max_lon,
+                        corridor.max_lat,
+                    )
+                    .await;
+
+                if !photos.is_empty() {
+                    return match_corridor_panoramas(&corridor.points, &photos);
+                }
+
+                let mut sampled = Vec::new();
+                let mut last_dist: Option<f64> = None;
+                for pt in &corridor.points {
+                    if !pt.needs_pano {
+                        continue;
+                    }
+                    if last_dist.is_none_or(|d| pt.dist_m - d >= fallback_spacing) {
+                        sampled.push(*pt);
+                        last_dist = Some(pt.dist_m);
+                    }
+                }
+
+                let mut fallback_matches = Vec::new();
+                for pt in sampled {
+                    if let Some(url) = self
+                        .fetch_nearest_panorama(pt.lat, pt.lon, pt.bearing_deg)
+                        .await
+                    {
+                        fallback_matches.push((pt.idx, url));
+                    }
+                }
+                fallback_matches
             })
-            .buffer_unordered(4)
+            .buffer_unordered(5)
             .collect()
             .await;
 
         let mut updates: Vec<(usize, String)> = Vec::new();
-        for (idx, url_opt) in fetched {
-            if let Some(url) = url_opt {
+        for batch in fetched_batches {
+            for (idx, url) in batch {
                 if let Some(point) = points.get_mut(idx) {
-                    point.pano_url = Some(url.clone());
-                    updates.push((idx, url));
-                }
-            }
-        }
-
-        let populated_anchors: Vec<(f64, String)> = points
-            .iter()
-            .filter(|p| p.dist_m >= start_dist_m && p.dist_m <= end_dist_m)
-            .filter_map(|p| p.pano_url.as_ref().map(|u| (p.dist_m, u.clone())))
-            .collect();
-
-        if !populated_anchors.is_empty() {
-            for (idx, point) in points.iter_mut().enumerate() {
-                if point.dist_m < start_dist_m
-                    || point.dist_m > end_dist_m
-                    || point.pano_url.is_some()
-                {
-                    continue;
-                }
-                let nearest = populated_anchors.iter().min_by(|a, b| {
-                    (a.0 - point.dist_m)
-                        .abs()
-                        .total_cmp(&(b.0 - point.dist_m).abs())
-                });
-                if let Some((_, url)) = nearest {
-                    point.pano_url = Some(url.clone());
-                    updates.push((idx, url.clone()));
+                    if point.pano_url.is_none() {
+                        point.pano_url = Some(url.clone());
+                        updates.push((idx, url));
+                    }
                 }
             }
         }
@@ -750,12 +1117,12 @@ impl PanoramaxClient {
         if points.is_empty() {
             return 0;
         }
-        let spacing = min_spacing_m.max(40.0);
+        let spacing = min_spacing_m.max(10.0);
         let max_dist = points
             .last()
             .map(|p| p.dist_m)
             .unwrap_or(0.0)
-            .min(spacing * 60.0);
+            .min((spacing * 60.0).max(2000.0));
         let updates = self.populate_window(points, 0.0, max_dist, spacing).await;
         updates.len()
     }
@@ -1159,7 +1526,7 @@ impl RouteLibrary {
         country: &str,
         gpx_xml: &str,
     ) -> Result<RouteManifest> {
-        let mut points = parse_gpx(gpx_xml)?;
+        let mut points = parse_gpx_with_step(gpx_xml, STREETVIEW_RESAMPLE_STEP_M)?;
         let stats = compute_grades_and_gain(&mut points);
         let distance_m = points.last().map(|p| p.dist_m).unwrap_or(0.0);
         let id = slugify(name);
@@ -1380,5 +1747,128 @@ mod tests {
         assert!((projected[0].alt_m - 500.0).abs() < 1e-6);
         assert!((projected[1].alt_m - 600.0).abs() < 1.0);
         assert!((projected[2].alt_m - 700.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn corridor_matcher_prefers_dominant_aligned_collection_and_orders_consecutive_photos() {
+        let corridor_points: Vec<CorridorPoint> = (0..10)
+            .map(|i| CorridorPoint {
+                idx: i,
+                dist_m: (i as f64) * 10.0,
+                lat: 45.0000 + (i as f64) * 0.00009,
+                lon: 6.0000,
+                bearing_deg: 0.0,
+                needs_pano: true,
+            })
+            .collect();
+
+        let mut features: Vec<PanoramaxFeature> = Vec::new();
+        for i in 0..10 {
+            let lat = 45.0000 + (i as f64) * 0.00009;
+            let dom_value = if i % 2 == 0 {
+                serde_json::json!({
+                    "geometry": { "type": "Point", "coordinates": [6.00007, lat] },
+                    "properties": { "collection": "seq-dominant", "view:azimuth": 5.0 },
+                    "assets": { "sd": { "href": format!("https://panoramax.ign.fr/dom-{i}.jpg") } }
+                })
+            } else {
+                serde_json::json!({
+                    "geometry": { "type": "Point", "coordinates": [6.00007, lat] },
+                    "properties": { "view:azimuth": 5.0 },
+                    "links": [{ "rel": "collection", "href": "https://api.panoramax.xyz/api/collections/seq-dominant" }],
+                    "assets": { "hd": { "href": format!("https://panoramax.ign.fr/dom-{i}.jpg") } }
+                })
+            };
+            features.push(serde_json::from_value(dom_value).expect("dominant feature"));
+
+            let opp_value = serde_json::json!({
+                "geometry": { "type": "Point", "coordinates": [6.0000, lat] },
+                "properties": { "collection": "seq-opposite", "view:azimuth": 185.0 },
+                "assets": { "sd": { "href": format!("https://panoramax.ign.fr/opp-{i}.jpg") } }
+            });
+            features.push(serde_json::from_value(opp_value).expect("opposite feature"));
+        }
+
+        for i in 0..3 {
+            let lat = 45.0000 + (i as f64) * 0.00009;
+            let other_value = serde_json::json!({
+                "geometry": { "type": "Point", "coordinates": [6.00001, lat] },
+                "properties": { "collection": "seq-other-aligned", "view:azimuth": 2.0 },
+                "assets": { "sd": { "href": format!("https://panoramax.ign.fr/other-{i}.jpg") } }
+            });
+            features.push(serde_json::from_value(other_value).expect("other feature"));
+        }
+
+        let photos: Vec<ParsedPanoramaxPhoto> = features
+            .iter()
+            .filter_map(parse_panoramax_feature)
+            .collect();
+        let matched = match_corridor_panoramas(&corridor_points, &photos);
+
+        assert_eq!(matched.len(), 10);
+        let mut distinct = HashSet::new();
+        for (i, (idx, url)) in matched.iter().enumerate() {
+            assert_eq!(*idx, i);
+            assert_eq!(url, &format!("https://panoramax.ign.fr/dom-{i}.jpg"));
+            distinct.insert(url.as_str());
+        }
+        assert_eq!(distinct.len(), 10);
+    }
+
+    #[test]
+    fn corridor_matcher_respects_120m_max_distance_and_85m_fallback() {
+        let corridor_points = vec![
+            CorridorPoint {
+                idx: 0,
+                dist_m: 0.0,
+                lat: 45.0000,
+                lon: 6.0000,
+                bearing_deg: 0.0,
+                needs_pano: true,
+            },
+            CorridorPoint {
+                idx: 1,
+                dist_m: 300.0,
+                lat: 45.0027,
+                lon: 6.0000,
+                bearing_deg: 0.0,
+                needs_pano: true,
+            },
+        ];
+
+        let photos = vec![ParsedPanoramaxPhoto {
+            lat: 45.0009,
+            lon: 6.0000,
+            collection: Some("seq-1".to_string()),
+            azimuth_deg: Some(0.0),
+            url: "https://panoramax.ign.fr/mid.jpg".to_string(),
+        }];
+
+        let matched = match_corridor_panoramas(&corridor_points, &photos);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].0, 0);
+        assert_eq!(matched[0].1, "https://panoramax.ign.fr/mid.jpg");
+    }
+
+    #[test]
+    fn import_gpx_streetview_resamples_at_10m_spacing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let library = RouteLibrary::new(dir.path().join("routes"));
+        let gpx = r#"<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1">
+  <trk><name>Dense Climb</name><trkseg>
+    <trkpt lat="45.0000" lon="6.0000"><ele>500.0</ele></trkpt>
+    <trkpt lat="45.0010" lon="6.0000"><ele>508.0</ele></trkpt>
+    <trkpt lat="45.0020" lon="6.0000"><ele>516.0</ele></trkpt>
+    <trkpt lat="45.0030" lon="6.0000"><ele>524.0</ele></trkpt>
+    <trkpt lat="45.0040" lon="6.0000"><ele>532.0</ele></trkpt>
+  </trkseg></trk>
+</gpx>"#;
+
+        let manifest = library
+            .import_gpx_streetview("Dense Climb", "Alpes", "France", gpx)
+            .expect("import gpx");
+        assert!(manifest.points.len() >= 40);
+        assert!((manifest.points[1].dist_m - 10.0).abs() < 1e-6);
     }
 }

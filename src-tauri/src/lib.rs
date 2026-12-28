@@ -212,10 +212,22 @@ fn delete_route(app: AppHandle, state: State<'_, AppState>, id: String) -> Resul
     Ok(())
 }
 
-fn has_pano_in_window(points: &[RoutePoint], start_dist_m: f64, end_dist_m: f64) -> bool {
-    points
-        .iter()
-        .any(|p| p.dist_m >= start_dist_m && p.dist_m <= end_dist_m && p.pano_url.is_some())
+fn needs_initial_panoramas(points: &[RoutePoint], start_dist_m: f64, end_dist_m: f64) -> bool {
+    let mut total = 0usize;
+    let mut populated = 0usize;
+    for p in points {
+        if p.dist_m < start_dist_m || p.dist_m > end_dist_m {
+            continue;
+        }
+        total += 1;
+        if p.pano_url.is_some() {
+            populated += 1;
+        }
+    }
+    if total == 0 {
+        return false;
+    }
+    populated == 0 || (total >= 20 && populated * 4 < total)
 }
 
 fn window_needs_panoramas(
@@ -224,6 +236,11 @@ fn window_needs_panoramas(
     end_dist_m: f64,
     step_m: f64,
 ) -> bool {
+    if step_m <= 15.0 {
+        return points
+            .iter()
+            .any(|p| p.dist_m >= start_dist_m && p.dist_m <= end_dist_m && p.pano_url.is_none());
+    }
     let spacing = step_m.max(20.0);
     let mut last_covered_dist: Option<f64> = None;
     for p in points {
@@ -275,11 +292,11 @@ async fn start_ride(
     };
 
     if let Some((active_id, VisualMode::StreetView, _, mut points)) = context {
-        if !has_pano_in_window(&points, 0.0, 900.0) {
+        if needs_initial_panoramas(&points, 0.0, 1200.0) {
             let panoramax = PanoramaxClient::new();
             if let Ok(updates) = tokio::time::timeout(
                 Duration::from_secs(4),
-                panoramax.populate_window(&mut points, 0.0, 900.0, 60.0),
+                panoramax.populate_window(&mut points, 0.0, 1200.0, 10.0),
             )
             .await
             {
@@ -487,7 +504,6 @@ pub fn run() {
             let _ = fs::create_dir_all(&routes_dir);
 
             let library = RouteLibrary::new(routes_dir.clone());
-            let _ = ensure_demo_routes(&library);
 
             let engine = Arc::new(Mutex::new(RideEngine::new(storage.clone(), library)?));
             let sensors = SensorHub::new(profile.use_simulator);
@@ -600,8 +616,20 @@ pub fn run() {
                     ensure_starter_routes(&seed_library),
                 )
                 .await;
-                if matches!(seeded, Ok(Ok(_))) {
-                    let _ = app_for_seed.emit(EVENT_ROUTES_CHANGED, ());
+                match seeded {
+                    Ok(Ok(manifests)) if !manifests.is_empty() => {
+                        let _ = app_for_seed.emit(EVENT_ROUTES_CHANGED, ());
+                    }
+                    _ => {
+                        if seed_library
+                            .list_manifests()
+                            .map(|m| m.is_empty())
+                            .unwrap_or(true)
+                        {
+                            let _ = ensure_demo_routes(&seed_library);
+                        }
+                        let _ = app_for_seed.emit(EVENT_ROUTES_CHANGED, ());
+                    }
                 }
             });
 
@@ -638,14 +666,14 @@ pub fn run() {
                         _ => dist_m,
                     };
 
-                    if !window_needs_panoramas(&points, fetch_start, window_end, 60.0) {
+                    if !window_needs_panoramas(&points, fetch_start, window_end, 10.0) {
                         attempted_up_to = Some((route_id, window_end));
                         continue;
                     }
 
                     if let Ok(updates) = tokio::time::timeout(
                         Duration::from_secs(12),
-                        panoramax.populate_window(&mut points, fetch_start, window_end, 60.0),
+                        panoramax.populate_window(&mut points, fetch_start, window_end, 10.0),
                     )
                     .await
                     {

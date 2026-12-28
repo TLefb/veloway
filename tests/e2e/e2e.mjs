@@ -13,7 +13,7 @@ const screenshotDir =
 fs.mkdirSync(screenshotDir, { recursive: true });
 
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "veloway-e2e-"));
-const port = 3861;
+const port = 3864;
 const baseUrl = `http://127.0.0.1:${port}`;
 
 function findHeadlessChrome() {
@@ -71,13 +71,18 @@ let browser;
 try {
   await waitForServer(baseUrl);
 
-  const routesResp = await fetch(`${baseUrl}/api/routes`);
-  const routes = await routesResp.json();
-  const hasRealVideoRoute = routes.some((r) => r.visualMode === "video");
+  const routes = await fetch(`${baseUrl}/api/routes`).then((r) => r.json());
   assert(
-    hasRealVideoRoute,
-    `Expected at least one real streaming video route in starter library, got: ${routes.map((r) => `${r.id}:${r.visualMode}`).join(", ")}`
+    routes.length >= 12,
+    `Expected >= 12 starter HD video routes, got ${routes.length}`
   );
+  const nonVideo = routes.filter((r) => r.visualMode !== "video");
+  assert.equal(
+    nonVideo.length,
+    0,
+    `Expected 100% video routes in starter library, found non-video: ${nonVideo.map((r) => r.id).join(", ")}`
+  );
+  console.log(`STARTER_LIBRARY_OK: ${routes.length}/13 real HD video routes ready`);
 
   const executablePath = findHeadlessChrome();
   browser = await chromium.launch({
@@ -98,6 +103,12 @@ try {
 
   const consoleErrors = [];
   const pageErrors = [];
+  const failedUrls = [];
+  page.on("response", (res) => {
+    if (res.status() >= 400) {
+      failedUrls.push(`${res.status()} ${res.url()}`);
+    }
+  });
   page.on("console", (msg) => {
     if (msg.type() === "error") {
       consoleErrors.push(msg.text());
@@ -108,139 +119,215 @@ try {
   });
 
   await page.goto(baseUrl, { waitUntil: "networkidle" });
-  await page.waitForSelector("header");
   await page.waitForSelector("li.route-card");
   await page.waitForTimeout(1000);
-  await page.screenshot({
-    path: path.join(screenshotDir, "01-home.png"),
-    fullPage: false,
-  });
+
+  const homeText = await page.textContent("body");
+  assert(
+    homeText && !homeText.includes("Vue rue"),
+    "Home screen must not display any Vue rue / photo routes"
+  );
+  await page.screenshot({ path: path.join(screenshotDir, "01-home.png") });
+
+  await page.getByRole("button", { name: /Réglages/i }).click();
+  await page.waitForSelector("dialog[open]");
+  const settingsText = await page.locator("dialog[open]").textContent();
+  assert(
+    settingsText && !settingsText.includes("Panoramax") && !settingsText.includes("Street View"),
+    "Settings dialog must not contain Panoramax/Street View clutter"
+  );
+  await page.screenshot({ path: path.join(screenshotDir, "02-settings-dialog.png") });
+  await page.locator("dialog[open]").getByLabel(/Prénom/i).fill("Papa");
+  await page
+    .locator("dialog[open]")
+    .getByRole("button", { name: /Enregistrer les réglages/i })
+    .click();
+  await page.waitForTimeout(250);
+  const savedProfile = await fetch(`${baseUrl}/api/profile`).then((r) => r.json());
+  assert.equal(savedProfile.riderName, "Papa", "Profile changes must persist");
 
   await page.getByRole("button", { name: /Ajouter des parcours/i }).click();
   await page.waitForSelector("dialog[open]");
   await page.waitForTimeout(1200);
-  await page.screenshot({
-    path: path.join(screenshotDir, "03-catalog-dialog.png"),
-  });
+  const catalogCount = await page.locator("dialog[open] li.catalog-row").count();
+  assert(
+    catalogCount >= 30,
+    `Expected >= 30 real video routes in catalog, got ${catalogCount}`
+  );
+  await page.screenshot({ path: path.join(screenshotDir, "03-catalog-dialog.png") });
+  await page.locator("dialog[open]").getByRole("button", { name: /Téléchargement local/i }).click();
+  await page.waitForTimeout(200);
+  const localCount = await page.locator("dialog[open] li.catalog-row").count();
+  assert(
+    localCount >= 18,
+    `Expected >= 18 downloadable Van Gestel RLV video routes, got ${localCount}`
+  );
+  await page.locator("dialog[open]").getByRole("tab", { name: /Ajouter une vidéo/i }).click();
+  await page.waitForTimeout(200);
   await page.keyboard.press("Escape");
   await page.waitForTimeout(200);
+  console.log(`CATALOG_OK: ${catalogCount} total real video routes (${localCount} downloadable Van Gestel RLVs)`);
 
-  await page.getByRole("button", { name: /Démarrer la sortie/i }).first().click();
-  await page.waitForSelector("dialog[open]");
-  await page.waitForTimeout(300);
-  await page.screenshot({
-    path: path.join(screenshotDir, "04-start-ride-dialog.png"),
-  });
   await page
-    .locator("dialog[open]")
-    .getByRole("button", { name: /Lièvre/i })
+    .locator("li.route-card", { hasText: "Menglonnais" })
+    .locator("button.fav-btn")
     .click();
-  await page
-    .locator("dialog[open]")
-    .getByRole("button", { name: /Démarrer la sortie/i })
-    .click();
-
-  await page.waitForFunction(
-    () => {
-      const v = document.querySelector("video");
-      return Boolean(v && v.readyState >= 2 && v.videoWidth >= 640 && v.currentTime > 0.2);
-    },
-    null,
-    { timeout: 25000 }
-  );
-  await page.waitForTimeout(1200);
-
-  const videoStats = await page.evaluate(() => {
-    const v = document.querySelector("video");
-    return v
-      ? {
-          src: v.currentSrc,
-          readyState: v.readyState,
-          videoWidth: v.videoWidth,
-          videoHeight: v.videoHeight,
-          currentTime: v.currentTime,
-          playbackRate: v.playbackRate,
-          paused: v.paused,
-        }
-      : null;
-  });
-  console.log("REAL_VIDEO_VERIFIED:", JSON.stringify(videoStats));
-  assert(
-    videoStats &&
-      videoStats.src.startsWith("https://") &&
-      videoStats.videoWidth >= 1000 &&
-      videoStats.currentTime > 0.2,
-    `Expected real remote HD cycling video playing, got: ${JSON.stringify(videoStats)}`
-  );
-
-  await page.screenshot({
-    path: path.join(screenshotDir, "05-ride-video-cockpit.png"),
-  });
-
-  await page.keyboard.press("Space");
-  await page.waitForTimeout(350);
-  await page.screenshot({
-    path: path.join(screenshotDir, "06-ride-paused.png"),
-  });
-  await page.getByRole("button", { name: /^Reprendre$/i }).click();
-  await page.waitForTimeout(800);
-
-  await page.mouse.move(640, 400);
   await page.waitForTimeout(200);
-  await page.getByRole("button", { name: /Terminer/i }).first().click();
-  await page.waitForSelector("dialog[open]");
+  await page.getByRole("button", { name: /^Favoris/i }).click();
+  await page.waitForTimeout(200);
+  assert.equal(await page.locator("li.route-card").count(), 1, "Favoris filter should show 1 route");
   await page
-    .locator("dialog[open]")
-    .getByRole("button", { name: /Terminer la sortie/i })
+    .locator("li.route-card", { hasText: "Menglonnais" })
+    .locator("button.fav-btn")
     .click();
-  await page.waitForSelector("text=Retour aux parcours", { timeout: 10000 });
-  await page.waitForTimeout(400);
-  await page.screenshot({ path: path.join(screenshotDir, "07-summary.png") });
+  await page.getByRole("button", { name: /^Tous/i }).click();
+  await page.waitForTimeout(200);
 
-  await page.getByRole("button", { name: /Retour aux parcours/i }).click();
-  await page.waitForSelector("text=Col du Galibier");
-  await page.waitForTimeout(300);
+  async function verifyVideoRide(routeLabel, screenshotName, fullCheck) {
+    await page
+      .locator("li.route-card", { hasText: routeLabel })
+      .locator(".route-card-body")
+      .click();
+    await page.waitForSelector("dialog[open]");
+    if (fullCheck) {
+      await page.screenshot({ path: path.join(screenshotDir, "04-start-ride-dialog.png") });
+      await page.locator("dialog[open]").getByRole("button", { name: /Lièvre/i }).click();
+    }
+    await page
+      .locator("dialog[open]")
+      .getByRole("button", { name: /Démarrer la sortie/i })
+      .click();
 
-  await page
-    .locator("li.route-card", { hasText: "Col du Galibier" })
-    .locator(".route-card-body")
-    .click();
-  await page.waitForSelector("dialog[open]");
-  await page
-    .locator("dialog[open]")
-    .getByRole("button", { name: /Démarrer la sortie/i })
-    .click();
+    await page.waitForFunction(
+      () => {
+        const v = document.querySelector("video");
+        return Boolean(v && v.readyState >= 3 && v.videoWidth >= 640 && v.currentTime > 0.25);
+      },
+      null,
+      { timeout: 25000 }
+    );
 
-  await page.waitForFunction(
-    () => {
-      const img = document.querySelector("img.streetview-image");
-      return Boolean(img && img.complete && img.naturalWidth >= 400);
-    },
-    null,
-    { timeout: 20000 }
-  );
-  await page.waitForTimeout(800);
+    const frameA = await page.screenshot({ clip: { x: 320, y: 240, width: 640, height: 320 } });
+    const ticks = fullCheck ? 10 : 5;
+    let prevTime = -1;
+    let freezes = 0;
+    let jumps = 0;
+    let maxDrift = 0;
+    let lastRate = 0;
+    let videoRes = "";
 
-  const panoStats = await page.evaluate(() => {
-    const img = document.querySelector("img.streetview-image");
-    return img
-      ? { src: img.src, naturalWidth: img.naturalWidth, naturalHeight: img.naturalHeight }
-      : null;
-  });
-  console.log("REAL_PANORAMAX_VERIFIED:", JSON.stringify(panoStats));
-  assert(
-    panoStats && panoStats.naturalWidth >= 400,
-    `Expected real Panoramax photograph rendered, got: ${JSON.stringify(panoStats)}`
-  );
-  const streetBody = await page.textContent("body");
-  assert(
-    streetBody && !streetBody.includes("Vue panoramique en attente"),
-    "Street view must render a real photo, not the waiting placeholder"
-  );
+    for (let i = 0; i < ticks; i++) {
+      await page.waitForTimeout(500);
+      const snap = await page.evaluate(async () => {
+        const t = await fetch("/api/ride/telemetry").then((r) => r.json());
+        const v = document.querySelector("video");
+        return {
+          vTarget: t.videoTargetSec,
+          vTime: v ? v.currentTime : 0,
+          vRate: v ? v.playbackRate : 0,
+          w: v ? v.videoWidth : 0,
+          h: v ? v.videoHeight : 0,
+        };
+      });
+      if (prevTime >= 0) {
+        const dt = snap.vTime - prevTime;
+        if (dt <= 0.001) freezes++;
+        if (Math.abs(dt) > 1.8) jumps++;
+      }
+      prevTime = snap.vTime;
+      if (snap.vTarget !== null) {
+        maxDrift = Math.max(maxDrift, Math.abs(snap.vTime - snap.vTarget));
+      }
+      lastRate = snap.vRate;
+      videoRes = `${snap.w}x${snap.h}`;
+    }
 
-  await page.screenshot({
-    path: path.join(screenshotDir, "08-ride-streetview.png"),
-  });
+    const frameB = await page.screenshot({ clip: { x: 320, y: 240, width: 640, height: 320 } });
+    assert(!frameA.equals(frameB), `${routeLabel}: video frames must visually advance`);
+    assert.equal(freezes, 0, `${routeLabel}: expected 0 freezes, got ${freezes}`);
+    assert.equal(jumps, 0, `${routeLabel}: expected 0 jumps, got ${jumps}`);
+    assert(maxDrift < 2.0, `${routeLabel}: expected maxDrift < 2.0s, got ${maxDrift.toFixed(2)}s`);
+
+    if (fullCheck) {
+      await page.waitForFunction(
+        () => {
+          const tiles = Array.from(document.querySelectorAll("img.minimap-tile"));
+          return tiles.length > 0 && tiles.some((img) => img.complete && img.naturalWidth > 0);
+        },
+        null,
+        { timeout: 10000 }
+      );
+      const mapPolyCount = await page.locator(".minimap-overlay polyline").count();
+      assert(mapPolyCount >= 1, "Maps minimap must render GPS route polyline");
+
+      await page.getByRole("button", { name: /^Ouvrir$/i }).click();
+      await page.waitForTimeout(100);
+      await page.getByRole("button", { name: /Sprint 360 W/i }).click();
+      await page.waitForTimeout(2500);
+      const sprintRate = await page.evaluate(() => {
+        const v = document.querySelector("video");
+        return v ? v.playbackRate : 0;
+      });
+      assert(
+        sprintRate > lastRate,
+        `${routeLabel}: Sprint 360 W must raise playbackRate (${lastRate.toFixed(2)} -> ${sprintRate.toFixed(2)})`
+      );
+      await page.getByRole("button", { name: /^Réduire$/i }).click();
+      await page.waitForTimeout(150);
+    }
+
+    if (screenshotName) {
+      await page.screenshot({ path: path.join(screenshotDir, screenshotName) });
+    }
+    console.log(
+      `VIDEO_VERIFIED [${routeLabel}]: ${videoRes}, freezes=${freezes}, jumps=${jumps}, maxDrift=${maxDrift.toFixed(2)}s`
+    );
+
+    if (fullCheck) {
+      await page.keyboard.press("Space");
+      await page.waitForTimeout(350);
+      assert(
+        await page.evaluate(() => Boolean(document.querySelector("video")?.paused)),
+        "Space must pause video"
+      );
+      await page.screenshot({ path: path.join(screenshotDir, "06-ride-paused.png") });
+      await page.getByRole("button", { name: /^Reprendre$/i }).click();
+      await page.waitForTimeout(600);
+
+      await page.mouse.move(640, 400);
+      await page.waitForTimeout(200);
+      await page.getByRole("button", { name: /Terminer/i }).first().click();
+      await page.waitForSelector("dialog[open]");
+      await page
+        .locator("dialog[open]")
+        .getByRole("button", { name: /Terminer la sortie/i })
+        .click();
+      await page.waitForSelector("text=Retour aux parcours", { timeout: 10000 });
+      await page.waitForTimeout(400);
+      await page.screenshot({ path: path.join(screenshotDir, "07-summary.png") });
+      await page.getByRole("button", { name: /Retour aux parcours/i }).click();
+      await page.waitForSelector("li.route-card");
+
+      await page
+        .locator("li.route-card", { hasText: routeLabel })
+        .locator(".route-card-body")
+        .click();
+      await page.waitForSelector("dialog[open]");
+      const pbBtn = page.locator("dialog[open]").getByRole("button", { name: /Mon record/i });
+      assert(!(await pbBtn.isDisabled()), "Mon record ghost should be unlocked");
+      await page.keyboard.press("Escape");
+      await page.waitForTimeout(200);
+    } else {
+      await fetch(`${baseUrl}/api/ride/finish`, { method: "POST" });
+      await page.goto(baseUrl, { waitUntil: "networkidle" });
+      await page.waitForSelector("li.route-card");
+    }
+  }
+
+  await verifyVideoRide("Landes de Gascogne", "05-ride-video-cockpit.png", true);
+  await verifyVideoRide("Menglonnais", "08-ride-vercors-video.png", false);
+  await verifyVideoRide("Lago del Sambuco", "09-ride-alps-video.png", false);
+  await verifyVideoRide("Nienstedter Pass", null, false);
 
   assert.equal(pageErrors.length, 0, `Page errors: ${pageErrors.join("; ")}`);
   const realConsoleErrors = consoleErrors.filter(
@@ -249,10 +336,10 @@ try {
   assert.equal(
     realConsoleErrors.length,
     0,
-    `Console errors: ${realConsoleErrors.join("; ")}`
+    `Console errors: ${realConsoleErrors.join("; ")} | Failed URLs: ${failedUrls.join(", ")}`
   );
 
-  console.log("E2E_SUCCESS: Real HD streaming video AND real Panoramax photos verified.");
+  console.log("ALL_VIDEO_E2E_CHECKS_PASSED");
 } finally {
   if (browser) {
     await browser.close();

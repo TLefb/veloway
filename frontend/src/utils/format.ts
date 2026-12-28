@@ -1,4 +1,4 @@
-import type { RouteDifficulty } from "../types";
+import type { RouteDifficulty, VisualMode } from "../types";
 
 export function formatDistanceKm(meters: number, decimals = 1): string {
   const km = meters / 1000;
@@ -95,6 +95,22 @@ export function formatDifficultyLabel(difficulty: RouteDifficulty): string {
     case "montagne":
       return "Montagne";
   }
+}
+
+export function formatVisualModeLabel(mode: VisualMode): string {
+  return mode === "video" ? "Vidéo HD" : "Parcours GPS";
+}
+
+export function formatRouteLocation(region: string, country: string): string {
+  const cleanRegion = region.trim();
+  const cleanCountry = country.trim();
+  if (!cleanRegion) {
+    return cleanCountry;
+  }
+  if (!cleanCountry || cleanRegion.toLowerCase() === cleanCountry.toLowerCase()) {
+    return cleanRegion;
+  }
+  return `${cleanRegion}, ${cleanCountry}`;
 }
 
 export function getSlopeColor(gradePct: number): string {

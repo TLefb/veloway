@@ -27,20 +27,17 @@ export function VideoStage({
 }: VideoStageProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const smoothedRateRef = useRef<number>(1);
-  const lastSeekAtRef = useRef<number>(0);
+  const lastSeekAtRef = useRef<number>(-Infinity);
   const [hasError, setHasError] = useState(false);
   const [buffering, setBuffering] = useState(true);
 
   const resolvedSrc = resolveMediaUrl(videoUrl);
-  const isRemoteStream = Boolean(
-    resolvedSrc && (resolvedSrc.startsWith("http://") || resolvedSrc.startsWith("https://"))
-  );
 
   useEffect(() => {
     setHasError(false);
     setBuffering(true);
     smoothedRateRef.current = 1;
-    lastSeekAtRef.current = 0;
+    lastSeekAtRef.current = -Infinity;
   }, [resolvedSrc]);
 
   useEffect(() => {
@@ -50,25 +47,28 @@ export function VideoStage({
     }
 
     const shouldPause = paused || speedKmh < 0.5;
+    let drift = 0;
 
-    if (videoTargetSec !== null && Number.isFinite(videoTargetSec)) {
+    if (
+      videoTargetSec !== null &&
+      Number.isFinite(videoTargetSec) &&
+      video.readyState >= 2
+    ) {
       const duration = Number.isFinite(video.duration)
         ? video.duration
         : Infinity;
       const clampedTarget = Math.max(0, Math.min(videoTargetSec, duration));
-      const drift = Math.abs(video.currentTime - clampedTarget);
-      const driftThreshold = isRemoteStream ? 1.8 : 0.75;
+      drift = clampedTarget - video.currentTime;
       const now = performance.now();
-      const seekCooldownMs = isRemoteStream ? 3500 : 1200;
       if (
-        drift > driftThreshold &&
-        video.readyState >= 2 &&
+        Math.abs(drift) > 6.0 &&
         !video.seeking &&
-        now - lastSeekAtRef.current > seekCooldownMs
+        now - lastSeekAtRef.current > 4000
       ) {
         try {
           video.currentTime = clampedTarget;
           lastSeekAtRef.current = now;
+          drift = 0;
         } catch {
           return;
         }
@@ -86,15 +86,16 @@ export function VideoStage({
       Number.isFinite(videoPlaybackRate) && videoPlaybackRate > 0
         ? videoPlaybackRate
         : 1;
-    const clampedRate = Math.min(2.5, Math.max(0.25, rawRate));
+    const driftCorrection = Math.max(0.72, Math.min(1.38, 1 + 0.22 * drift));
+    const targetRate = Math.min(2.5, Math.max(0.25, rawRate * driftCorrection));
     smoothedRateRef.current =
-      smoothedRateRef.current * 0.72 + clampedRate * 0.28;
+      smoothedRateRef.current * 0.72 + targetRate * 0.28;
     const finalRate = Math.min(
       2.5,
       Math.max(0.25, smoothedRateRef.current)
     );
 
-    if (Math.abs(video.playbackRate - finalRate) > 0.02) {
+    if (Math.abs(video.playbackRate - finalRate) > 0.01) {
       video.playbackRate = finalRate;
     }
 
@@ -103,8 +104,8 @@ export function VideoStage({
     }
   }, [
     resolvedSrc,
-    isRemoteStream,
     hasError,
+    buffering,
     paused,
     speedKmh,
     videoTargetSec,

@@ -6,17 +6,11 @@ use std::time::Duration;
 use futures::StreamExt;
 use serde::Deserialize;
 
-use crate::demo::{
-    build_alpe_dhuez_manifest, build_corniche_dor_manifest, build_galibier_manifest,
-    build_gorges_verdon_manifest, build_snapped_manifest, build_ventoux_manifest,
-    generate_route_thumbnail_svg, preset_waypoints,
-};
+use crate::demo::generate_route_thumbnail_svg;
 use crate::elevation::{
     assign_slope_weighted_video_times, bearing_deg, compute_grades_and_gain, haversine_distance_m,
 };
-use crate::route::{
-    parse_epm_or_rlv_xml, parse_gpx, slugify, PanoramaxClient, RouteLibrary, RouteManifest,
-};
+use crate::route::{parse_epm_or_rlv_xml, parse_gpx, slugify, RouteLibrary, RouteManifest};
 use crate::types::{
     CatalogEntry, Difficulty, DownloadProgress, DownloadStatus, RoutePoint, VisualMode,
 };
@@ -136,87 +130,263 @@ struct IncyclistVideoMapping {
     distance: Option<f64>,
 }
 
-pub fn curated_catalog_entries() -> Vec<CatalogEntry> {
-    vec![
-        CatalogEntry {
-            id: "preset-mont-ventoux".to_string(),
-            name: "Mont Ventoux par Bédoin".to_string(),
-            region: "Vaucluse · Provence".to_string(),
-            country: "France".to_string(),
-            distance_m: 21_400.0,
-            elevation_gain_m: 1_610.0,
-            difficulty: Difficulty::Montagne,
-            codec: "Panoramax Vue rue".to_string(),
-            size_label: "< 1 Mo".to_string(),
-            source_name: "Veloway · Panoramax IGN".to_string(),
-            page_url: "https://panoramax.fr/".to_string(),
-            download_url: None,
-            installed: false,
-        },
-        CatalogEntry {
-            id: "preset-gorges-du-verdon".to_string(),
-            name: "Route des Crêtes — Gorges du Verdon".to_string(),
-            region: "Alpes-de-Haute-Provence".to_string(),
-            country: "France".to_string(),
-            distance_m: 23_000.0,
-            elevation_gain_m: 640.0,
-            difficulty: Difficulty::Montagne,
-            codec: "Panoramax Vue rue".to_string(),
-            size_label: "< 1 Mo".to_string(),
-            source_name: "Veloway · Panoramax IGN".to_string(),
-            page_url: "https://panoramax.fr/".to_string(),
-            download_url: None,
-            installed: false,
-        },
-        CatalogEntry {
-            id: "preset-alpe-dhuez".to_string(),
-            name: "L'Alpe d'Huez — 21 Virages".to_string(),
-            region: "Isère · Alpes".to_string(),
-            country: "France".to_string(),
-            distance_m: 13_800.0,
-            elevation_gain_m: 1_120.0,
-            difficulty: Difficulty::Montagne,
-            codec: "Panoramax Vue rue".to_string(),
-            size_label: "< 1 Mo".to_string(),
-            source_name: "Veloway · Panoramax IGN".to_string(),
-            page_url: "https://panoramax.fr/".to_string(),
-            download_url: None,
-            installed: false,
-        },
-        CatalogEntry {
-            id: "preset-col-du-galibier".to_string(),
-            name: "Col du Galibier par le Lautaret".to_string(),
-            region: "Hautes-Alpes · Savoie".to_string(),
-            country: "France".to_string(),
-            distance_m: 8_500.0,
-            elevation_gain_m: 585.0,
-            difficulty: Difficulty::Montagne,
-            codec: "Panoramax Vue rue".to_string(),
-            size_label: "< 1 Mo".to_string(),
-            source_name: "Veloway · Panoramax IGN".to_string(),
-            page_url: "https://panoramax.fr/".to_string(),
-            download_url: None,
-            installed: false,
-        },
-        CatalogEntry {
-            id: "preset-corniche-dor".to_string(),
-            name: "Corniche d'Or — Massif de l'Estérel".to_string(),
-            region: "Var · Côte d'Azur".to_string(),
-            country: "France".to_string(),
-            distance_m: 18_400.0,
-            elevation_gain_m: 215.0,
-            difficulty: Difficulty::Vallonne,
-            codec: "Panoramax Vue rue".to_string(),
-            size_label: "< 1 Mo".to_string(),
-            source_name: "Veloway · Panoramax IGN".to_string(),
-            page_url: "https://panoramax.fr/".to_string(),
-            download_url: None,
-            installed: false,
-        },
-    ]
+#[derive(Debug, Clone)]
+pub(crate) struct StreamingRouteTarget {
+    pub id: String,
+    pub detail_url: String,
+    pub title: String,
+    pub country: String,
+    pub video_url: Option<String>,
+    pub preview_url: Option<String>,
 }
 
-fn map_country_code(code: Option<&str>, title: &str) -> String {
+struct BuiltinStreamingSpec {
+    id_prefix: &'static str,
+    remote_id: &'static str,
+    base_api_url: &'static str,
+    source_name: &'static str,
+    page_url: &'static str,
+    name: &'static str,
+    region: &'static str,
+    country: &'static str,
+    distance_m: f64,
+    elevation_gain_m: f64,
+    difficulty: Difficulty,
+    video_url: &'static str,
+    preview_url: &'static str,
+}
+
+const BUILTIN_STREAMING_SPECS: [BuiltinStreamingSpec; 13] = [
+    BuiltinStreamingSpec {
+        id_prefix: "incyclist",
+        remote_id: "e28066cd-5c00-462f-97a5-07ce2e8e1aae",
+        base_api_url: INCYCLIST_PUBLIC_API,
+        source_name: "Incyclist RLV",
+        page_url: "https://cycling.vangestel.online/img/le_petit_menglonnais_preview.png",
+        name: "Le Petit Menglonnais — Vercors",
+        region: "Drôme · Vercors",
+        country: "France",
+        distance_m: 11_992.0,
+        elevation_gain_m: 154.0,
+        difficulty: Difficulty::Vallonne,
+        video_url: "https://cycling.vangestel.online/incyclist/FR_Le_petit_Menglonnais.mp4",
+        preview_url: "https://cycling.vangestel.online/img/le_petit_menglonnais_preview.png",
+    },
+    BuiltinStreamingSpec {
+        id_prefix: "incyclist",
+        remote_id: "5c33bda2-ba11-4687-a903-a4c0b2050a30",
+        base_api_url: INCYCLIST_PUBLIC_API,
+        source_name: "Incyclist RLV",
+        page_url: "https://videos.incyclist.com/FR_Landes_preview.png",
+        name: "Landes de Gascogne",
+        region: "Landes · Nouvelle-Aquitaine",
+        country: "France",
+        distance_m: 51_928.0,
+        elevation_gain_m: 121.0,
+        difficulty: Difficulty::Plat,
+        video_url: "https://videos.incyclist-cdn.com/FR_Landes.mp4",
+        preview_url: "https://videos.incyclist.com/FR_Landes_preview.png",
+    },
+    BuiltinStreamingSpec {
+        id_prefix: "incyclist",
+        remote_id: "8e9678a733c344d7856b5d9b5c4f4511",
+        base_api_url: INCYCLIST_PUBLIC_API,
+        source_name: "Incyclist RLV",
+        page_url: "https://www.reallifevideo.de/index.php",
+        name: "Laon – Paris",
+        region: "Aisne · Île-de-France",
+        country: "France",
+        distance_m: 99_111.0,
+        elevation_gain_m: 885.0,
+        difficulty: Difficulty::Montagne,
+        video_url: "https://videos.incyclist-cdn.com/FR_LaonParis1k.mp4",
+        preview_url: "https://videos.incyclist.com/FR_LaonParis_preview.png",
+    },
+    BuiltinStreamingSpec {
+        id_prefix: "incyclist",
+        remote_id: "79f144ccfb4f9cc26d619cb7672e7e2d",
+        base_api_url: INCYCLIST_PUBLIC_API,
+        source_name: "Incyclist RLV",
+        page_url: "https://videos.incyclist.com/previews/CH_Sambuco_high_preview.png",
+        name: "Lago del Sambuco — Alpes Suisses",
+        region: "Tessin · Alpes",
+        country: "Suisse",
+        distance_m: 22_690.0,
+        elevation_gain_m: 1_083.0,
+        difficulty: Difficulty::Montagne,
+        video_url: "https://videos.incyclist-cdn.com/CH_Sambuco_high.mp4",
+        preview_url: "https://videos.incyclist.com/previews/CH_Sambuco_high_preview.png",
+    },
+    BuiltinStreamingSpec {
+        id_prefix: "incyclist",
+        remote_id: "effd6fd1-2661-42ad-ae12-75145ca59be2",
+        base_api_url: INCYCLIST_PUBLIC_API,
+        source_name: "Incyclist RLV",
+        page_url: "https://videos.incyclist.com/previews/GR_Polygyros_preview.png",
+        name: "Polygyros — Chalcidique",
+        region: "Chalcidique",
+        country: "Grèce",
+        distance_m: 40_166.0,
+        elevation_gain_m: 723.0,
+        difficulty: Difficulty::Montagne,
+        video_url: "https://videos.incyclist.com/GR_Polygyros.mp4",
+        preview_url: "https://videos.incyclist.com/previews/GR_Polygyros_preview.png",
+    },
+    BuiltinStreamingSpec {
+        id_prefix: "meisterlampe",
+        remote_id: "ff2a7a20-3b9b-4a55-be62-303b7e0b96ee",
+        base_api_url: MEISTERLAMPE_API,
+        source_name: "Meisterlampe RLV",
+        page_url: "https://meisterlampe0082.ebeling-hoppe.de/rlv/",
+        name: "Nienstedter Pass — Deister",
+        region: "Basse-Saxe · Deister",
+        country: "Allemagne",
+        distance_m: 59_941.0,
+        elevation_gain_m: 669.0,
+        difficulty: Difficulty::Montagne,
+        video_url: "https://meisterlampe0082.ebeling-hoppe.de/rlv/media/harkenbleck-deister-messenkamp/harkenbleck-deister-messenkamp.mp4",
+        preview_url: "https://meisterlampe0082.ebeling-hoppe.de/rlv/media/harkenbleck-deister-messenkamp/harkenbleck-deister-messenkamp.webp",
+    },
+    BuiltinStreamingSpec {
+        id_prefix: "incyclist",
+        remote_id: "110a7b34e64e4a3981c0cdf5919362db",
+        base_api_url: INCYCLIST_PUBLIC_API,
+        source_name: "Incyclist RLV",
+        page_url: "https://www.reallifevideo.de/index.php",
+        name: "Aublain – Harcig — Ardennes",
+        region: "Ardennes",
+        country: "Belgique",
+        distance_m: 49_591.0,
+        elevation_gain_m: 476.0,
+        difficulty: Difficulty::Vallonne,
+        video_url: "https://videos.incyclist-cdn.com/BE_AublainHarcig.mp4",
+        preview_url: "https://videos.incyclist.com/previews/aublain_mittel.jpg",
+    },
+    BuiltinStreamingSpec {
+        id_prefix: "meisterlampe",
+        remote_id: "f0415c43-db79-47e7-9583-a94e8aec9ada",
+        base_api_url: MEISTERLAMPE_API,
+        source_name: "Meisterlampe RLV",
+        page_url: "https://meisterlampe0082.ebeling-hoppe.de/rlv/",
+        name: "Boucle de Wilkenburg – Bennigsen",
+        region: "Basse-Saxe · Deister",
+        country: "Allemagne",
+        distance_m: 32_847.0,
+        elevation_gain_m: 370.0,
+        difficulty: Difficulty::Vallonne,
+        video_url: "https://meisterlampe0082.ebeling-hoppe.de/rlv/media/wilkenburg-bennigsen/wilkenburg-bennigsen.mp4",
+        preview_url: "https://meisterlampe0082.ebeling-hoppe.de/rlv/media/wilkenburg-bennigsen/wilkenburg-bennigsen.jpg",
+    },
+    BuiltinStreamingSpec {
+        id_prefix: "meisterlampe",
+        remote_id: "8c4fcb54-2196-4a5a-9f6b-2a2da5be6c3e",
+        base_api_url: MEISTERLAMPE_API,
+        source_name: "Meisterlampe RLV",
+        page_url: "https://meisterlampe0082.ebeling-hoppe.de/rlv/",
+        name: "Colline du Benther Berg",
+        region: "Basse-Saxe · Deister",
+        country: "Allemagne",
+        distance_m: 25_590.0,
+        elevation_gain_m: 279.0,
+        difficulty: Difficulty::Vallonne,
+        video_url: "https://meisterlampe0082.ebeling-hoppe.de/rlv/media/benther-berg-gravel-hd/benther-berg-gravel-hd.mp4",
+        preview_url: "https://meisterlampe0082.ebeling-hoppe.de/rlv/media/benther-berg-gravel-hd/benther-berg-gravel-hd.jpg",
+    },
+    BuiltinStreamingSpec {
+        id_prefix: "incyclist",
+        remote_id: "4585f3699b554424842f743d3177317f",
+        base_api_url: INCYCLIST_PUBLIC_API,
+        source_name: "Incyclist RLV",
+        page_url: "https://videos.incyclist.com/DE_DeMeinweg1k.png",
+        name: "Parc national De Meinweg",
+        region: "Rhénanie",
+        country: "Allemagne",
+        distance_m: 61_368.0,
+        elevation_gain_m: 237.0,
+        difficulty: Difficulty::Vallonne,
+        video_url: "https://videos.incyclist-cdn.com/DE_DeMeinweg1k.mp4",
+        preview_url: "https://videos.incyclist.com/DE_DeMeinweg1k.png",
+    },
+    BuiltinStreamingSpec {
+        id_prefix: "incyclist",
+        remote_id: "20ef79b5-6ce0-4140-9d3e-3aa9ad728f36",
+        base_api_url: INCYCLIST_PUBLIC_API,
+        source_name: "Incyclist RLV",
+        page_url: "https://www.reallifevideo.de/index.php",
+        name: "Arnbach — Bavière",
+        region: "Bavière",
+        country: "Allemagne",
+        distance_m: 11_722.0,
+        elevation_gain_m: 202.0,
+        difficulty: Difficulty::Vallonne,
+        video_url: "https://videos.incyclist-cdn.com/DE_Arnbach.mp4",
+        preview_url: "https://videos.incyclist.com/previews/DE_Arnbach_preview.png",
+    },
+    BuiltinStreamingSpec {
+        id_prefix: "incyclist",
+        remote_id: "b5d1a383cc7244f0b862e432a45f49ef",
+        base_api_url: INCYCLIST_PUBLIC_API,
+        source_name: "Incyclist RLV",
+        page_url: "https://www.reallifevideo.de/index.php",
+        name: "Alblasserwaard — Pays-Bas",
+        region: "Hollande-Méridionale",
+        country: "Pays-Bas",
+        distance_m: 47_502.0,
+        elevation_gain_m: 128.0,
+        difficulty: Difficulty::Plat,
+        video_url: "https://videos.incyclist-cdn.com/NL_Alblasserward1k.mp4",
+        preview_url: "https://videos.incyclist.com/NL_Alblasserward1k_preview.png",
+    },
+    BuiltinStreamingSpec {
+        id_prefix: "meisterlampe",
+        remote_id: "39be725e-d810-4b6f-af0f-93ff10ad939e",
+        base_api_url: MEISTERLAMPE_API,
+        source_name: "Meisterlampe RLV",
+        page_url: "https://meisterlampe0082.ebeling-hoppe.de/rlv/",
+        name: "Forêts de Hemmingen",
+        region: "Basse-Saxe · Deister",
+        country: "Allemagne",
+        distance_m: 20_412.0,
+        elevation_gain_m: 66.0,
+        difficulty: Difficulty::Plat,
+        video_url: "https://meisterlampe0082.ebeling-hoppe.de/rlv/media/rlv-gravel-hemmingen-buergerholz/rlv-gravel-hemmingen-buergerholz.mp4",
+        preview_url: "https://meisterlampe0082.ebeling-hoppe.de/rlv/media/rlv-gravel-hemmingen-buergerholz/rlv-gravel-hemmingen-buergerholz.png",
+    },
+];
+
+fn find_builtin_spec(catalog_id: &str) -> Option<&'static BuiltinStreamingSpec> {
+    BUILTIN_STREAMING_SPECS.iter().find(|spec| {
+        let id = format!("{}-{}", spec.id_prefix, spec.remote_id);
+        id == catalog_id || slugify(&id) == catalog_id
+    })
+}
+
+pub(crate) fn known_preview_url_for_id(route_id: &str) -> Option<&'static str> {
+    find_builtin_spec(route_id).map(|spec| spec.preview_url)
+}
+
+pub fn curated_catalog_entries() -> Vec<CatalogEntry> {
+    BUILTIN_STREAMING_SPECS
+        .iter()
+        .map(|spec| CatalogEntry {
+            id: format!("{}-{}", spec.id_prefix, spec.remote_id),
+            name: spec.name.to_string(),
+            region: spec.region.to_string(),
+            country: spec.country.to_string(),
+            distance_m: spec.distance_m,
+            elevation_gain_m: spec.elevation_gain_m,
+            difficulty: spec.difficulty,
+            codec: "H.264 Streaming".to_string(),
+            size_label: "Streaming HD".to_string(),
+            source_name: spec.source_name.to_string(),
+            page_url: spec.page_url.to_string(),
+            download_url: Some(format!("{}/{}", spec.base_api_url, spec.remote_id)),
+            installed: false,
+        })
+        .collect()
+}
+
+pub(crate) fn map_country_code(code: Option<&str>, title: &str) -> String {
     let normalized = code.unwrap_or("").trim().to_ascii_lowercase();
     match normalized.as_str() {
         "fr" | "france" => "France".to_string(),
@@ -228,18 +398,51 @@ fn map_country_code(code: Option<&str>, title: &str) -> String {
         "ch" | "switzerland" | "suisse" => "Suisse".to_string(),
         "at" | "austria" | "autriche" => "Autriche".to_string(),
         "nl" | "netherlands" | "pays-bas" => "Pays-Bas".to_string(),
-        "" => {
+        "" | "europe" => {
             let upper = title.to_ascii_uppercase();
-            if upper.starts_with("FR_") || upper.starts_with("FR ") {
+            let lower = title.to_ascii_lowercase();
+            if upper.starts_with("FR_")
+                || upper.starts_with("FR ")
+                || lower.contains("menglonnais")
+                || lower.contains("landes")
+                || (lower.contains("laon") && lower.contains("paris"))
+            {
                 "France".to_string()
-            } else if upper.starts_with("DE_") || upper.starts_with("DE ") {
+            } else if upper.starts_with("DE_")
+                || upper.starts_with("DE ")
+                || lower.contains("arnbach")
+                || lower.contains("bavière")
+                || lower.contains("meinweg")
+                || lower.contains("nienstedter")
+                || lower.contains("deister")
+                || lower.contains("hemmingen")
+                || lower.contains("benther")
+                || lower.contains("wilkenburg")
+            {
                 "Allemagne".to_string()
-            } else if upper.starts_with("BE_") || upper.starts_with("BE ") {
+            } else if upper.starts_with("BE_")
+                || upper.starts_with("BE ")
+                || lower.contains("aublain")
+                || lower.contains("harcig")
+            {
                 "Belgique".to_string()
             } else if upper.starts_with("IT_") || upper.starts_with("IT ") {
                 "Italie".to_string()
-            } else if upper.starts_with("GR_") || upper.starts_with("GR ") {
+            } else if upper.starts_with("GR_")
+                || upper.starts_with("GR ")
+                || lower.contains("polygyros")
+            {
                 "Grèce".to_string()
+            } else if upper.starts_with("CH_")
+                || upper.starts_with("CH ")
+                || lower.contains("sambuco")
+            {
+                "Suisse".to_string()
+            } else if upper.starts_with("NL_")
+                || upper.starts_with("NL ")
+                || lower.contains("alblasser")
+            {
+                "Pays-Bas".to_string()
             } else {
                 "Europe".to_string()
             }
@@ -248,29 +451,117 @@ fn map_country_code(code: Option<&str>, title: &str) -> String {
     }
 }
 
-fn normalize_incyclist_title(raw: &str) -> String {
+pub(crate) fn normalize_incyclist_title(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("LaonParis") {
-        "Laon – Paris".to_string()
-    } else {
-        trimmed.to_string()
+    let lower = trimmed.to_lowercase();
+    if lower.contains("menglonnais") {
+        return "Le Petit Menglonnais — Vercors".to_string();
     }
+    if lower.contains("landes de gascogne") || lower == "fr_landes" {
+        return "Landes de Gascogne".to_string();
+    }
+    if lower.contains("laonparis") || (lower.contains("laon") && lower.contains("paris")) {
+        return "Laon – Paris".to_string();
+    }
+    if lower.contains("lago del sambuco") || lower.contains("sambuco") {
+        return "Lago del Sambuco — Alpes Suisses".to_string();
+    }
+    if lower.contains("arnbach") {
+        return "Arnbach — Bavière".to_string();
+    }
+    if lower.contains("polygyros") {
+        return "Polygyros — Chalcidique".to_string();
+    }
+    if lower.contains("demeinweg") || lower.contains("de meinweg") {
+        return "Parc national De Meinweg".to_string();
+    }
+    if lower.contains("aublainharcig") || (lower.contains("aublain") && lower.contains("harcig")) {
+        return "Aublain – Harcig — Ardennes".to_string();
+    }
+    if lower.contains("alblasserward") || lower.contains("alblasserwaard") {
+        return "Alblasserwaard — Pays-Bas".to_string();
+    }
+    if lower.contains("nienstedter pass") {
+        return "Nienstedter Pass — Deister".to_string();
+    }
+    if lower.contains("hemmingen") && (lower.contains("bürgerholz") || lower.contains("burgerholz"))
+    {
+        return "Forêts de Hemmingen".to_string();
+    }
+    if lower.contains("benther berg") {
+        return "Colline du Benther Berg".to_string();
+    }
+    if lower.contains("wilkenburg") {
+        return "Boucle de Wilkenburg – Bennigsen".to_string();
+    }
+    if let Some(after_colon) = trimmed
+        .strip_prefix("RLV ")
+        .and_then(|rest| rest.split_once(':'))
+        .map(|(_, right)| right.trim())
+        .filter(|s| !s.is_empty())
+    {
+        return after_colon.to_string();
+    }
+    if trimmed.len() > 3
+        && trimmed.as_bytes()[2] == b'_'
+        && trimmed.as_bytes()[0].is_ascii_uppercase()
+        && trimmed.as_bytes()[1].is_ascii_uppercase()
+    {
+        return trimmed[3..].replace('_', " ").trim().to_string();
+    }
+    trimmed.to_string()
 }
 
-fn infer_region_for_title(title: &str, country: &str) -> String {
-    let lower = title.to_ascii_lowercase();
-    if lower.contains("menglonnais") {
+pub(crate) fn infer_region_for_title(title: &str, country: &str) -> String {
+    let lower = title.to_lowercase();
+    if lower.contains("menglonnais")
+        || lower.contains("rousset")
+        || lower.contains("menée")
+        || lower.contains("menee")
+        || lower.contains("grimone")
+        || lower.contains("pennes")
+        || lower.contains("valdrôme")
+        || lower.contains("valdrome")
+        || lower.contains("drôme")
+        || lower.contains("drome")
+        || lower.contains("barnave")
+        || lower.contains("roanne")
+        || lower.contains("chamaloc")
+        || lower.contains("combeau")
+    {
         "Drôme · Vercors".to_string()
     } else if lower.contains("landes") {
         "Landes · Nouvelle-Aquitaine".to_string()
     } else if lower.contains("laon") && lower.contains("paris") {
         "Aisne · Île-de-France".to_string()
-    } else if lower.contains("nienstedter") || lower.contains("deister") {
-        "Basse-Saxe · Deister".to_string()
-    } else if lower.contains("polygyros") {
-        "Chalcidique".to_string()
+    } else if lower.contains("sambuco") {
+        "Tessin · Alpes".to_string()
     } else if lower.contains("arnbach") {
         "Bavière".to_string()
+    } else if lower.contains("polygyros") {
+        "Chalcidique".to_string()
+    } else if lower.contains("meinweg") {
+        "Rhénanie".to_string()
+    } else if lower.contains("aublain") || lower.contains("harcig") {
+        "Ardennes".to_string()
+    } else if lower.contains("alblasser") {
+        "Hollande-Méridionale".to_string()
+    } else if lower.contains("nienstedter")
+        || lower.contains("deister")
+        || lower.contains("hemmingen")
+        || lower.contains("benther")
+        || lower.contains("wilkenburg")
+        || lower.contains("bennigsen")
+    {
+        "Basse-Saxe · Deister".to_string()
+    } else if lower.contains("marburg")
+        || lower.contains("lahntal")
+        || lower.contains("rimberg")
+        || lower.contains("wetterhöhe")
+        || lower.contains("wetterhohe")
+        || lower.contains("katzenbach")
+    {
+        "Hesse".to_string()
     } else {
         country.to_string()
     }
@@ -310,7 +601,7 @@ fn parse_incyclist_api_list(
         }
 
         let name = normalize_incyclist_title(&item.title);
-        let country = map_country_code(item.country.as_deref(), &name);
+        let country = map_country_code(item.country.as_deref(), &item.title);
         let region = infer_region_for_title(&name, &country);
         let distance_m = item.distance.unwrap_or(15_000.0).max(100.0);
         let elevation_gain_m = item.elevation.unwrap_or(0.0).max(0.0);
@@ -350,25 +641,54 @@ fn parse_incyclist_api_list(
         });
     }
 
-    if id_prefix == "incyclist" {
-        entries.sort_by_key(|entry| {
-            let lower = entry.name.to_ascii_lowercase();
-            let fr_rank = if lower.contains("menglonnais") {
-                0u8
-            } else if lower.contains("landes") {
-                1u8
-            } else if lower.contains("laon") {
-                2u8
-            } else if entry.country == "France" {
-                3u8
-            } else {
-                4u8
-            };
-            (fr_rank, entry.name.clone())
-        });
-    }
+    sort_streaming_entries(&mut entries);
 
     entries
+}
+
+fn sort_streaming_entries(entries: &mut [CatalogEntry]) {
+    entries.sort_by(|a, b| {
+        let rank_of = |entry: &CatalogEntry| -> (u8, u8) {
+            let lower = entry.name.to_lowercase();
+            if entry.country == "France" {
+                let fr_sub = if lower.contains("menglonnais") {
+                    0u8
+                } else if lower.contains("landes") {
+                    1u8
+                } else if lower.contains("laon") {
+                    2u8
+                } else {
+                    3u8
+                };
+                (0u8, fr_sub)
+            } else {
+                (1u8, 0u8)
+            }
+        };
+        let (a_tier, a_sub) = rank_of(a);
+        let (b_tier, b_sub) = rank_of(b);
+        a_tier
+            .cmp(&b_tier)
+            .then_with(|| a_sub.cmp(&b_sub))
+            .then_with(|| b.elevation_gain_m.total_cmp(&a.elevation_gain_m))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+fn sort_vangestel_entries(entries: &mut [CatalogEntry]) {
+    entries.sort_by(|a, b| {
+        let country_rank = |country: &str| -> u8 {
+            match country {
+                "France" => 0,
+                "Allemagne" => 1,
+                _ => 2,
+            }
+        };
+        country_rank(&a.country)
+            .cmp(&country_rank(&b.country))
+            .then_with(|| b.elevation_gain_m.total_cmp(&a.elevation_gain_m))
+            .then_with(|| a.name.cmp(&b.name))
+    });
 }
 
 fn interpolate_video_mapping(table: &[(f64, f64)], dist_m: f64) -> Option<f64> {
@@ -584,7 +904,7 @@ fn build_manifest_from_incyclist_detail(
         .unwrap_or(fallback_title);
     let name = normalize_incyclist_title(raw_title);
 
-    let mapped_country = map_country_code(detail.country.as_deref(), &name);
+    let mapped_country = map_country_code(detail.country.as_deref(), raw_title);
     let country = if mapped_country == "Europe" && !fallback_country.trim().is_empty() {
         fallback_country.to_string()
     } else {
@@ -626,6 +946,30 @@ pub async fn install_incyclist_api_route(
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
+    install_incyclist_api_route_with_client(
+        &client,
+        detail_url,
+        id_slug,
+        fallback_title,
+        fallback_country,
+        fallback_video_url,
+        fallback_preview_url,
+        library,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn install_incyclist_api_route_with_client(
+    client: &reqwest::Client,
+    detail_url: &str,
+    id_slug: &str,
+    fallback_title: &str,
+    fallback_country: &str,
+    fallback_video_url: Option<&str>,
+    fallback_preview_url: Option<&str>,
+    library: &RouteLibrary,
+) -> Result<RouteManifest> {
     let resp = client.get(detail_url).send().await?;
     if !resp.status().is_success() {
         return Err(VelowayError::InvalidRoute(format!(
@@ -634,13 +978,17 @@ pub async fn install_incyclist_api_route(
         )));
     }
     let detail: IncyclistDetailRoute = resp.json().await?;
+    let spec_fallback_video =
+        fallback_video_url.or_else(|| find_builtin_spec(id_slug).map(|s| s.video_url));
+    let spec_fallback_preview =
+        fallback_preview_url.or_else(|| find_builtin_spec(id_slug).map(|s| s.preview_url));
     let manifest = build_manifest_from_incyclist_detail(
         detail,
         id_slug,
         fallback_title,
         fallback_country,
-        fallback_video_url,
-        fallback_preview_url,
+        spec_fallback_video,
+        spec_fallback_preview,
     )?;
 
     let dir = library.route_dir(&manifest.id);
@@ -799,6 +1147,32 @@ fn extract_tag_segments<'a>(html: &'a str, tag: &str) -> Vec<&'a str> {
     results
 }
 
+fn parse_elevation_meters(text: &str) -> Option<f64> {
+    let mut token = String::new();
+    let mut started = false;
+    for ch in text.chars() {
+        if ch.is_ascii_digit() || (started && (ch == '.' || ch == ',')) {
+            started = true;
+            token.push(ch);
+        } else if started {
+            break;
+        }
+    }
+    if token.is_empty() {
+        return None;
+    }
+    if let Some((left, right)) = token.split_once('.') {
+        if !left.is_empty()
+            && right.len() == 3
+            && left.chars().all(|c| c.is_ascii_digit())
+            && right.chars().all(|c| c.is_ascii_digit())
+        {
+            return format!("{left}{right}").parse::<f64>().ok();
+        }
+    }
+    token.replace(',', ".").parse::<f64>().ok()
+}
+
 fn parse_first_number(text: &str) -> Option<f64> {
     let mut num = String::new();
     let mut started = false;
@@ -847,6 +1221,17 @@ pub fn parse_vangestel_html(html: &str) -> Vec<CatalogEntry> {
         }
 
         let href = cells.iter().find_map(|c| extract_first_href(c));
+        let href_lower = href.as_deref().unwrap_or("").to_ascii_lowercase();
+        if href_lower.contains("/indoor/tours/") {
+            continue;
+        }
+        let has_tour_video_count = cells.iter().any(|c| {
+            let t = strip_html_tags(c).to_ascii_lowercase();
+            t.ends_with(" videos") || t.ends_with(" video")
+        });
+        if has_tour_video_count {
+            continue;
+        }
         let download_url = href
             .as_deref()
             .filter(|h| h.ends_with(".zip") || h.ends_with(".rlv") || h.ends_with(".mp4"))
@@ -882,7 +1267,7 @@ pub fn parse_vangestel_html(html: &str) -> Vec<CatalogEntry> {
             } else if (low.contains("hm") || low.ends_with(" m") || low.contains("d+"))
                 && elevation_gain_m == 0.0
             {
-                if let Some(m) = parse_first_number(&text) {
+                if let Some(m) = parse_elevation_meters(&text) {
                     elevation_gain_m = m;
                 }
             } else if low.contains("gb") || low.contains("mb") || low.contains("go") {
@@ -919,10 +1304,11 @@ pub fn parse_vangestel_html(html: &str) -> Vec<CatalogEntry> {
             Difficulty::Plat
         };
 
+        let region = infer_region_for_title(&name, &country);
         entries.push(CatalogEntry {
             id: format!("vg-{}", slugify(&name)),
             name,
-            region: country.clone(),
+            region,
             country,
             distance_m,
             elevation_gain_m,
@@ -936,7 +1322,111 @@ pub fn parse_vangestel_html(html: &str) -> Vec<CatalogEntry> {
         });
     }
 
+    sort_vangestel_entries(&mut entries);
+
     entries
+}
+
+fn parse_incyclist_streaming_targets(
+    items: Vec<IncyclistListRoute>,
+    base_api_url: &str,
+    id_prefix: &str,
+) -> Vec<StreamingRouteTarget> {
+    let mut targets = Vec::new();
+    for item in items {
+        let video_url = item
+            .video
+            .as_ref()
+            .and_then(|v| v.url.as_deref())
+            .filter(|u| is_playable_mp4_url(u))
+            .map(ToString::to_string);
+        if video_url.is_none() {
+            continue;
+        }
+        if item
+            .video
+            .as_ref()
+            .and_then(|v| v.format.as_deref())
+            .is_some_and(|fmt| fmt.eq_ignore_ascii_case("mov"))
+        {
+            continue;
+        }
+        let id = format!("{id_prefix}-{}", item.id);
+        let title = normalize_incyclist_title(&item.title);
+        let country = map_country_code(item.country.as_deref(), &item.title);
+        let preview_url = item
+            .preview_url
+            .filter(|u| u.starts_with("http"))
+            .or_else(|| known_preview_url_for_id(&id).map(ToString::to_string));
+
+        targets.push(StreamingRouteTarget {
+            id,
+            detail_url: format!("{}/{}", base_api_url.trim_end_matches('/'), item.id),
+            title,
+            country,
+            video_url,
+            preview_url,
+        });
+    }
+    targets
+}
+
+async fn fetch_incyclist_targets_for_source(
+    client: &reqwest::Client,
+    base_api_url: &str,
+    id_prefix: &str,
+) -> Vec<StreamingRouteTarget> {
+    let url = format!("{base_api_url}?type=video");
+    let Ok(resp) = client.get(&url).send().await else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(items) = resp.json::<Vec<IncyclistListRoute>>().await else {
+        return Vec::new();
+    };
+    parse_incyclist_streaming_targets(items, base_api_url, id_prefix)
+}
+
+fn builtin_targets_for_prefix(id_prefix: &str) -> Vec<StreamingRouteTarget> {
+    BUILTIN_STREAMING_SPECS
+        .iter()
+        .filter(|spec| spec.id_prefix == id_prefix)
+        .map(|spec| StreamingRouteTarget {
+            id: format!("{}-{}", spec.id_prefix, spec.remote_id),
+            detail_url: format!("{}/{}", spec.base_api_url, spec.remote_id),
+            title: spec.name.to_string(),
+            country: spec.country.to_string(),
+            video_url: Some(spec.video_url.to_string()),
+            preview_url: Some(spec.preview_url.to_string()),
+        })
+        .collect()
+}
+
+pub(crate) async fn fetch_playable_streaming_targets(
+    client: &reqwest::Client,
+) -> Vec<StreamingRouteTarget> {
+    let (mut incyclist, mut meisterlampe) = tokio::join!(
+        fetch_incyclist_targets_for_source(client, INCYCLIST_PUBLIC_API, "incyclist"),
+        fetch_incyclist_targets_for_source(client, MEISTERLAMPE_API, "meisterlampe"),
+    );
+
+    if incyclist.is_empty() {
+        incyclist = builtin_targets_for_prefix("incyclist");
+    }
+    if meisterlampe.is_empty() {
+        meisterlampe = builtin_targets_for_prefix("meisterlampe");
+    }
+
+    let mut seen = HashSet::new();
+    let mut combined = Vec::with_capacity(incyclist.len() + meisterlampe.len());
+    for target in incyclist.into_iter().chain(meisterlampe) {
+        if seen.insert(target.id.clone()) {
+            combined.push(target);
+        }
+    }
+    combined
 }
 
 async fn fetch_incyclist_entries(
@@ -1052,23 +1542,34 @@ pub async fn fetch_catalog(
         fetch_vangestel_entries(&client),
     );
 
+    let mut streaming_entries = Vec::new();
+    let incyclist_empty = incyclist_entries.is_empty();
+    let meisterlampe_empty = meisterlampe_entries.is_empty();
+
     for entry in incyclist_entries {
         if seen.insert(entry.id.clone()) {
-            entries.push(entry);
+            streaming_entries.push(entry);
         }
     }
 
     for entry in meisterlampe_entries {
         if seen.insert(entry.id.clone()) {
-            entries.push(entry);
+            streaming_entries.push(entry);
         }
     }
 
-    for entry in curated_catalog_entries() {
-        if seen.insert(entry.id.clone()) {
-            entries.push(entry);
+    if incyclist_empty || meisterlampe_empty {
+        for entry in curated_catalog_entries() {
+            let matches_missing = (incyclist_empty && entry.id.starts_with("incyclist-"))
+                || (meisterlampe_empty && entry.id.starts_with("meisterlampe-"));
+            if matches_missing && seen.insert(entry.id.clone()) {
+                streaming_entries.push(entry);
+            }
         }
     }
+
+    sort_streaming_entries(&mut streaming_entries);
+    entries.extend(streaming_entries);
 
     for entry in vangestel_entries {
         if seen.insert(entry.id.clone()) {
@@ -1084,43 +1585,41 @@ pub async fn fetch_catalog(
         .collect();
 
     for entry in &mut entries {
-        let mapped_id = preset_route_id(&entry.id);
         let slug_id = slugify(&entry.id);
-        entry.installed = installed_ids.contains(&entry.id)
-            || installed_ids.contains(mapped_id)
-            || installed_ids.contains(&slug_id);
+        entry.installed = installed_ids.contains(&entry.id) || installed_ids.contains(&slug_id);
     }
 
     entries
 }
 
-fn preset_route_id(catalog_id: &str) -> &str {
-    match catalog_id {
-        "preset-alpe-dhuez" => "alpe-dhuez-21-virages",
-        "preset-corniche-dor" => "corniche-dor-esterel",
-        "preset-col-du-galibier" => "col-du-galibier-lautaret",
-        "preset-mont-ventoux" => "mont-ventoux-bedoin",
-        "preset-gorges-du-verdon" => "gorges-du-verdon-cretes",
-        other => other,
+async fn download_thumbnail_image(
+    client: &reqwest::Client,
+    thumb_url: &str,
+    dir: &std::path::Path,
+) -> Option<String> {
+    let resp = client.get(thumb_url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
     }
-}
-
-fn build_preset_manifest(entry: &CatalogEntry) -> RouteManifest {
-    match entry.id.as_str() {
-        "preset-alpe-dhuez" => build_alpe_dhuez_manifest(),
-        "preset-corniche-dor" => build_corniche_dor_manifest(),
-        "preset-col-du-galibier" => build_galibier_manifest(),
-        "preset-mont-ventoux" => build_ventoux_manifest(),
-        "preset-gorges-du-verdon" => build_gorges_verdon_manifest(),
-        _ => {
-            let mut m = build_galibier_manifest();
-            m.id = slugify(&entry.id);
-            m.name = entry.name.clone();
-            m.region = entry.region.clone();
-            m.country = entry.country.clone();
-            m
-        }
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.is_empty() {
+        return None;
     }
+    let path_lower = thumb_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let ext = if path_lower.ends_with(".png") {
+        "png"
+    } else if path_lower.ends_with(".webp") {
+        "webp"
+    } else {
+        "jpg"
+    };
+    let filename = format!("thumb.{ext}");
+    fs::write(dir.join(&filename), &bytes).ok()?;
+    Some(filename)
 }
 
 async fn resolve_vangestel_zip_and_thumb(
@@ -1344,6 +1843,22 @@ where
         let stats = compute_grades_and_gain(&mut points);
         let distance_m = points.last().map(|p| p.dist_m).unwrap_or(entry.distance_m);
 
+        if video_file.is_some() && !points.iter().any(|p| p.video_sec.is_some()) {
+            let est_duration = (distance_m / 6.5).max(60.0);
+            assign_slope_weighted_video_times(&mut points, est_duration);
+        }
+
+        if thumbnail_file.is_none() {
+            if let Some(ref thumb_url) = scraped_thumb_url {
+                let thumb_client = reqwest::Client::builder()
+                    .user_agent("Veloway/0.1 (indoor cycling simulator)")
+                    .timeout(Duration::from_secs(10))
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new());
+                thumbnail_file = download_thumbnail_image(&thumb_client, thumb_url, &dir).await;
+            }
+        }
+
         let final_thumb_file = thumbnail_file.unwrap_or_else(|| "thumb.svg".to_string());
         let manifest = RouteManifest {
             id: route_id.clone(),
@@ -1382,56 +1897,17 @@ where
         return Ok(manifest);
     }
 
+    let msg = format!(
+        "Aucune source vidéo téléchargeable disponible pour {}",
+        entry.name
+    );
     on_progress(DownloadProgress {
         catalog_id: entry.id.clone(),
-        status: DownloadStatus::Downloading,
-        progress_pct: 25.0,
-        message: format!("Préparation de la route réelle pour {}…", entry.name),
+        status: DownloadStatus::Error,
+        progress_pct: 0.0,
+        message: msg.clone(),
     });
-
-    let base_manifest = build_preset_manifest(entry);
-    let mut manifest = if let Some(waypoints) = preset_waypoints(&base_manifest.id) {
-        build_snapped_manifest(
-            &base_manifest.id,
-            &base_manifest.name,
-            &base_manifest.region,
-            &base_manifest.country,
-            waypoints,
-        )
-        .await
-    } else {
-        base_manifest
-    };
-    let dir = library.route_dir(&manifest.id);
-    fs::create_dir_all(&dir)?;
-
-    on_progress(DownloadProgress {
-        catalog_id: entry.id.clone(),
-        status: DownloadStatus::Extracting,
-        progress_pct: 65.0,
-        message: "Résolution des panoramas Panoramax…".to_string(),
-    });
-
-    let panoramax = PanoramaxClient::new();
-    let _ = tokio::time::timeout(
-        Duration::from_secs(8),
-        panoramax.populate_window(&mut manifest.points, 0.0, 2000.0, 60.0),
-    )
-    .await;
-    manifest.thumbnail_url = manifest.points.iter().find_map(|p| p.pano_url.clone());
-
-    let svg = generate_route_thumbnail_svg(&manifest);
-    fs::write(dir.join("thumb.svg"), svg)?;
-    library.save_manifest(&manifest)?;
-
-    on_progress(DownloadProgress {
-        catalog_id: entry.id.clone(),
-        status: DownloadStatus::Ready,
-        progress_pct: 100.0,
-        message: "Parcours installé".to_string(),
-    });
-
-    Ok(manifest)
+    Err(VelowayError::InvalidRoute(msg))
 }
 
 #[cfg(test)]
@@ -1595,9 +2071,129 @@ mod tests {
     }
 
     #[test]
-    fn curated_catalog_has_french_presets() {
+    fn normalizes_all_streaming_titles_and_regions() {
+        let cases = [
+            (
+                "Menglonnais",
+                "France",
+                "Le Petit Menglonnais — Vercors",
+                "Drôme · Vercors",
+            ),
+            (
+                "Landes de Gascogne",
+                "France",
+                "Landes de Gascogne",
+                "Landes · Nouvelle-Aquitaine",
+            ),
+            (
+                "LaonParis",
+                "France",
+                "Laon – Paris",
+                "Aisne · Île-de-France",
+            ),
+            (
+                "Lago del Sambuco",
+                "Suisse",
+                "Lago del Sambuco — Alpes Suisses",
+                "Tessin · Alpes",
+            ),
+            ("DE_Arnbach", "Allemagne", "Arnbach — Bavière", "Bavière"),
+            (
+                "GR_Polygyros",
+                "Grèce",
+                "Polygyros — Chalcidique",
+                "Chalcidique",
+            ),
+            (
+                "DeMeinweg",
+                "Allemagne",
+                "Parc national De Meinweg",
+                "Rhénanie",
+            ),
+            (
+                "AublainHarcig",
+                "Belgique",
+                "Aublain – Harcig — Ardennes",
+                "Ardennes",
+            ),
+            (
+                "Alblasserward",
+                "Pays-Bas",
+                "Alblasserwaard — Pays-Bas",
+                "Hollande-Méridionale",
+            ),
+            (
+                "RLV Road Bike Tour: Hannover–Deister | Nienstedter Pass Autumn Ride",
+                "Allemagne",
+                "Nienstedter Pass — Deister",
+                "Basse-Saxe · Deister",
+            ),
+            (
+                "RLV Gravel: Hemmingen Bürgerholz, Ronnenberger Holz",
+                "Allemagne",
+                "Forêts de Hemmingen",
+                "Basse-Saxe · Deister",
+            ),
+            (
+                "RLV Gravel: Benther Berg",
+                "Allemagne",
+                "Colline du Benther Berg",
+                "Basse-Saxe · Deister",
+            ),
+            (
+                "RLV Indoor Cycling: Wilkenburg → Hiddestorf/Ohlendorf → Lüdersen → Bennigsen → Retour",
+                "Allemagne",
+                "Boucle de Wilkenburg – Bennigsen",
+                "Basse-Saxe · Deister",
+            ),
+        ];
+
+        for (raw, country, expected_title, expected_region) in cases {
+            let title = normalize_incyclist_title(raw);
+            assert_eq!(title, expected_title);
+            let region = infer_region_for_title(&title, country);
+            assert_eq!(region, expected_region);
+        }
+    }
+
+    #[test]
+    fn vangestel_parser_skips_tour_rows_and_parses_thousands_elevation_with_france_first() {
+        let html = r#"
+        <table>
+          <tr>
+            <td><a href="/indoor/videos/germany/wetterhoehe-katzenbach/">Wetterh&ouml;he - Katzenbach</a></td>
+            <td></td><td>34.3 km</td><td>580 m</td><td>Germany</td><td>3.97 GB</td><td>AV1</td>
+          </tr>
+          <tr>
+            <td><a href="/indoor/videos/france/col-de-pennes/">Col de Pennes - Climb it twice!</a></td>
+            <td></td><td>46.2 km</td><td>1.177 m</td><td>France</td><td>11.21 GB</td><td>H264</td>
+          </tr>
+          <tr>
+            <td><a href="/indoor/tours/source-de-la-drome/">Source de la Dr&ocirc;me</a></td>
+            <td>3 videos</td><td>70.3 km</td><td>1.553 m</td><td>France</td>
+          </tr>
+        </table>
+        "#;
+
+        let parsed = parse_vangestel_html(html);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].country, "France");
+        assert_eq!(parsed[0].region, "Drôme · Vercors");
+        assert!((parsed[0].elevation_gain_m - 1_177.0).abs() < 1e-3);
+        assert_eq!(parsed[1].country, "Allemagne");
+        assert_eq!(parsed[1].region, "Hesse");
+    }
+
+    #[test]
+    fn curated_catalog_lists_only_real_streaming_video_routes() {
         let entries = curated_catalog_entries();
-        assert!(entries.iter().any(|e| e.id == "preset-mont-ventoux"));
-        assert!(entries.iter().any(|e| e.id == "preset-alpe-dhuez"));
+        assert_eq!(entries.len(), 13);
+        assert!(entries.iter().all(|e| !e.id.starts_with("preset-")));
+        assert!(entries.iter().all(|e| e.codec == "H.264 Streaming"));
+        assert!(entries.iter().all(|e| e.download_url.is_some()));
+        assert_eq!(entries[0].name, "Le Petit Menglonnais — Vercors");
+        assert_eq!(entries[1].name, "Landes de Gascogne");
+        assert_eq!(entries[2].name, "Laon – Paris");
+        assert_eq!(entries[3].name, "Lago del Sambuco — Alpes Suisses");
     }
 }

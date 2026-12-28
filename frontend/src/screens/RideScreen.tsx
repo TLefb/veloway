@@ -7,6 +7,7 @@ import {
   PauseIcon,
   PlayIcon,
 } from "../components/Icons";
+import { RouteMinimap } from "../components/RouteMinimap";
 import { SimulatorBar } from "../components/SimulatorBar";
 import { StreetViewStage } from "../components/StreetViewStage";
 import { VideoStage } from "../components/VideoStage";
@@ -163,7 +164,7 @@ export function RideScreen({
           nextPanoUrls={telemetry.nextPanoUrls}
           routeName={route.name}
           region={route.region}
-          speedKmh={telemetry.speedKmh}
+          distanceM={telemetry.distanceM}
           gradePct={telemetry.gradePct}
           altitudeM={telemetry.altitudeM}
           bearingDeg={telemetry.bearingDeg}
@@ -381,6 +382,17 @@ export function RideScreen({
             </div>
           </div>
         </div>
+      )}
+
+      {!isPaused && (
+        <RouteMinimap
+          points={route.points}
+          riderLat={telemetry.lat}
+          riderLon={telemetry.lon}
+          bearingDeg={telemetry.bearingDeg}
+          distanceM={telemetry.distanceM}
+          ghostDistanceM={telemetry.ghostDistanceM}
+        />
       )}
 
       {sensors.simulatorActive && (

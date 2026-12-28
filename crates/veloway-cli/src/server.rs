@@ -134,10 +134,22 @@ fn build_route_detail(
     library.build_detail(manifest, favorites, history, Some("/media"))
 }
 
-fn has_pano_in_window(points: &[RoutePoint], start_dist_m: f64, end_dist_m: f64) -> bool {
-    points
-        .iter()
-        .any(|p| p.dist_m >= start_dist_m && p.dist_m <= end_dist_m && p.pano_url.is_some())
+fn needs_initial_panoramas(points: &[RoutePoint], start_dist_m: f64, end_dist_m: f64) -> bool {
+    let mut total = 0usize;
+    let mut populated = 0usize;
+    for p in points {
+        if p.dist_m < start_dist_m || p.dist_m > end_dist_m {
+            continue;
+        }
+        total += 1;
+        if p.pano_url.is_some() {
+            populated += 1;
+        }
+    }
+    if total == 0 {
+        return false;
+    }
+    populated == 0 || (total >= 20 && populated * 4 < total)
 }
 
 fn window_needs_panoramas(
@@ -146,6 +158,11 @@ fn window_needs_panoramas(
     end_dist_m: f64,
     step_m: f64,
 ) -> bool {
+    if step_m <= 15.0 {
+        return points
+            .iter()
+            .any(|p| p.dist_m >= start_dist_m && p.dist_m <= end_dist_m && p.pano_url.is_none());
+    }
     let spacing = step_m.max(20.0);
     let mut last_covered_dist: Option<f64> = None;
     for p in points {
@@ -351,14 +368,14 @@ fn spawn_panoramax_lookahead(state: SharedState) -> JoinHandle<()> {
                 _ => dist_m,
             };
 
-            if !window_needs_panoramas(&points, fetch_start, window_end, 60.0) {
+            if !window_needs_panoramas(&points, fetch_start, window_end, 10.0) {
                 attempted_up_to = Some((route_id, window_end));
                 continue;
             }
 
             if let Ok(updates) = tokio::time::timeout(
                 Duration::from_secs(12),
-                panoramax.populate_window(&mut points, fetch_start, window_end, 60.0),
+                panoramax.populate_window(&mut points, fetch_start, window_end, 10.0),
             )
             .await
             {
@@ -577,11 +594,11 @@ async fn start_ride(
 
     if !state.offline_seed {
         if let Some((active_id, VisualMode::StreetView, _, mut points)) = context {
-            if !has_pano_in_window(&points, 0.0, 900.0) {
+            if needs_initial_panoramas(&points, 0.0, 1200.0) {
                 let panoramax = PanoramaxClient::new();
                 if let Ok(updates) = tokio::time::timeout(
                     Duration::from_secs(4),
-                    panoramax.populate_window(&mut points, 0.0, 900.0, 60.0),
+                    panoramax.populate_window(&mut points, 0.0, 1200.0, 10.0),
                 )
                 .await
                 {
