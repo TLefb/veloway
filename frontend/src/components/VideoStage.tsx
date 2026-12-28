@@ -477,7 +477,7 @@ function YouTubeVideoStage({
           drift = clampedTarget - currentTime;
           if (
             hasStartedPlayingRef.current &&
-            Math.abs(drift) > 15.0 &&
+            drift > 15.0 &&
             now - lastSeekAtRef.current > 8000
           ) {
             player.seekTo(clampedTarget, true);
@@ -494,8 +494,8 @@ function YouTubeVideoStage({
       Number.isFinite(videoPlaybackRate) && videoPlaybackRate > 0
         ? videoPlaybackRate
         : 1;
-    const driftCorrection = Math.max(0.7, Math.min(1.4, 1 + 0.12 * drift));
-    const minRate = speedKmh >= 4.0 ? 0.75 : 0.25;
+    const driftCorrection = Math.max(0.5, Math.min(1.5, 1 + 0.08 * drift));
+    const minRate = 0.25;
     const targetRate = Math.min(
       2,
       Math.max(minRate, rawRate * driftCorrection)
@@ -505,8 +505,8 @@ function YouTubeVideoStage({
 
     if (
       bestRate !== activeRate &&
-      Math.abs(targetRate - activeRate) > 0.22 &&
-      now - lastRateChangeAtRef.current > 3000
+      Math.abs(targetRate - activeRate) >= 0.14 &&
+      now - lastRateChangeAtRef.current > 1200
     ) {
       try {
         player.setPlaybackRate(bestRate);
@@ -659,7 +659,7 @@ function Html5VideoStage({
       const clampedTarget = Math.max(0, Math.min(videoTargetSec, duration));
       drift = clampedTarget - video.currentTime;
       if (
-        Math.abs(drift) > 8.0 &&
+        drift > 10.0 &&
         !video.seeking &&
         now - lastSeekAtRef.current > 6000
       ) {
@@ -684,15 +684,15 @@ function Html5VideoStage({
       Number.isFinite(videoPlaybackRate) && videoPlaybackRate > 0
         ? videoPlaybackRate
         : 1;
-    const driftCorrection = Math.max(0.78, Math.min(1.3, 1 + 0.16 * drift));
-    const targetRate = Math.min(2.0, Math.max(0.6, rawRate * driftCorrection));
+    const driftCorrection = Math.max(0.55, Math.min(1.45, 1 + 0.12 * drift));
+    const targetRate = Math.min(2.2, Math.max(0.25, rawRate * driftCorrection));
     smoothedRateRef.current =
-      smoothedRateRef.current * 0.76 + targetRate * 0.24;
-    const finalRate = Math.min(2.0, Math.max(0.6, smoothedRateRef.current));
+      smoothedRateRef.current * 0.65 + targetRate * 0.35;
+    const finalRate = Math.min(2.2, Math.max(0.25, smoothedRateRef.current));
 
     if (
-      Math.abs(video.playbackRate - finalRate) > 0.04 &&
-      now - lastRateUpdateAtRef.current >= 400
+      Math.abs(video.playbackRate - finalRate) > 0.03 &&
+      now - lastRateUpdateAtRef.current >= 250
     ) {
       video.playbackRate = finalRate;
       lastRateUpdateAtRef.current = now;
