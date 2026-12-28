@@ -24,7 +24,7 @@ fn build_manifest_from_waypoints(
     let mut points = resample_track(&raw, 20.0);
     let alts: Vec<f64> = points.iter().map(|p| p.alt_m).collect();
     let smoothed = smooth_elevation_savgol(&alts);
-    for (p, alt) in points.iter_mut().zip(smoothed.into_iter()) {
+    for (p, alt) in points.iter_mut().zip(smoothed) {
         p.alt_m = alt;
     }
     let stats = compute_grades_and_gain(&mut points);

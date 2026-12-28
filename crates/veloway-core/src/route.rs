@@ -256,7 +256,7 @@ pub fn parse_gpx(xml: &str) -> Result<Vec<RoutePoint>> {
     let mut resampled = resample_track(&raw_points, RESAMPLE_STEP_M);
     let altitudes: Vec<f64> = resampled.iter().map(|p| p.alt_m).collect();
     let smoothed = smooth_elevation_savgol(&altitudes);
-    for (pt, alt) in resampled.iter_mut().zip(smoothed.into_iter()) {
+    for (pt, alt) in resampled.iter_mut().zip(smoothed) {
         pt.alt_m = alt;
     }
     compute_grades_and_gain(&mut resampled);

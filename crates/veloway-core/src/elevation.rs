@@ -365,7 +365,7 @@ pub fn assign_slope_weighted_video_times(points: &mut [RoutePoint], total_video_
     let total_modeled = modeled.last().copied().unwrap_or(1.0).max(1e-6);
     let scale = total_video_sec / total_modeled;
 
-    for (pt, t) in points.iter_mut().zip(modeled.into_iter()) {
+    for (pt, t) in points.iter_mut().zip(modeled) {
         pt.video_sec = Some(t * scale);
     }
 }
