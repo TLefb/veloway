@@ -623,8 +623,8 @@ mod tests {
         valid_panos.visual_mode = VisualMode::StreetView;
         valid_panos.video_file = None;
         valid_panos.video_url = None;
-        for i in 0..12 {
-            valid_panos.points[i].pano_url = Some(format!("https://panoramax.ign.fr/p{i}.jpg"));
+        for (i, point) in valid_panos.points.iter_mut().enumerate().take(12) {
+            point.pano_url = Some(format!("https://panoramax.ign.fr/p{i}.jpg"));
         }
         library
             .save_manifest(&valid_panos)
