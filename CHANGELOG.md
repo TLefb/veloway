@@ -3,6 +3,14 @@
 Toutes les évolutions notables de **Veloway** sont documentées dans ce fichier.
 Ce projet suit la gestion de version sémantique ([SemVer](https://semver.org/lang/fr/)).
 
+## [1.0.5] - 2026-12-29
+
+### Synchronisation vidéo sans retour arrière, stabilité FTMS & roue libre affinée
+- **Fin des retours en arrière vidéo (YouTube & MP4)** : suppression totale des sauts `seekTo` vers l'arrière ; si la vidéo prend un peu d'avance, la vitesse de lecture ralentit doucement au lieu de rembobiner.
+- **Vitesse vidéo fidèle à l'allure** : suppression du plancher artificiel `0,75×` sur YouTube (`0,25×` → `2,0×` réactif sur 1,2 s) et abaissement du plancher MP4 à `0,25×` (`0,25×` → `2,2×` continu, mise à jour toutes les 250 ms).
+- **Déduplication des commandes FTMS** : envoi de la pente/puissance uniquement sur variation `≥ 0,2 %` ou keepalive `8 s`, divisant par ~8 le trafic GATT sur le dongle Bluetooth USB.
+- **Grâce de roue libre en descente ajustée à `4 s`** (contre `10 s`) pour un freinage et une pause plus naturels dès qu'on s'arrête de pédaler.
+
 ## [1.0.4] - 2026-12-29
 
 ### Correctif connexion WinRT `btleplug` sur Tacx Flux 2 (Windows)
