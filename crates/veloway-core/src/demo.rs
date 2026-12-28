@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::time::Duration;
 
@@ -8,10 +9,13 @@ use crate::elevation::{
     compute_grades_and_gain, resample_track, smooth_elevation_savgol, RawTrackPoint,
 };
 use crate::route::{fetch_osrm_road_track, PanoramaxClient, RouteLibrary, RouteManifest};
-use crate::types::VisualMode;
+use crate::types::{RoutePoint, VisualMode};
 use crate::Result;
 
 const MIN_REAL_VIDEO_BYTES: u64 = 15_000_000;
+const STREETVIEW_RESAMPLE_STEP_M: f64 = 10.0;
+const MIN_STARTER_DISTINCT_PANOS_1500M: usize = 25;
+const MIN_LEGACY_VG_DISTINCT_PANOS: usize = 10;
 
 pub(crate) const ALPE_WAYPOINTS: [(f64, f64, f64); 25] = [
     (45.0558, 6.0308, 720.0),
@@ -137,7 +141,7 @@ fn build_manifest_from_raw(
     country: &str,
     raw: &[RawTrackPoint],
 ) -> RouteManifest {
-    let mut points = resample_track(raw, 20.0);
+    let mut points = resample_track(raw, STREETVIEW_RESAMPLE_STEP_M);
     let alts: Vec<f64> = points.iter().map(|p| p.alt_m).collect();
     let smoothed = smooth_elevation_savgol(&alts);
     for (p, alt) in points.iter_mut().zip(smoothed) {
@@ -352,6 +356,56 @@ fn has_real_video_route(library: &RouteLibrary, manifests: &[RouteManifest]) -> 
     })
 }
 
+fn count_distinct_panos(points: &[RoutePoint], max_dist_m: Option<f64>) -> usize {
+    let mut urls = HashSet::new();
+    for p in points {
+        if let Some(limit) = max_dist_m {
+            if p.dist_m > limit {
+                continue;
+            }
+        }
+        if let Some(ref url) = p.pano_url {
+            urls.insert(url.as_str());
+        }
+    }
+    urls.len()
+}
+
+fn cleanup_broken_legacy_vg_routes(library: &RouteLibrary) -> Result<()> {
+    let routes_dir = library.routes_dir();
+    if !routes_dir.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(routes_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !dir_name.starts_with("vg-") {
+            continue;
+        }
+        let manifest_path = path.join("route.json");
+        let Ok(content) = fs::read_to_string(&manifest_path) else {
+            continue;
+        };
+        let Ok(manifest) = serde_json::from_str::<RouteManifest>(&content) else {
+            continue;
+        };
+        let is_broken_legacy = manifest.visual_mode == VisualMode::StreetView
+            && manifest.video_file.is_none()
+            && manifest.video_url.is_none()
+            && count_distinct_panos(&manifest.points, None) < MIN_LEGACY_VG_DISTINCT_PANOS;
+        if is_broken_legacy {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+    Ok(())
+}
+
 async fn ensure_panoramax_climb(
     library: &RouteLibrary,
     panoramax: &PanoramaxClient,
@@ -361,20 +415,25 @@ async fn ensure_panoramax_climb(
     country: &str,
     waypoints: &[(f64, f64, f64)],
 ) -> Result<()> {
-    let needs_upgrade = match library.load_manifest(id) {
-        Ok(existing) => !existing.points.iter().any(|p| p.pano_url.is_some()),
-        Err(_) => true,
-    };
-    if !needs_upgrade {
+    let existing = library.load_manifest(id).ok();
+    let old_pano_count = existing
+        .as_ref()
+        .map(|m| count_distinct_panos(&m.points, Some(1500.0)))
+        .unwrap_or(0);
+    if existing.is_some() && old_pano_count >= MIN_STARTER_DISTINCT_PANOS_1500M {
         return Ok(());
     }
 
     let mut manifest = build_snapped_manifest(id, name, region, country, waypoints).await;
     let _ = tokio::time::timeout(
-        Duration::from_secs(10),
-        panoramax.populate_window(&mut manifest.points, 0.0, 1500.0, 60.0),
+        Duration::from_secs(12),
+        panoramax.populate_window(&mut manifest.points, 0.0, 2000.0, 10.0),
     )
     .await;
+    let new_pano_count = count_distinct_panos(&manifest.points, Some(1500.0));
+    if existing.is_some() && new_pano_count == 0 && old_pano_count > 0 {
+        return Ok(());
+    }
     manifest.thumbnail_url = manifest.points.iter().find_map(|p| p.pano_url.clone());
 
     let dir = library.route_dir(&manifest.id);
@@ -388,6 +447,7 @@ async fn ensure_panoramax_climb(
 
 pub async fn ensure_starter_routes(library: &RouteLibrary) -> Result<Vec<RouteManifest>> {
     migrate_synthetic_alpe_video(library)?;
+    cleanup_broken_legacy_vg_routes(library)?;
 
     let existing = library.list_manifests()?;
     if !has_real_video_route(library, &existing) {
@@ -438,7 +498,7 @@ pub async fn ensure_starter_routes(library: &RouteLibrary) -> Result<Vec<RouteMa
     }
 
     let panoramax = PanoramaxClient::new();
-    let (alpe_res, galibier_res) = tokio::join!(
+    let (alpe_res, galibier_res, corniche_res) = tokio::join!(
         ensure_panoramax_climb(
             library,
             &panoramax,
@@ -457,9 +517,19 @@ pub async fn ensure_starter_routes(library: &RouteLibrary) -> Result<Vec<RouteMa
             "France",
             &GALIBIER_WAYPOINTS,
         ),
+        ensure_panoramax_climb(
+            library,
+            &panoramax,
+            "corniche-dor-esterel",
+            "Corniche d'Or — Massif de l'Estérel",
+            "Var · Côte d'Azur",
+            "France",
+            &CORNICHE_WAYPOINTS,
+        ),
     );
     alpe_res?;
     galibier_res?;
+    corniche_res?;
 
     library.list_manifests()
 }
@@ -525,5 +595,45 @@ mod tests {
         assert_eq!(migrated.visual_mode, VisualMode::StreetView);
         assert!(migrated.video_file.is_none());
         assert!(migrated.points[0].video_sec.is_none());
+    }
+
+    #[test]
+    fn cleans_broken_legacy_vg_routes_and_preserves_valid_ones() {
+        let dir = tempdir().expect("tempdir");
+        let library = RouteLibrary::new(dir.path().join("routes"));
+
+        let mut broken = build_galibier_manifest();
+        broken.id = "vg-broken-legacy".to_string();
+        broken.visual_mode = VisualMode::StreetView;
+        broken.video_file = None;
+        broken.video_url = None;
+        broken.points[0].pano_url = Some("https://panoramax.ign.fr/p0.jpg".to_string());
+        library.save_manifest(&broken).expect("save broken");
+
+        let mut valid_video = build_galibier_manifest();
+        valid_video.id = "vg-valid-video".to_string();
+        valid_video.visual_mode = VisualMode::Video;
+        valid_video.video_file = Some("video.mp4".to_string());
+        library
+            .save_manifest(&valid_video)
+            .expect("save valid video");
+
+        let mut valid_panos = build_galibier_manifest();
+        valid_panos.id = "vg-valid-panos".to_string();
+        valid_panos.visual_mode = VisualMode::StreetView;
+        valid_panos.video_file = None;
+        valid_panos.video_url = None;
+        for i in 0..12 {
+            valid_panos.points[i].pano_url = Some(format!("https://panoramax.ign.fr/p{i}.jpg"));
+        }
+        library
+            .save_manifest(&valid_panos)
+            .expect("save valid panos");
+
+        cleanup_broken_legacy_vg_routes(&library).expect("cleanup");
+
+        assert!(!library.route_dir("vg-broken-legacy").exists());
+        assert!(library.route_dir("vg-valid-video").exists());
+        assert!(library.route_dir("vg-valid-panos").exists());
     }
 }

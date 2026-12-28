@@ -1415,7 +1415,7 @@ where
     let panoramax = PanoramaxClient::new();
     let _ = tokio::time::timeout(
         Duration::from_secs(8),
-        panoramax.populate_window(&mut manifest.points, 0.0, 2000.0, 60.0),
+        panoramax.populate_window(&mut manifest.points, 0.0, 2000.0, 10.0),
     )
     .await;
     manifest.thumbnail_url = manifest.points.iter().find_map(|p| p.pano_url.clone());
