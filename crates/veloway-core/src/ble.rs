@@ -50,7 +50,17 @@ const BLE_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(8);
 #[cfg(feature = "ble")]
 const BLE_SCAN_LOG_INTERVAL: Duration = Duration::from_secs(10);
 #[cfg(any(feature = "ble", test))]
-const TRAINER_CONNECT_FAIL_REFRESH_THRESHOLD: u8 = 2;
+const TRAINER_CONNECT_FAIL_REFRESH_THRESHOLD: u8 = 4;
+#[cfg(feature = "ble")]
+const TRAINER_CONNECT_ATTEMPTS: usize = 3;
+#[cfg(feature = "ble")]
+const HR_CONNECT_ATTEMPTS: usize = 2;
+#[cfg(feature = "ble")]
+const BLE_POST_SCAN_SETTLE: Duration = Duration::from_millis(400);
+#[cfg(feature = "ble")]
+const BLE_INTER_DEVICE_DELAY: Duration = Duration::from_millis(500);
+#[cfg(feature = "ble")]
+const BLE_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(500);
 #[cfg(any(feature = "ble", test))]
 const FTMS_REACQUIRE_BACKOFF: Duration = Duration::from_secs(15);
 #[cfg(any(feature = "ble", test))]
@@ -1339,7 +1349,7 @@ impl BtleplugBackend {
         for adapter in &active_adapters {
             let _ = adapter.stop_scan().await;
         }
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        tokio::time::sleep(BLE_POST_SCAN_SETTLE).await;
 
         let mut peripherals = Vec::new();
         let mut read_any_adapter = false;
@@ -1363,6 +1373,8 @@ impl BtleplugBackend {
         let total_peripherals = peripherals.len();
         let mut priority_discovered: Vec<String> = Vec::new();
         let mut other_discovered: Vec<String> = Vec::new();
+        let mut trainer_candidates: Vec<(Peripheral, String)> = Vec::new();
+        let mut hr_candidates: Vec<(Peripheral, String)> = Vec::new();
         let mut trainer_id: Option<PeripheralId> = trainer.as_ref().map(|c| c.peripheral.id());
         let mut last_trainer_connect_err: Option<String> = None;
         let mut last_hr_connect_err: Option<String> = None;
@@ -1396,12 +1408,24 @@ impl BtleplugBackend {
                 }
             }
 
-            if trainer.is_none() && trainer_match {
+            if trainer_match {
+                trainer_candidates.push((peripheral.clone(), name.clone()));
+            }
+            if hr_match {
+                hr_candidates.push((peripheral, name));
+            }
+        }
+
+        let mut attempted_trainer_connect = false;
+        if trainer.is_none() {
+            for (peripheral, name) in trainer_candidates {
+                attempted_trainer_connect = true;
                 match self.connect_trainer(&peripheral, &name).await {
                     Ok(connected_trainer) => {
                         trainer_id = Some(peripheral.id());
                         *trainer = Some(connected_trainer);
                         *trainer_connect_failures = 0;
+                        break;
                     }
                     Err(err) => {
                         *trainer_connect_failures = trainer_connect_failures.saturating_add(1);
@@ -1412,13 +1436,22 @@ impl BtleplugBackend {
                     }
                 }
             }
+        }
 
-            let is_connected_trainer = trainer_id.as_ref().is_some_and(|id| *id == peripheral.id());
-
-            if hr_strap.is_none() && hr_match && !is_connected_trainer {
+        if hr_strap.is_none() && !hr_candidates.is_empty() {
+            if attempted_trainer_connect {
+                tokio::time::sleep(BLE_INTER_DEVICE_DELAY).await;
+            }
+            for (peripheral, name) in hr_candidates {
+                let is_connected_trainer =
+                    trainer_id.as_ref().is_some_and(|id| *id == peripheral.id());
+                if is_connected_trainer {
+                    continue;
+                }
                 match self.connect_hr(&peripheral, &name).await {
                     Ok(connected_hr) => {
                         *hr_strap = Some(connected_hr);
+                        break;
                     }
                     Err(err) => {
                         self.hub
@@ -1498,18 +1531,39 @@ impl BtleplugBackend {
             "BLE CONNECTING trainer={name:?} id={} rssi={rssi_label} already_connected={already_connected}",
             peripheral.id()
         ));
-        if !already_connected {
+        let mut last_err: Option<String> = None;
+        let mut connected_ok = false;
+        for attempt in 1..=TRAINER_CONNECT_ATTEMPTS {
             match tokio::time::timeout(BLE_CONNECT_TIMEOUT, peripheral.connect()).await {
-                Ok(Ok(())) => {}
+                Ok(Ok(())) => {
+                    connected_ok = true;
+                    break;
+                }
                 Ok(Err(e)) => {
-                    return Err(format!("Connexion trainer échouée : {e}"));
+                    let msg = format!("Connexion trainer échouée : {e}");
+                    if attempt < TRAINER_CONNECT_ATTEMPTS {
+                        self.hub.record_debug_line(format!(
+                            "BLE CONNECT RETRY {attempt}/{TRAINER_CONNECT_ATTEMPTS} trainer={name:?}: {e}"
+                        ));
+                        tokio::time::sleep(BLE_CONNECT_RETRY_DELAY).await;
+                    }
+                    last_err = Some(msg);
                 }
                 Err(_) => {
-                    let _ =
-                        tokio::time::timeout(Duration::from_secs(2), peripheral.disconnect()).await;
-                    return Err("Connexion trainer expirée (timeout 10 s)".to_string());
+                    let msg = "Connexion trainer expirée (timeout 10 s)".to_string();
+                    if attempt < TRAINER_CONNECT_ATTEMPTS {
+                        self.hub.record_debug_line(format!(
+                            "BLE CONNECT RETRY {attempt}/{TRAINER_CONNECT_ATTEMPTS} trainer={name:?}: timeout"
+                        ));
+                        tokio::time::sleep(BLE_CONNECT_RETRY_DELAY).await;
+                    }
+                    last_err = Some(msg);
                 }
             }
+        }
+        if !connected_ok {
+            let _ = tokio::time::timeout(Duration::from_secs(2), peripheral.disconnect()).await;
+            return Err(last_err.unwrap_or_else(|| "Connexion trainer échouée".to_string()));
         }
 
         match tokio::time::timeout(BLE_DISCOVER_TIMEOUT, peripheral.discover_services()).await {
@@ -1838,24 +1892,33 @@ impl BtleplugBackend {
         peripheral: &Peripheral,
         name: &str,
     ) -> std::result::Result<ConnectedHr, String> {
-        let already_connected =
-            tokio::time::timeout(Duration::from_secs(3), peripheral.is_connected())
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or(false);
-        if !already_connected {
+        let mut last_err: Option<String> = None;
+        let mut connected_ok = false;
+        for attempt in 1..=HR_CONNECT_ATTEMPTS {
             match tokio::time::timeout(BLE_CONNECT_TIMEOUT, peripheral.connect()).await {
-                Ok(Ok(())) => {}
+                Ok(Ok(())) => {
+                    connected_ok = true;
+                    break;
+                }
                 Ok(Err(e)) => {
-                    return Err(format!("Connexion ceinture FC échouée : {e}"));
+                    let msg = format!("Connexion ceinture FC échouée : {e}");
+                    if attempt < HR_CONNECT_ATTEMPTS {
+                        tokio::time::sleep(BLE_CONNECT_RETRY_DELAY).await;
+                    }
+                    last_err = Some(msg);
                 }
                 Err(_) => {
-                    let _ =
-                        tokio::time::timeout(Duration::from_secs(2), peripheral.disconnect()).await;
-                    return Err("Connexion ceinture FC expirée (timeout 10 s)".to_string());
+                    let msg = "Connexion ceinture FC expirée (timeout 10 s)".to_string();
+                    if attempt < HR_CONNECT_ATTEMPTS {
+                        tokio::time::sleep(BLE_CONNECT_RETRY_DELAY).await;
+                    }
+                    last_err = Some(msg);
                 }
             }
+        }
+        if !connected_ok {
+            let _ = tokio::time::timeout(Duration::from_secs(2), peripheral.disconnect()).await;
+            return Err(last_err.unwrap_or_else(|| "Connexion ceinture FC échouée".to_string()));
         }
         match tokio::time::timeout(BLE_DISCOVER_TIMEOUT, peripheral.discover_services()).await {
             Ok(Ok(())) => {}
@@ -2480,8 +2543,8 @@ mod tests {
     #[test]
     fn adapter_refresh_triggers_after_consecutive_trainer_failures() {
         assert!(!should_refresh_adapters_after_trainer_failure(0));
-        assert!(!should_refresh_adapters_after_trainer_failure(1));
-        assert!(should_refresh_adapters_after_trainer_failure(2));
-        assert!(should_refresh_adapters_after_trainer_failure(5));
+        assert!(!should_refresh_adapters_after_trainer_failure(3));
+        assert!(should_refresh_adapters_after_trainer_failure(4));
+        assert!(should_refresh_adapters_after_trainer_failure(6));
     }
 }

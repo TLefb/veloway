@@ -3,6 +3,12 @@
 Toutes les évolutions notables de **Veloway** sont documentées dans ce fichier.
 Ce projet suit la gestion de version sémantique ([SemVer](https://semver.org/lang/fr/)).
 
+## [1.0.4] - 2026-12-29
+
+### Correctif connexion WinRT `btleplug` sur Tacx Flux 2 (Windows)
+- **Contournement du bug `already_connected=true` / `Not connected` de `btleplug` WinRT** : appelle systématiquement `peripheral.connect()` (sans sauter la connexion quand le flag WinRT est passé à `true` après un premier `Unreachable`), avec jusqu'à 3 tentatives espacées de `500 ms` sans couper le lien radio entre deux essais.
+- **Priorité au home-trainer et stabilisation radio USB** : pause de `400 ms` après `stop_scan`, connexion du home-trainer **avant** la ceinture cardiaque avec un espacement de `500 ms` entre les deux capteurs (évite la saturation du dongle Bluetooth USB).
+
 ## [1.0.3] - 2026-12-28
 
 ### Fiabilité connexion Tacx Flux 2 sous Windows & diagnostic BLE complet
