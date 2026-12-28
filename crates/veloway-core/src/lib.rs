@@ -11,6 +11,7 @@ pub mod physics;
 pub mod route;
 pub mod storage;
 pub mod types;
+pub mod video_cache;
 pub mod workout;
 pub mod zip_stream;
 
@@ -78,15 +79,17 @@ pub use types::{
     ActiveWorkoutState, CatalogEntry, Difficulty, DownloadProgress, DownloadStatus,
     ExportedRideFile, GhostConfig, ProfilePreviewPoint, RideRecord, RideSample, RideState,
     RideTelemetry, RouteDetail, RoutePoint, RouteSummary, SensorState, SimulatorInput,
-    StreetViewProvider, UserProfile, VisualMode, WorkoutBlock, WorkoutPreset,
+    StreetViewProvider, SystemCapabilities, UserProfile, VisualMode, WorkoutBlock, WorkoutPreset,
 };
+pub use video_cache::{cache_and_optimize_route_video, is_ffmpeg_available};
 pub use workout::{
     all_workouts, builtin_workouts, find_workout, find_workout_with_storage, parse_zwo_workout,
     WorkoutRunner,
 };
 pub use zip_stream::{
     find_zip_stream_spec, install_remote_zip_stream_route, load_zip_stream_config,
-    open_zip_range_stream, parse_zip_range_header, save_zip_stream_config,
-    zip_stream_catalog_entries, ZipRangeResult, ZipStreamConfig, ZipStreamSpec,
-    BUILTIN_ZIP_STREAM_SPECS, MAX_OPEN_RANGE_CHUNK_BYTES,
+    open_zip_range_stream, parse_zip_range_header, probe_remote_content_length,
+    read_zip_or_remote_slice, save_zip_stream_config, zip_stream_catalog_entries, CachedRangeSlice,
+    RemoteChunkCache, ZipRangeResult, ZipStreamConfig, ZipStreamSpec, BUILTIN_ZIP_STREAM_SPECS,
+    CACHE_CHUNK_SIZE, MAX_OPEN_RANGE_CHUNK_BYTES, MAX_SERVED_SLICE,
 };

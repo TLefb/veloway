@@ -21,14 +21,18 @@ use tower_http::services::{ServeDir, ServeFile};
 use tracing::{info, warn};
 use veloway_core::catalog::{curated_catalog_entries, fetch_catalog, install_catalog_entry};
 use veloway_core::{
-    all_workouts, ensure_demo_routes, ensure_starter_routes, export_ride_gpx, export_ride_tcx,
-    french_youtube_catalog_entries, CatalogEntry, DownloadProgress, ExportedRideFile, GhostConfig,
-    PanoramaxClient, RideEngine, RideRecord, RideState, RideTelemetry, RouteDetail, RouteLibrary,
-    RouteManifest, RoutePoint, RouteSummary, SensorHub, SensorState, SimulatorInput, Storage,
+    all_workouts, cache_and_optimize_route_video, ensure_demo_routes, ensure_starter_routes,
+    export_ride_gpx, export_ride_tcx, french_youtube_catalog_entries, is_ffmpeg_available,
+    CatalogEntry, DownloadProgress, ExportedRideFile, GhostConfig, PanoramaxClient, RideEngine,
+    RideRecord, RideState, RideTelemetry, RouteDetail, RouteLibrary, RouteManifest, RoutePoint,
+    RouteSummary, SensorHub, SensorState, SimulatorInput, Storage, SystemCapabilities,
     TrainerCommand, UserProfile, VelowayError, VisualMode, WorkoutPreset,
 };
 
-use crate::media::{serve_media, serve_zip_stream, serve_zip_stream_head};
+use crate::media::{
+    serve_media, serve_remote_stream, serve_remote_stream_head, serve_zip_stream,
+    serve_zip_stream_head,
+};
 
 const DEFAULT_SIM_POWER_W: f64 = 185.0;
 const DEFAULT_SIM_CADENCE_RPM: f64 = 82.0;
@@ -139,6 +143,13 @@ struct ImportGpxRequest {
 struct ImportZwoRequest {
     filename: String,
     zwo_content: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CacheVideoRequest {
+    #[serde(default, alias = "smooth60fps", alias = "smooth_60fps")]
+    smooth_60fps: bool,
 }
 
 fn build_route_summary(
@@ -505,10 +516,12 @@ fn build_router(state: SharedState, static_dir: Option<&PathBuf>) -> Router {
             post(test_trainer_resistance),
         )
         .route("/api/simulator/input", post(set_simulator_input))
+        .route("/api/system/capabilities", get(get_system_capabilities))
         .route("/api/routes", get(list_routes))
         .route("/api/routes/import-gpx", post(import_gpx))
         .route("/api/routes/{id}", get(get_route).delete(delete_route))
         .route("/api/routes/{id}/favorite", post(toggle_favorite))
+        .route("/api/routes/{id}/cache-video", post(cache_route_video))
         .route("/api/workouts", get(list_workouts))
         .route("/api/workouts/import-zwo", post(import_zwo_workout))
         .route("/api/ride/start", post(start_ride))
@@ -527,6 +540,10 @@ fn build_router(state: SharedState, static_dir: Option<&PathBuf>) -> Router {
         .route(
             "/media/zip-stream/{route_id}",
             get(serve_zip_stream).head(serve_zip_stream_head),
+        )
+        .route(
+            "/media/remote-stream/{route_id}",
+            get(serve_remote_stream).head(serve_remote_stream_head),
         )
         .route("/media/{route_id}/{filename}", get(serve_media))
         .route("/ws", get(ws_handler))
@@ -569,6 +586,39 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
 
     runtime.shutdown();
     Ok(())
+}
+
+async fn get_system_capabilities() -> Json<SystemCapabilities> {
+    Json(SystemCapabilities {
+        ffmpeg_available: is_ffmpeg_available(),
+    })
+}
+
+async fn cache_route_video(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<CacheVideoRequest>,
+) -> Result<Json<RouteSummary>, ApiError> {
+    let event_tx = state.event_tx.clone();
+    let manifest =
+        cache_and_optimize_route_video(&state.library, &id, req.smooth_60fps, move |progress| {
+            let _ = event_tx.send(ServerEvent::DownloadProgress { data: progress });
+        })
+        .await?;
+
+    let _ = state.event_tx.send(ServerEvent::RoutesChanged);
+
+    let favorites = state.storage.load_favorites()?;
+    let history = state.storage.load_history()?;
+    let checkpoints = state.storage.load_checkpoints()?;
+    let summary = build_route_summary(
+        &state.library,
+        &manifest,
+        &favorites,
+        &history,
+        &checkpoints,
+    );
+    Ok(Json(summary))
 }
 
 async fn get_profile(State(state): State<SharedState>) -> Result<Json<UserProfile>, ApiError> {

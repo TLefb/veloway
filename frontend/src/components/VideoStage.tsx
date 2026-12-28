@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { resolveMediaUrl } from "../api/client";
 import { formatElevation, formatGrade } from "../utils/format";
 
@@ -217,6 +217,7 @@ function YouTubeVideoStage({
   videoPlaybackRate,
   paused,
 }: YouTubeVideoStageProps) {
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const playerRef = useRef<YouTubePlayer | null>(null);
   const readyRef = useRef(false);
@@ -225,13 +226,25 @@ function YouTubeVideoStage({
   const lastRateChangeAtRef = useRef<number>(-Infinity);
   const activeRateRef = useRef<number>(1);
   const ytStateRef = useRef<number>(-1);
+  const ytTimeRef = useRef<number>(startSec);
 
   const [playerReady, setPlayerReady] = useState(false);
   const [playing, setPlaying] = useState(false);
   const [hasError, setHasError] = useState(false);
-  const [ytState, setYtState] = useState<number>(-1);
-  const [ytTime, setYtTime] = useState<number>(startSec);
-  const [ytRate, setYtRate] = useState<number>(1);
+
+  const syncStageDataset = () => {
+    const stageEl = stageRef.current;
+    if (!stageEl) {
+      return;
+    }
+    stageEl.dataset.ytState = String(ytStateRef.current);
+    stageEl.dataset.ytTime = ytTimeRef.current.toFixed(2);
+    stageEl.dataset.ytRate = activeRateRef.current.toFixed(2);
+  };
+
+  useEffect(() => {
+    syncStageDataset();
+  }, [hasError]);
 
   useEffect(() => {
     let cancelled = false;
@@ -241,12 +254,11 @@ function YouTubeVideoStage({
     lastRateChangeAtRef.current = -Infinity;
     activeRateRef.current = 1;
     ytStateRef.current = -1;
+    ytTimeRef.current = startSec;
     setPlayerReady(false);
     setPlaying(false);
     setHasError(false);
-    setYtState(-1);
-    setYtTime(startSec);
-    setYtRate(1);
+    syncStageDataset();
 
     const mountPlayer = async () => {
       try {
@@ -310,8 +322,10 @@ function YouTubeVideoStage({
               }
               const nextState = typeof event.data === "number" ? event.data : -1;
               ytStateRef.current = nextState;
-              setYtState(nextState);
-              if (nextState === 1) {
+              if (stageRef.current) {
+                stageRef.current.dataset.ytState = String(nextState);
+              }
+              if (nextState === 1 && !hasStartedPlayingRef.current) {
                 hasStartedPlayingRef.current = true;
                 setPlaying(true);
               }
@@ -363,21 +377,25 @@ function YouTubeVideoStage({
       try {
         const currentTime = player.getCurrentTime();
         if (Number.isFinite(currentTime)) {
-          setYtTime(currentTime);
+          ytTimeRef.current = currentTime;
         }
         const rate = player.getPlaybackRate();
         if (Number.isFinite(rate) && rate > 0) {
           activeRateRef.current = rate;
-          setYtRate(rate);
         }
         const state = player.getPlayerState();
         if (Number.isFinite(state)) {
           ytStateRef.current = state;
-          setYtState(state);
           if (state === 1 && !hasStartedPlayingRef.current) {
             hasStartedPlayingRef.current = true;
             setPlaying(true);
           }
+        }
+        const stageEl = stageRef.current;
+        if (stageEl) {
+          stageEl.dataset.ytState = String(ytStateRef.current);
+          stageEl.dataset.ytTime = ytTimeRef.current.toFixed(2);
+          stageEl.dataset.ytRate = activeRateRef.current.toFixed(2);
         }
       } catch {
         return;
@@ -452,20 +470,26 @@ function YouTubeVideoStage({
         ? videoPlaybackRate
         : 1;
     const driftCorrection = Math.max(0.7, Math.min(1.4, 1 + 0.12 * drift));
-    const targetRate = Math.min(2, Math.max(0.25, rawRate * driftCorrection));
+    const minRate = speedKmh >= 4.0 ? 0.75 : 0.25;
+    const targetRate = Math.min(
+      2,
+      Math.max(minRate, rawRate * driftCorrection)
+    );
     const bestRate = pickNearestYouTubeRate(targetRate);
     const activeRate = activeRateRef.current;
 
     if (
       bestRate !== activeRate &&
-      Math.abs(targetRate - activeRate) > 0.16 &&
-      now - lastRateChangeAtRef.current > 1500
+      Math.abs(targetRate - activeRate) > 0.22 &&
+      now - lastRateChangeAtRef.current > 3000
     ) {
       try {
         player.setPlaybackRate(bestRate);
         activeRateRef.current = bestRate;
         lastRateChangeAtRef.current = now;
-        setYtRate(bestRate);
+        if (stageRef.current) {
+          stageRef.current.dataset.ytRate = bestRate.toFixed(2);
+        }
       } catch {
         return;
       }
@@ -481,7 +505,6 @@ function YouTubeVideoStage({
   }, [
     playerReady,
     hasError,
-    ytState,
     paused,
     speedKmh,
     startSec,
@@ -492,11 +515,9 @@ function YouTubeVideoStage({
   if (hasError) {
     return (
       <div
+        ref={stageRef}
         className="video-stage"
         data-player-type="youtube"
-        data-yt-state={ytState}
-        data-yt-time={ytTime.toFixed(2)}
-        data-yt-rate={ytRate.toFixed(2)}
       >
         <StageFallback
           routeName={routeName}
@@ -512,11 +533,9 @@ function YouTubeVideoStage({
 
   return (
     <div
+      ref={stageRef}
       className="video-stage"
       data-player-type="youtube"
-      data-yt-state={ytState}
-      data-yt-time={ytTime.toFixed(2)}
-      data-yt-rate={ytRate.toFixed(2)}
     >
       <div ref={wrapperRef} className="youtube-stage-wrapper" />
       {!playing && !hasError && (
@@ -557,6 +576,7 @@ function Html5VideoStage({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const smoothedRateRef = useRef<number>(1);
   const lastSeekAtRef = useRef<number>(-Infinity);
+  const lastRateUpdateAtRef = useRef<number>(-Infinity);
   const [hasError, setHasError] = useState(false);
   const [buffering, setBuffering] = useState(true);
 
@@ -565,6 +585,7 @@ function Html5VideoStage({
     setBuffering(true);
     smoothedRateRef.current = 1;
     lastSeekAtRef.current = -Infinity;
+    lastRateUpdateAtRef.current = -Infinity;
   }, [resolvedSrc]);
 
   useEffect(() => {
@@ -573,6 +594,7 @@ function Html5VideoStage({
       return;
     }
 
+    const now = performance.now();
     const shouldPause = paused || speedKmh < 0.5;
     let drift = 0;
 
@@ -586,11 +608,10 @@ function Html5VideoStage({
         : Infinity;
       const clampedTarget = Math.max(0, Math.min(videoTargetSec, duration));
       drift = clampedTarget - video.currentTime;
-      const now = performance.now();
       if (
-        Math.abs(drift) > 6.0 &&
+        Math.abs(drift) > 8.0 &&
         !video.seeking &&
-        now - lastSeekAtRef.current > 4000
+        now - lastSeekAtRef.current > 6000
       ) {
         try {
           video.currentTime = clampedTarget;
@@ -613,17 +634,18 @@ function Html5VideoStage({
       Number.isFinite(videoPlaybackRate) && videoPlaybackRate > 0
         ? videoPlaybackRate
         : 1;
-    const driftCorrection = Math.max(0.72, Math.min(1.38, 1 + 0.22 * drift));
-    const targetRate = Math.min(2.5, Math.max(0.25, rawRate * driftCorrection));
+    const driftCorrection = Math.max(0.78, Math.min(1.3, 1 + 0.16 * drift));
+    const targetRate = Math.min(2.0, Math.max(0.6, rawRate * driftCorrection));
     smoothedRateRef.current =
-      smoothedRateRef.current * 0.72 + targetRate * 0.28;
-    const finalRate = Math.min(
-      2.5,
-      Math.max(0.25, smoothedRateRef.current)
-    );
+      smoothedRateRef.current * 0.76 + targetRate * 0.24;
+    const finalRate = Math.min(2.0, Math.max(0.6, smoothedRateRef.current));
 
-    if (Math.abs(video.playbackRate - finalRate) > 0.01) {
+    if (
+      Math.abs(video.playbackRate - finalRate) > 0.04 &&
+      now - lastRateUpdateAtRef.current >= 400
+    ) {
       video.playbackRate = finalRate;
+      lastRateUpdateAtRef.current = now;
     }
 
     if (video.paused && !video.seeking) {
@@ -682,7 +704,7 @@ function Html5VideoStage({
   );
 }
 
-export function VideoStage(props: VideoStageProps) {
+export const VideoStage = memo(function VideoStage(props: VideoStageProps) {
   const resolvedSrc = resolveMediaUrl(props.videoUrl);
 
   if (!resolvedSrc) {
@@ -741,4 +763,4 @@ export function VideoStage(props: VideoStageProps) {
       paused={props.paused}
     />
   );
-}
+});

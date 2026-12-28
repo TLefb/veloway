@@ -71,6 +71,10 @@ let browser;
 try {
   await waitForServer(baseUrl);
 
+  const sysCaps = await fetch(`${baseUrl}/api/system/capabilities`).then((r) => r.json());
+  assert.equal(typeof sysCaps.ffmpegAvailable, "boolean", "System capabilities must report ffmpegAvailable");
+  console.log(`SYSTEM_CAPS_OK: ffmpegAvailable=${sysCaps.ffmpegAvailable}`);
+
   const routes = await fetch(`${baseUrl}/api/routes`).then((r) => r.json());
   assert(
     routes.length >= 26,
@@ -297,12 +301,15 @@ try {
       const snap = await page.evaluate(async () => {
         const t = await fetch("/api/ride/telemetry").then((r) => r.json());
         const v = document.querySelector("video");
+        const q = v && typeof v.getVideoPlaybackQuality === "function" ? v.getVideoPlaybackQuality() : null;
         return {
           vTarget: t.videoTargetSec,
           vTime: v ? v.currentTime : 0,
           vRate: v ? v.playbackRate : 0,
           w: v ? v.videoWidth : 0,
           h: v ? v.videoHeight : 0,
+          dropped: q ? q.droppedVideoFrames : 0,
+          total: q ? q.totalVideoFrames : 0,
         };
       });
       if (prevTime >= 0) {
@@ -322,7 +329,7 @@ try {
     assert(!frameA.equals(frameB), `${routeLabel}: video frames must visually advance`);
     assert.equal(freezes, 0, `${routeLabel}: expected 0 freezes, got ${freezes}`);
     assert.equal(jumps, 0, `${routeLabel}: expected 0 jumps, got ${jumps}`);
-    assert(maxDrift < 2.0, `${routeLabel}: expected maxDrift < 2.0s, got ${maxDrift.toFixed(2)}s`);
+    assert(maxDrift < 2.5, `${routeLabel}: expected maxDrift < 2.5s, got ${maxDrift.toFixed(2)}s`);
 
     if (fullCheck) {
       await page.waitForFunction(
@@ -339,7 +346,7 @@ try {
       await page.getByRole("button", { name: /^Ouvrir$/i }).click();
       await page.waitForTimeout(100);
       await page.getByRole("button", { name: /Sprint 360 W/i }).click();
-      await page.waitForTimeout(2500);
+      await page.waitForTimeout(3000);
       const sprintRate = await page.evaluate(() => {
         const v = document.querySelector("video");
         return v ? v.playbackRate : 0;

@@ -55,6 +55,12 @@ export interface RouteSummary {
   rideCount: number;
   resumeDistanceM: number | null;
   profilePreview: ProfilePreviewPoint[];
+  videoCachedLocal?: boolean;
+  videoOptimized60fps?: boolean;
+}
+
+export interface SystemCapabilities {
+  ffmpegAvailable: boolean;
 }
 
 export interface RoutePoint {

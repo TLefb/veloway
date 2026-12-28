@@ -128,6 +128,16 @@ pub struct RouteSummary {
     pub profile_preview: Vec<ProfilePreviewPoint>,
     #[serde(default)]
     pub resume_distance_m: Option<f64>,
+    #[serde(default)]
+    pub video_cached_local: bool,
+    #[serde(default)]
+    pub video_optimized_60fps: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemCapabilities {
+    pub ffmpeg_available: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -395,6 +405,45 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&Difficulty::Vallonne).expect("vallonne"),
             r#""vallonne""#
+        );
+    }
+
+    #[test]
+    fn system_capabilities_and_route_cache_flags_serialize_camel_case() {
+        let caps = SystemCapabilities {
+            ffmpeg_available: true,
+        };
+        assert_eq!(
+            serde_json::to_string(&caps).expect("caps"),
+            r#"{"ffmpegAvailable":true}"#
+        );
+
+        let summary = RouteSummary {
+            id: "r1".to_string(),
+            name: "Test".to_string(),
+            region: "Alpes".to_string(),
+            country: "France".to_string(),
+            visual_mode: VisualMode::Video,
+            distance_m: 1000.0,
+            elevation_gain_m: 50.0,
+            max_grade_pct: 5.0,
+            avg_grade_pct: 3.0,
+            difficulty: Difficulty::Plat,
+            estimated_minutes: 5,
+            favorite: false,
+            thumbnail_url: None,
+            best_time_sec: None,
+            ride_count: 0,
+            profile_preview: Vec::new(),
+            resume_distance_m: None,
+            video_cached_local: true,
+            video_optimized_60fps: true,
+        };
+        let val = serde_json::to_value(&summary).expect("summary value");
+        assert_eq!(val.get("videoCachedLocal"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            val.get("videoOptimized60fps"),
+            Some(&serde_json::json!(true))
         );
     }
 }

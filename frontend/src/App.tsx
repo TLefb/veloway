@@ -129,6 +129,7 @@ export function App() {
   const [downloads, setDownloads] = useState<Record<string, DownloadProgress>>(
     {}
   );
+  const [ffmpegAvailable, setFfmpegAvailable] = useState(false);
 
   const screenRef = useRef<Screen>(screen);
   screenRef.current = screen;
@@ -155,12 +156,16 @@ export function App() {
           loadedRoutes,
           loadedHistory,
           loadedWorkouts,
+          loadedCapabilities,
         ] = await Promise.all([
           velowayApi.getProfile(),
           velowayApi.getSensorState(),
           velowayApi.listRoutes(),
           velowayApi.listHistory(),
           velowayApi.listWorkouts().catch(() => [] as WorkoutPreset[]),
+          velowayApi
+            .getSystemCapabilities()
+            .catch(() => ({ ffmpegAvailable: false })),
         ]);
 
         if (cancelled) {
@@ -174,6 +179,7 @@ export function App() {
         setRoutes(loadedRoutes);
         setHistory(loadedHistory);
         setWorkouts(loadedWorkouts);
+        setFfmpegAvailable(Boolean(loadedCapabilities.ffmpegAvailable));
 
         const currentTel = await velowayApi.getTelemetry().catch(() => null);
         if (
@@ -255,7 +261,17 @@ export function App() {
           break;
         }
         case "routesChanged": {
-          void velowayApi.listRoutes().then(setRoutes).catch(() => undefined);
+          void velowayApi
+            .listRoutes()
+            .then((nextRoutes) => {
+              setRoutes(nextRoutes);
+              setSelectedRoute((prev) =>
+                prev
+                  ? (nextRoutes.find((r) => r.id === prev.id) ?? prev)
+                  : null
+              );
+            })
+            .catch(() => undefined);
           break;
         }
         case "downloadProgress": {
@@ -264,7 +280,17 @@ export function App() {
             [event.data.catalogId]: event.data,
           }));
           if (event.data.status === "ready") {
-            void velowayApi.listRoutes().then(setRoutes).catch(() => undefined);
+            void velowayApi
+              .listRoutes()
+              .then((nextRoutes) => {
+                setRoutes(nextRoutes);
+                setSelectedRoute((prev) =>
+                  prev
+                    ? (nextRoutes.find((r) => r.id === prev.id) ?? prev)
+                    : null
+                );
+              })
+              .catch(() => undefined);
           }
           break;
         }
@@ -481,6 +507,19 @@ export function App() {
     });
   };
 
+  const handleCacheRouteVideo = async (
+    route: RouteSummary,
+    smooth60fps: boolean
+  ) => {
+    const updated = await velowayApi.cacheRouteVideo(route.id, smooth60fps);
+    setRoutes((prev) =>
+      prev.map((item) => (item.id === updated.id ? updated : item))
+    );
+    setSelectedRoute((prev) =>
+      prev && prev.id === updated.id ? updated : prev
+    );
+  };
+
   const handleDeleteRoute = async (route: RouteSummary) => {
     await velowayApi.deleteRoute(route.id);
     setRoutes((prev) => prev.filter((item) => item.id !== route.id));
@@ -579,10 +618,15 @@ export function App() {
         workouts={workouts}
         ftpWatts={profile.ftpWatts}
         starting={startingRide}
+        ffmpegAvailable={ffmpegAvailable}
+        cachingProgress={
+          selectedRoute ? (downloads[selectedRoute.id] ?? null) : null
+        }
         onClose={() => setSelectedRoute(null)}
         onStart={(route, ghost, pct, options) =>
           void handleStartRide(route, ghost, pct, options)
         }
+        onCacheRouteVideo={handleCacheRouteVideo}
         onDeleteRoute={handleDeleteRoute}
       />
 

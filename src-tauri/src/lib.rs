@@ -12,12 +12,13 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Notify;
 use tokio::time::MissedTickBehavior;
 use veloway_core::{
-    all_workouts, curated_catalog_entries, ensure_demo_routes, ensure_starter_routes,
-    export_ride_gpx, export_ride_tcx, fetch_catalog as fetch_remote_catalog,
-    french_youtube_catalog_entries, install_catalog_entry, CatalogEntry, ExportedRideFile,
-    GhostConfig, PanoramaxClient, RideEngine, RideRecord, RideState, RideTelemetry, RouteDetail,
-    RouteLibrary, RoutePoint, RouteSummary, SensorHub, SensorState, SimulatorInput, Storage,
-    TrainerCommand, UserProfile, VelowayError, VisualMode, WorkoutPreset,
+    all_workouts, cache_and_optimize_route_video, curated_catalog_entries, ensure_demo_routes,
+    ensure_starter_routes, export_ride_gpx, export_ride_tcx, fetch_catalog as fetch_remote_catalog,
+    french_youtube_catalog_entries, install_catalog_entry, is_ffmpeg_available, CatalogEntry,
+    ExportedRideFile, GhostConfig, PanoramaxClient, RideEngine, RideRecord, RideState,
+    RideTelemetry, RouteDetail, RouteLibrary, RoutePoint, RouteSummary, SensorHub, SensorState,
+    SimulatorInput, Storage, SystemCapabilities, TrainerCommand, UserProfile, VelowayError,
+    VisualMode, WorkoutPreset,
 };
 
 const EVENT_TELEMETRY: &str = "veloway:telemetry";
@@ -61,6 +62,46 @@ fn default_data_dir() -> PathBuf {
         }
     }
     PathBuf::from(".veloway")
+}
+
+#[tauri::command]
+fn get_system_capabilities() -> SystemCapabilities {
+    SystemCapabilities {
+        ffmpeg_available: is_ffmpeg_available(),
+    }
+}
+
+#[tauri::command]
+async fn cache_route_video(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    route_id: String,
+    smooth_60fps: bool,
+) -> Result<RouteSummary, String> {
+    let library = state.current_library();
+    let progress_app = app.clone();
+    let manifest =
+        cache_and_optimize_route_video(&library, &route_id, smooth_60fps, move |progress| {
+            let _ = progress_app.emit(EVENT_DOWNLOAD_PROGRESS, progress);
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let favorites = state.storage.load_favorites().map_err(|e| e.to_string())?;
+    let history = state.storage.load_history().map_err(|e| e.to_string())?;
+    let checkpoints = state
+        .storage
+        .load_checkpoints()
+        .map_err(|e| e.to_string())?;
+    let mut summary = library.build_summary(
+        &manifest,
+        &favorites,
+        &history,
+        Some(state.media_base_url.as_str()),
+    );
+    RouteLibrary::apply_checkpoint(&mut summary, &checkpoints);
+    let _ = app.emit(EVENT_ROUTES_CHANGED, ());
+    Ok(summary)
 }
 
 #[tauri::command]
@@ -858,6 +899,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            get_system_capabilities,
+            cache_route_video,
             get_profile,
             save_profile,
             get_sensor_state,

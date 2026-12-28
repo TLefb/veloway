@@ -24,10 +24,8 @@ import {
   formatClock,
   formatDistanceKm,
   formatElevation,
-  formatEta,
   formatGrade,
   formatSpeed,
-  formatWattsPerKg,
   getHrZoneColor,
   getSlopeColor,
 } from "../utils/format";
@@ -98,7 +96,7 @@ export function RideScreen({
     }
     hideTimerRef.current = window.setTimeout(() => {
       setControlsVisible(false);
-    }, 3600);
+    }, 2400);
   }, []);
 
   useEffect(() => {
@@ -200,15 +198,6 @@ export function RideScreen({
   const hrZoneColor = getHrZoneColor(telemetry.hrZone);
   const clampedSlopeAngle = Math.max(-20, Math.min(20, telemetry.gradePct * 1.4));
   const displayedPowerW = Math.round(telemetry.power3sW || telemetry.powerW);
-  const showUpcomingGrade =
-    Math.abs(telemetry.upcomingGradePct - telemetry.gradePct) >= 1.5 ||
-    telemetry.upcomingGradePct >= 4.0;
-  const upcomingSlopeColor = getSlopeColor(telemetry.upcomingGradePct);
-  const showRemainingClimb = (telemetry.remainingElevationGainM ?? 0) >= 20;
-  const showVam =
-    telemetry.vamMph !== null &&
-    telemetry.vamMph !== undefined &&
-    telemetry.vamMph >= 150;
   const workoutTargetW = activeWorkout
     ? Math.round(activeWorkout.targetWatts)
     : 0;
@@ -284,16 +273,11 @@ export function RideScreen({
           </div>
 
           <div className="hud-secondary-pair">
-            <div className="hud-power-col">
-              <div className="hud-metric-block">
-                <span className="hud-metric-value tabular">
-                  {displayedPowerW}
-                </span>
-                <span className="hud-metric-unit">W</span>
-              </div>
-              <span className="hud-wkg-sub tabular">
-                {formatWattsPerKg(telemetry.wattsPerKg)} W/kg
+            <div className="hud-metric-block">
+              <span className="hud-metric-value tabular">
+                {displayedPowerW}
               </span>
+              <span className="hud-metric-unit">W</span>
             </div>
             <div className="hud-metric-divider" aria-hidden="true" />
             <div className="hud-metric-block">
@@ -311,36 +295,24 @@ export function RideScreen({
               className="workout-hud"
               aria-label={`Séance ERG : ${activeWorkout.workoutName}`}
             >
-              <div className="workout-hud-top">
-                <div className="workout-hud-title-row">
+              <div className="workout-hud-row">
+                <div className="workout-hud-info">
                   <span className="workout-hud-label">
                     {activeWorkout.blockLabel}
                   </span>
-                  <span className="workout-hud-step tabular">
-                    {activeWorkout.blockIndex + 1}/{activeWorkout.totalBlocks}
-                  </span>
-                  {activeWorkout.cadenceHintRpm !== null && (
-                    <span className="workout-cadence-pill tabular">
-                      {activeWorkout.cadenceHintRpm} rpm
-                    </span>
-                  )}
-                </div>
-                <span className="workout-hud-countdown tabular">
-                  {formatClock(activeWorkout.blockRemainingSec)}
-                </span>
-              </div>
-
-              <div className="workout-hud-main">
-                <div className="workout-target-readout">
-                  <span className="workout-target-value tabular">
-                    {workoutTargetW} W
+                  <span className="workout-hud-sep" aria-hidden="true">
+                    ·
                   </span>
                   <span
-                    className={`workout-delta-pill workout-delta-pill--${workoutDeltaTone} tabular`}
+                    className={`workout-target-value workout-target-value--${workoutDeltaTone} tabular`}
                   >
-                    {Math.abs(workoutDeltaW) <= 8
-                      ? "Dans la cible"
-                      : `${workoutDeltaW > 0 ? "+" : ""}${workoutDeltaW} W`}
+                    {workoutTargetW} W
+                  </span>
+                  <span className="workout-hud-sep" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="workout-hud-countdown tabular">
+                    {formatClock(activeWorkout.blockRemainingSec)}
                   </span>
                 </div>
 
@@ -354,13 +326,11 @@ export function RideScreen({
                     }
                     aria-label="Réduire la cible ERG de 5 pour cent"
                   >
-                    -5 %
+                    -5%
                   </button>
-                  {activeWorkout.biasPct !== 100 && (
-                    <span className="workout-bias-badge tabular">
-                      {activeWorkout.biasPct} %
-                    </span>
-                  )}
+                  <span className="workout-bias-badge tabular">
+                    {activeWorkout.biasPct}%
+                  </span>
                   <button
                     type="button"
                     className="workout-ctrl-btn tabular"
@@ -370,16 +340,17 @@ export function RideScreen({
                     }
                     aria-label="Augmenter la cible ERG de 5 pour cent"
                   >
-                    +5 %
+                    +5%
                   </button>
                   <button
                     type="button"
                     className="workout-ctrl-btn workout-ctrl-btn--skip"
                     disabled={activeWorkout.completed}
                     onClick={onSkipWorkoutBlock}
+                    aria-label="Bloc suivant"
+                    title="Bloc suivant"
                   >
                     <SkipForwardIcon size={14} />
-                    <span>Bloc suivant</span>
                   </button>
                 </div>
               </div>
@@ -420,19 +391,6 @@ export function RideScreen({
                     />
                   </div>
                 )}
-              </div>
-
-              <div className="workout-hud-footer">
-                <span className="workout-next-preview tabular">
-                  {activeWorkout.nextBlockLabel
-                    ? `Suivant : ${activeWorkout.nextBlockLabel} · ${Math.round(activeWorkout.nextTargetWatts ?? 0)} W`
-                    : activeWorkout.completed
-                      ? "Séance terminée"
-                      : "Dernier bloc"}
-                </span>
-                <span className="workout-name-sub">
-                  {activeWorkout.workoutName}
-                </span>
               </div>
             </section>
           )}
@@ -531,30 +489,13 @@ export function RideScreen({
                   </span>
                 )}
               </div>
-
-              <div className="hr-zone-bar" aria-hidden="true">
-                {[1, 2, 3, 4, 5].map((zone) => (
-                  <span
-                    key={zone}
-                    className={`hr-zone-segment ${
-                      telemetry.hrZone === zone ? "hr-zone-segment--active" : ""
-                    }`}
-                    style={{
-                      backgroundColor:
-                        telemetry.hrZone !== null && zone <= telemetry.hrZone
-                          ? getHrZoneColor(zone)
-                          : "rgba(243, 245, 247, 0.14)",
-                    }}
-                  />
-                ))}
-              </div>
             </div>
 
             <div className="hud-grade-block">
               <div className="hud-grade-row">
                 <svg
-                  width="32"
-                  height="22"
+                  width="30"
+                  height="20"
                   viewBox="0 0 32 22"
                   aria-hidden="true"
                   className="slope-indicator-svg"
@@ -591,35 +532,10 @@ export function RideScreen({
               <span className="hud-altitude-sub tabular">
                 Alt. {formatElevation(telemetry.altitudeM)}
               </span>
-              {(showRemainingClimb || showVam) && (
-                <div className="hud-climb-tags">
-                  {showRemainingClimb && (
-                    <span className="hud-climb-tag tabular">
-                      Reste +{formatElevation(telemetry.remainingElevationGainM)}
-                    </span>
-                  )}
-                  {showVam && telemetry.vamMph !== null && (
-                    <span className="hud-climb-tag hud-climb-tag--vam tabular">
-                      {Math.round(telemetry.vamMph)} m/h VAM
-                    </span>
-                  )}
-                </div>
-              )}
-              {showUpcomingGrade && (
-                <span
-                  className="hud-upcoming-grade tabular"
-                  style={{
-                    color: upcomingSlopeColor,
-                    borderColor: upcomingSlopeColor,
-                  }}
-                >
-                  300 m : {formatGrade(telemetry.upcomingGradePct)}
-                </span>
-              )}
             </div>
           </div>
 
-          <div className="hud-progress-line hud-progress-line--four">
+          <div className="hud-progress-line">
             <div className="hud-progress-cell">
               <span className="hud-progress-label">Restant</span>
               <span className="hud-progress-val tabular">
@@ -633,21 +549,9 @@ export function RideScreen({
               </span>
             </div>
             <div className="hud-progress-cell">
-              <span className="hud-progress-label">D+</span>
+              <span className="hud-progress-label">Parcouru</span>
               <span className="hud-progress-val tabular">
-                +{formatElevation(telemetry.elevationGainSoFarM)}
-              </span>
-            </div>
-            <div className="hud-progress-cell">
-              <span className="hud-progress-label">
-                {telemetry.etaSec !== null && telemetry.etaSec > 0
-                  ? "Arrivée"
-                  : "Parcouru"}
-              </span>
-              <span className="hud-progress-val tabular">
-                {telemetry.etaSec !== null && telemetry.etaSec > 0
-                  ? formatEta(telemetry.etaSec)
-                  : `${formatDistanceKm(telemetry.distanceM)} km`}
+                {formatDistanceKm(telemetry.distanceM)} km
               </span>
             </div>
           </div>
