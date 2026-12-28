@@ -27,13 +27,20 @@ export function VideoStage({
 }: VideoStageProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const smoothedRateRef = useRef<number>(1);
+  const lastSeekAtRef = useRef<number>(0);
   const [hasError, setHasError] = useState(false);
+  const [buffering, setBuffering] = useState(true);
 
   const resolvedSrc = resolveMediaUrl(videoUrl);
+  const isRemoteStream = Boolean(
+    resolvedSrc && (resolvedSrc.startsWith("http://") || resolvedSrc.startsWith("https://"))
+  );
 
   useEffect(() => {
     setHasError(false);
+    setBuffering(true);
     smoothedRateRef.current = 1;
+    lastSeekAtRef.current = 0;
   }, [resolvedSrc]);
 
   useEffect(() => {
@@ -50,9 +57,18 @@ export function VideoStage({
         : Infinity;
       const clampedTarget = Math.max(0, Math.min(videoTargetSec, duration));
       const drift = Math.abs(video.currentTime - clampedTarget);
-      if (drift > 0.65 && video.readyState >= 1) {
+      const driftThreshold = isRemoteStream ? 1.8 : 0.75;
+      const now = performance.now();
+      const seekCooldownMs = isRemoteStream ? 3500 : 1200;
+      if (
+        drift > driftThreshold &&
+        video.readyState >= 2 &&
+        !video.seeking &&
+        now - lastSeekAtRef.current > seekCooldownMs
+      ) {
         try {
           video.currentTime = clampedTarget;
+          lastSeekAtRef.current = now;
         } catch {
           return;
         }
@@ -82,11 +98,12 @@ export function VideoStage({
       video.playbackRate = finalRate;
     }
 
-    if (video.paused) {
+    if (video.paused && !video.seeking) {
       void video.play().catch(() => undefined);
     }
   }, [
     resolvedSrc,
+    isRemoteStream,
     hasError,
     paused,
     speedKmh,
@@ -150,8 +167,23 @@ export function VideoStage({
         muted
         playsInline
         preload="auto"
-        onError={() => setHasError(true)}
+        onLoadedData={() => setBuffering(false)}
+        onCanPlay={() => setBuffering(false)}
+        onWaiting={() => setBuffering(true)}
+        onPlaying={() => setBuffering(false)}
+        onError={() => {
+          setBuffering(false);
+          setHasError(true);
+        }}
       />
+      {buffering && (
+        <div className="stage-fallback-caption" role="status">
+          <span className="stage-fallback-title">{routeName}</span>
+          <span className="stage-fallback-meta">
+            Chargement du flux vidéo HD…
+          </span>
+        </div>
+      )}
     </div>
   );
 }
