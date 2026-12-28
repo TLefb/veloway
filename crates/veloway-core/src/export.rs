@@ -295,6 +295,8 @@ mod tests {
             avg_cadence_rpm: 86.0,
             hr_zone_sec: [0.0, 0.0, 60.0, 60.0, 0.0],
             workout_name: Some("Seuil & Côtes 3 × 8 min".to_string()),
+            paused_sec: 0.0,
+            pause_count: 0,
         }
     }
 

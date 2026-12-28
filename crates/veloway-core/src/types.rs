@@ -284,6 +284,12 @@ pub struct RideTelemetry {
     pub vam_mph: Option<f64>,
     #[serde(default)]
     pub remaining_elevation_gain_m: f64,
+    #[serde(default)]
+    pub paused_sec: f64,
+    #[serde(default)]
+    pub current_pause_sec: f64,
+    #[serde(default)]
+    pub pause_count: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -327,6 +333,10 @@ pub struct RideRecord {
     pub hr_zone_sec: [f64; 5],
     #[serde(default)]
     pub workout_name: Option<String>,
+    #[serde(default)]
+    pub paused_sec: f64,
+    #[serde(default)]
+    pub pause_count: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

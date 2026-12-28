@@ -76,16 +76,14 @@ async fn cache_route_video(
     app: AppHandle,
     state: State<'_, AppState>,
     route_id: String,
-    smooth_60fps: bool,
 ) -> Result<RouteSummary, String> {
     let library = state.current_library();
     let progress_app = app.clone();
-    let manifest =
-        cache_and_optimize_route_video(&library, &route_id, smooth_60fps, move |progress| {
-            let _ = progress_app.emit(EVENT_DOWNLOAD_PROGRESS, progress);
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+    let manifest = cache_and_optimize_route_video(&library, &route_id, move |progress| {
+        let _ = progress_app.emit(EVENT_DOWNLOAD_PROGRESS, progress);
+    })
+    .await
+    .map_err(|e| e.to_string())?;
 
     let favorites = state.storage.load_favorites().map_err(|e| e.to_string())?;
     let history = state.storage.load_history().map_err(|e| e.to_string())?;
@@ -743,7 +741,7 @@ pub fn run() {
                     };
 
                     match current_state {
-                        RideState::Running => {
+                        RideState::Running | RideState::Paused => {
                             let reading = sensors_for_tick.reading();
                             let (telemetry, trainer_cmd) = {
                                 let mut guard =
@@ -760,14 +758,6 @@ pub fn run() {
                                     }
                                 }
                             }
-                            let _ = app_for_tick.emit(EVENT_TELEMETRY, telemetry);
-                        }
-                        RideState::Paused => {
-                            let telemetry = {
-                                let guard =
-                                    engine_for_tick.lock().unwrap_or_else(|e| e.into_inner());
-                                guard.telemetry()
-                            };
                             let _ = app_for_tick.emit(EVENT_TELEMETRY, telemetry);
                         }
                         RideState::Idle | RideState::Finished => {}

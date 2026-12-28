@@ -258,6 +258,8 @@ mod tests {
             avg_cadence_rpm: 85.0,
             hr_zone_sec: [0.0; 5],
             workout_name: None,
+            paused_sec: 0.0,
+            pause_count: 0,
         };
 
         let route = flat_route(1000.0);

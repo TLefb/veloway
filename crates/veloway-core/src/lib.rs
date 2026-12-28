@@ -81,7 +81,9 @@ pub use types::{
     RideTelemetry, RouteDetail, RoutePoint, RouteSummary, SensorState, SimulatorInput,
     StreetViewProvider, SystemCapabilities, UserProfile, VisualMode, WorkoutBlock, WorkoutPreset,
 };
-pub use video_cache::{cache_and_optimize_route_video, is_ffmpeg_available};
+pub use video_cache::{
+    cache_and_optimize_route_video, is_ffmpeg_available, optimize_local_video_file,
+};
 pub use workout::{
     all_workouts, builtin_workouts, find_workout, find_workout_with_storage, parse_zwo_workout,
     WorkoutRunner,

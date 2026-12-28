@@ -23,7 +23,7 @@ const PLAYBACK_RATE_EMA_ALPHA: f64 = 0.12;
 const FTMS_INTERVAL_SEC: f64 = 1.0;
 const SAMPLE_INTERVAL_SEC: f64 = 1.0;
 const LIVE_GAIN_HYSTERESIS_M: f64 = 1.5;
-const AUTO_PAUSE_DELAY_SEC: f64 = 5.0;
+const AUTO_PAUSE_DELAY_SEC: f64 = 3.0;
 const POWER_WINDOW_SEC: f64 = 3.0;
 const NP_WINDOW_SAMPLES: usize = 30;
 const CHECKPOINT_MIN_DIST_M: f64 = 300.0;
@@ -136,6 +136,9 @@ pub struct RideEngine {
     idle_zero_sec: f64,
     has_pedaled: bool,
     auto_paused: bool,
+    committed_paused_sec: f64,
+    committed_pause_count: u32,
+    pending_pause_sec: f64,
     max_power_w: f64,
     max_hr_bpm: Option<u16>,
     last_telemetry: RideTelemetry,
@@ -189,6 +192,9 @@ impl RideEngine {
             idle_zero_sec: 0.0,
             has_pedaled: false,
             auto_paused: false,
+            committed_paused_sec: 0.0,
+            committed_pause_count: 0,
+            pending_pause_sec: 0.0,
             max_power_w: 0.0,
             max_hr_bpm: None,
             last_telemetry: RideTelemetry::default(),
@@ -354,6 +360,9 @@ impl RideEngine {
         self.idle_zero_sec = 0.0;
         self.has_pedaled = false;
         self.auto_paused = false;
+        self.committed_paused_sec = 0.0;
+        self.committed_pause_count = 0;
+        self.pending_pause_sec = 0.0;
         self.max_power_w = 0.0;
         self.max_hr_bpm = None;
 
@@ -404,6 +413,9 @@ impl RideEngine {
             workout: workout_snapshot,
             vam_mph: None,
             remaining_elevation_gain_m,
+            paused_sec: 0.0,
+            current_pause_sec: 0.0,
+            pause_count: 0,
         };
 
         self.active_route = Some(route);
@@ -435,6 +447,14 @@ impl RideEngine {
         Ok(self.last_telemetry.clone())
     }
 
+    fn commit_pending_pause(&mut self) {
+        if self.pending_pause_sec > 0.0 {
+            self.committed_paused_sec += self.pending_pause_sec;
+            self.committed_pause_count += 1;
+            self.pending_pause_sec = 0.0;
+        }
+    }
+
     pub fn pause_ride(&mut self) -> Result<RideTelemetry> {
         if self.state != RideState::Running {
             return Err(VelowayError::InvalidState(
@@ -456,6 +476,9 @@ impl RideEngine {
         self.last_telemetry.auto_paused = false;
         self.last_telemetry.video_playback_rate = 0.0;
         self.last_telemetry.vam_mph = None;
+        self.last_telemetry.current_pause_sec = self.pending_pause_sec;
+        self.last_telemetry.paused_sec = self.committed_paused_sec;
+        self.last_telemetry.pause_count = self.committed_pause_count;
         Ok(self.last_telemetry.clone())
     }
 
@@ -465,6 +488,7 @@ impl RideEngine {
                 "Impossible de reprendre : la sortie n'est pas en pause".to_string(),
             ));
         }
+        self.commit_pending_pause();
         self.state = RideState::Running;
         self.auto_paused = false;
         self.idle_zero_sec = 0.0;
@@ -474,6 +498,9 @@ impl RideEngine {
         }
         self.last_telemetry.state = RideState::Running;
         self.last_telemetry.auto_paused = false;
+        self.last_telemetry.paused_sec = self.committed_paused_sec;
+        self.last_telemetry.pause_count = self.committed_pause_count;
+        self.last_telemetry.current_pause_sec = 0.0;
         Ok(self.last_telemetry.clone())
     }
 
@@ -482,6 +509,18 @@ impl RideEngine {
         dt_sec: f64,
         reading: &SensorReading,
     ) -> (RideTelemetry, Option<TrainerCommand>) {
+        if self.state == RideState::Paused && dt_sec > 0.0 {
+            if self.has_pedaled || self.elapsed_sec > 0.0 {
+                self.pending_pause_sec += dt_sec;
+            }
+            self.last_telemetry.state = RideState::Paused;
+            self.last_telemetry.video_playback_rate = 0.0;
+            self.last_telemetry.current_pause_sec = self.pending_pause_sec;
+            self.last_telemetry.paused_sec = self.committed_paused_sec;
+            self.last_telemetry.pause_count = self.committed_pause_count;
+            return (self.last_telemetry.clone(), None);
+        }
+
         if self.state != RideState::Running || dt_sec <= 0.0 {
             self.last_telemetry.state = self.state;
             if self.state != RideState::Running {
@@ -499,6 +538,7 @@ impl RideEngine {
                 self.has_pedaled = true;
                 self.idle_zero_sec = 0.0;
                 if self.auto_paused {
+                    self.commit_pending_pause();
                     self.auto_paused = false;
                     self.ftms_initialized = false;
                     if self.workout.as_ref().is_some_and(|w| !w.is_completed()) {
@@ -510,6 +550,7 @@ impl RideEngine {
                 self.idle_zero_sec += dt_sec;
                 if self.idle_zero_sec >= AUTO_PAUSE_DELAY_SEC {
                     self.auto_paused = true;
+                    self.pending_pause_sec += dt_sec;
                     self.speed_mps = 0.0;
                     self.smoothed_vam_mph = None;
                     self.video_playback_rate = 0.0;
@@ -524,6 +565,9 @@ impl RideEngine {
                     self.last_telemetry.auto_paused = true;
                     self.last_telemetry.eta_sec = None;
                     self.last_telemetry.vam_mph = None;
+                    self.last_telemetry.current_pause_sec = self.pending_pause_sec;
+                    self.last_telemetry.paused_sec = self.committed_paused_sec;
+                    self.last_telemetry.pause_count = self.committed_pause_count;
                     if !was_auto_paused {
                         self.sent_grade_pct = 0.0;
                         self.last_telemetry.sent_grade_pct = 0.0;
@@ -536,6 +580,9 @@ impl RideEngine {
                 }
             }
         } else {
+            if self.auto_paused {
+                self.commit_pending_pause();
+            }
             self.auto_paused = false;
             self.idle_zero_sec = 0.0;
         }
@@ -803,6 +850,9 @@ impl RideEngine {
             workout: workout_snapshot,
             vam_mph,
             remaining_elevation_gain_m,
+            paused_sec: self.committed_paused_sec,
+            current_pause_sec: 0.0,
+            pause_count: self.committed_pause_count,
         };
 
         self.last_telemetry = telemetry.clone();
@@ -907,6 +957,8 @@ impl RideEngine {
             avg_cadence_rpm,
             hr_zone_sec: self.hr_zone_sec,
             workout_name,
+            paused_sec: self.committed_paused_sec,
+            pause_count: self.committed_pause_count,
         };
 
         self.storage.append_ride(record.clone())?;
@@ -915,12 +967,18 @@ impl RideEngine {
         self.smoothed_vam_mph = None;
         self.auto_paused = false;
         self.idle_zero_sec = 0.0;
+        self.committed_paused_sec = 0.0;
+        self.committed_pause_count = 0;
+        self.pending_pause_sec = 0.0;
         self.video_playback_rate = 0.0;
         self.last_telemetry.state = RideState::Finished;
         self.last_telemetry.auto_paused = false;
         self.last_telemetry.video_playback_rate = 0.0;
         self.last_telemetry.workout = None;
         self.last_telemetry.vam_mph = None;
+        self.last_telemetry.paused_sec = record.paused_sec;
+        self.last_telemetry.current_pause_sec = 0.0;
+        self.last_telemetry.pause_count = record.pause_count;
 
         Ok(record)
     }
@@ -1260,5 +1318,162 @@ mod tests {
         assert!(saw_vam);
         assert_eq!(final_tel.state, RideState::Finished);
         assert!(final_tel.remaining_elevation_gain_m.abs() < 1e-6);
+    }
+
+    #[test]
+    fn mid_ride_auto_pause_is_counted_when_pedaling_resumes() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Storage::new(dir.path().to_path_buf());
+        let library = RouteLibrary::new(storage.routes_dir());
+        ensure_demo_routes(&library).expect("seed demos");
+
+        let mut engine = RideEngine::new(storage, library).expect("engine");
+        let _ = engine
+            .start_ride("alpe-dhuez-21-virages", GhostConfig::None)
+            .expect("start ride");
+
+        let pedaling = SensorReading {
+            power_w: 220.0,
+            cadence_rpm: 85.0,
+            heart_rate_bpm: Some(145),
+            trainer_speed_kmh: 0.0,
+        };
+        let idle = SensorReading::default();
+
+        for _ in 0..5 {
+            let _ = engine.tick(1.0, &pedaling);
+        }
+
+        let (t1, _) = engine.tick(1.0, &idle);
+        assert!(!t1.auto_paused);
+        let (t2, _) = engine.tick(1.0, &idle);
+        assert!(!t2.auto_paused);
+        let (t3, cmd3) = engine.tick(1.0, &idle);
+        assert!(t3.auto_paused);
+        assert_eq!(cmd3, Some(TrainerCommand::SimGrade(0.0)));
+        assert!((t3.current_pause_sec - 1.0).abs() < 1e-6);
+        assert_eq!(t3.pause_count, 0);
+
+        for _ in 0..4 {
+            let (t_idle, _) = engine.tick(1.0, &idle);
+            assert!(t_idle.auto_paused);
+        }
+        let paused_tel = engine.telemetry();
+        assert!((paused_tel.current_pause_sec - 5.0).abs() < 1e-6);
+        assert!((paused_tel.paused_sec - 0.0).abs() < 1e-6);
+        assert_eq!(paused_tel.pause_count, 0);
+
+        let (resumed, _) = engine.tick(1.0, &pedaling);
+        assert!(!resumed.auto_paused);
+        assert!((resumed.current_pause_sec - 0.0).abs() < 1e-6);
+        assert!((resumed.paused_sec - 5.0).abs() < 1e-6);
+        assert_eq!(resumed.pause_count, 1);
+
+        for _ in 0..4 {
+            let _ = engine.tick(1.0, &pedaling);
+        }
+
+        let record = engine.finish_ride().expect("finish ride");
+        assert!((record.paused_sec - 5.0).abs() < 1e-6);
+        assert_eq!(record.pause_count, 1);
+    }
+
+    #[test]
+    fn trailing_auto_pause_before_finish_is_not_counted() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Storage::new(dir.path().to_path_buf());
+        let library = RouteLibrary::new(storage.routes_dir());
+        ensure_demo_routes(&library).expect("seed demos");
+
+        let mut engine = RideEngine::new(storage, library).expect("engine");
+        let _ = engine
+            .start_ride("alpe-dhuez-21-virages", GhostConfig::None)
+            .expect("start ride");
+
+        let pedaling = SensorReading {
+            power_w: 230.0,
+            cadence_rpm: 88.0,
+            heart_rate_bpm: Some(150),
+            trainer_speed_kmh: 0.0,
+        };
+        let idle = SensorReading::default();
+
+        for _ in 0..8 {
+            let _ = engine.tick(1.0, &pedaling);
+        }
+        for _ in 0..10 {
+            let _ = engine.tick(1.0, &idle);
+        }
+
+        let tel = engine.telemetry();
+        assert!(tel.auto_paused);
+        assert!((tel.current_pause_sec - 8.0).abs() < 1e-6);
+        assert!((tel.paused_sec - 0.0).abs() < 1e-6);
+        assert_eq!(tel.pause_count, 0);
+
+        let record = engine.finish_ride().expect("finish ride");
+        assert!((record.paused_sec - 0.0).abs() < 1e-6);
+        assert_eq!(record.pause_count, 0);
+    }
+
+    #[test]
+    fn combined_mid_ride_pause_and_trailing_pause_counts_only_mid_ride_pause() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Storage::new(dir.path().to_path_buf());
+        let library = RouteLibrary::new(storage.routes_dir());
+        ensure_demo_routes(&library).expect("seed demos");
+
+        let mut engine = RideEngine::new(storage, library).expect("engine");
+        let _ = engine
+            .start_ride("alpe-dhuez-21-virages", GhostConfig::None)
+            .expect("start ride");
+
+        let pedaling = SensorReading {
+            power_w: 240.0,
+            cadence_rpm: 86.0,
+            heart_rate_bpm: Some(152),
+            trainer_speed_kmh: 0.0,
+        };
+        let idle = SensorReading::default();
+
+        for _ in 0..6 {
+            let _ = engine.tick(1.0, &pedaling);
+        }
+
+        for _ in 0..6 {
+            let _ = engine.tick(1.0, &idle);
+        }
+        assert!(engine.telemetry().auto_paused);
+        assert!((engine.telemetry().current_pause_sec - 4.0).abs() < 1e-6);
+
+        let (resumed, _) = engine.tick(1.0, &pedaling);
+        assert!(!resumed.auto_paused);
+        assert!((resumed.paused_sec - 4.0).abs() < 1e-6);
+        assert_eq!(resumed.pause_count, 1);
+
+        for _ in 0..5 {
+            let _ = engine.tick(1.0, &pedaling);
+        }
+
+        for _ in 0..5 {
+            let _ = engine.tick(1.0, &idle);
+        }
+        assert!(engine.telemetry().auto_paused);
+        assert!((engine.telemetry().current_pause_sec - 3.0).abs() < 1e-6);
+
+        let paused = engine.pause_ride().expect("manual pause after auto-pause");
+        assert_eq!(paused.state, RideState::Paused);
+        assert!((paused.current_pause_sec - 3.0).abs() < 1e-6);
+
+        for _ in 0..4 {
+            let (p_tel, cmd) = engine.tick(1.0, &idle);
+            assert_eq!(p_tel.state, RideState::Paused);
+            assert!(cmd.is_none());
+        }
+        assert!((engine.telemetry().current_pause_sec - 7.0).abs() < 1e-6);
+
+        let record = engine.finish_ride().expect("finish ride");
+        assert!((record.paused_sec - 4.0).abs() < 1e-6);
+        assert_eq!(record.pause_count, 1);
     }
 }

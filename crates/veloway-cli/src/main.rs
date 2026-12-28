@@ -82,8 +82,6 @@ enum Commands {
     OptimizeVideo {
         route_id: String,
         #[arg(long)]
-        no_smooth: bool,
-        #[arg(long)]
         data_dir: Option<PathBuf>,
     },
     Serve {
@@ -190,12 +188,8 @@ async fn main() -> Result<()> {
                 cmd_catalog_download(&resolve_data_dir(data_dir), &id).await?;
             }
         },
-        Commands::OptimizeVideo {
-            route_id,
-            no_smooth,
-            data_dir,
-        } => {
-            cmd_optimize_video(&resolve_data_dir(data_dir), &route_id, !no_smooth).await?;
+        Commands::OptimizeVideo { route_id, data_dir } => {
+            cmd_optimize_video(&resolve_data_dir(data_dir), &route_id).await?;
         }
         Commands::Serve {
             host,

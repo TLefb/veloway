@@ -280,6 +280,7 @@ async fn http_api_end_to_end_profile_routes_and_ride_lifecycle() {
         .await
         .expect("paused json");
     assert!((still_paused.distance_m - dist_at_pause).abs() < 1e-6);
+    assert!(still_paused.current_pause_sec > 0.0);
 
     let resumed: RideTelemetry = client
         .post(format!("{base}/api/ride/resume"))
@@ -310,6 +311,8 @@ async fn http_api_end_to_end_profile_routes_and_ride_lifecycle() {
     assert!(record.previous_best_sec.is_none());
     assert!(record.distance_m > dist_at_pause);
     assert!(record.avg_power_w > 200.0);
+    assert_eq!(record.pause_count, 1);
+    assert!(record.paused_sec > 0.0);
 
     let history: Vec<RideRecord> = client
         .get(format!("{base}/api/history"))
@@ -1329,9 +1332,35 @@ async fn resistance_test_weekly_goal_clamping_and_history_deletion_api() {
 
 #[tokio::test]
 async fn system_capabilities_remote_stream_and_cache_video_api_work() {
+    use std::process::Command as StdCommand;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let mp4_body: Vec<u8> = (0..12_288usize).map(|i| ((i * 17) % 251) as u8).collect();
+    let dir = tempdir().expect("tempdir");
+    let has_ffmpeg = veloway_core::is_ffmpeg_available();
+    let mp4_body: Vec<u8> = if has_ffmpeg {
+        let sample_mp4 = dir.path().join("upstream_sample.mp4");
+        let status = StdCommand::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1:size=320x180:rate=25",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&sample_mp4)
+            .status()
+            .expect("generate sample mp4");
+        assert!(status.success());
+        fs::read(&sample_mp4).expect("read generated mp4")
+    } else {
+        (0..12_288usize).map(|i| ((i * 17) % 251) as u8).collect()
+    };
     let upstream_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let upstream_addr = upstream_listener.local_addr().expect("addr");
     let upstream_bytes = mp4_body.clone();
@@ -1382,7 +1411,6 @@ async fn system_capabilities_remote_stream_and_cache_video_api_work() {
         }
     });
 
-    let dir = tempdir().expect("tempdir");
     let storage = Storage::new(dir.path().to_path_buf());
     let library = RouteLibrary::new(storage.routes_dir());
     let route_id = "remote-cache-route";
@@ -1427,7 +1455,7 @@ async fn system_capabilities_remote_stream_and_cache_video_api_work() {
         .json()
         .await
         .expect("capabilities json");
-    let _ = caps.ffmpeg_available;
+    assert_eq!(caps.ffmpeg_available, has_ffmpeg);
 
     let head_resp = client
         .head(format!("{base}/media/remote-stream/{route_id}"))
@@ -1462,7 +1490,6 @@ async fn system_capabilities_remote_stream_and_cache_video_api_work() {
 
     let cached: RouteSummary = client
         .post(format!("{base}/api/routes/{route_id}/cache-video"))
-        .json(&json!({ "smooth60fps": false }))
         .send()
         .await
         .expect("cache video")
@@ -1472,7 +1499,21 @@ async fn system_capabilities_remote_stream_and_cache_video_api_work() {
         .await
         .expect("cache json");
     assert!(cached.video_cached_local);
-    assert!(!cached.video_optimized_60fps);
+    assert_eq!(cached.video_optimized_60fps, has_ffmpeg);
+
+    let cached_empty_obj: RouteSummary = client
+        .post(format!("{base}/api/routes/{route_id}/cache-video"))
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("cache video empty json")
+        .error_for_status()
+        .expect("cache empty json ok")
+        .json()
+        .await
+        .expect("cache empty json parse");
+    assert!(cached_empty_obj.video_cached_local);
+    assert_eq!(cached_empty_obj.video_optimized_60fps, has_ffmpeg);
 
     let detail: RouteDetail = client
         .get(format!("{base}/api/routes/{route_id}"))
@@ -1482,10 +1523,12 @@ async fn system_capabilities_remote_stream_and_cache_video_api_work() {
         .json()
         .await
         .expect("detail json");
-    assert_eq!(
-        detail.video_url.as_deref(),
-        Some("/media/remote-cache-route/video.mp4")
-    );
+    let expected_url = if has_ffmpeg {
+        "/media/remote-cache-route/video_60fps.mp4"
+    } else {
+        "/media/remote-cache-route/video.mp4"
+    };
+    assert_eq!(detail.video_url.as_deref(), Some(expected_url));
 
     upstream_task.abort();
     server.shutdown();
