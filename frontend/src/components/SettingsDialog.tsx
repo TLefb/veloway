@@ -7,6 +7,8 @@ import type {
 } from "../types";
 import { CloseIcon, DownloadIcon } from "./Icons";
 
+const DEFAULT_REMOTE_DEBUG_URL = "https://veloway.homylab.dev/v1/telemetry";
+
 interface SettingsDialogProps {
   open: boolean;
   profile: UserProfile;
@@ -51,20 +53,32 @@ export function SettingsDialog({
   const slopeId = useId();
   const autoPauseId = useId();
   const simToggleId = useId();
+  const remoteDebugToggleId = useId();
+  const remoteDebugHintId = useId();
+  const remoteDebugUrlId = useId();
+  const remoteDebugTokenId = useId();
 
   const normalizeDraft = (source: UserProfile): UserProfile => ({
     ...source,
     ftpWatts: source.ftpWatts ?? 200,
     autoPause: source.autoPause ?? true,
     weeklyGoalKm: source.weeklyGoalKm ?? 80,
+    remoteDebugEnabled: Boolean(source.remoteDebugEnabled),
+    remoteDebugUrl:
+      source.remoteDebugUrl && source.remoteDebugUrl.trim().length > 0
+        ? source.remoteDebugUrl
+        : DEFAULT_REMOTE_DEBUG_URL,
+    remoteDebugToken: source.remoteDebugToken ?? "",
   });
 
   const [draft, setDraft] = useState<UserProfile>(() => normalizeDraft(profile));
+  const [showRemoteToken, setShowRemoteToken] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) {
       setDraft(normalizeDraft(profile));
+      setShowRemoteToken(false);
       setErrorMsg(null);
     }
   }, [open, profile]);
@@ -75,6 +89,10 @@ export function SettingsDialog({
     try {
       await onSave({
         ...draft,
+        remoteDebugEnabled: Boolean(draft.remoteDebugEnabled),
+        remoteDebugUrl:
+          (draft.remoteDebugUrl ?? "").trim() || DEFAULT_REMOTE_DEBUG_URL,
+        remoteDebugToken: (draft.remoteDebugToken ?? "").trim(),
         streetViewProvider: profile.streetViewProvider,
         googleStreetViewApiKey: profile.googleStreetViewApiKey,
       });
@@ -375,6 +393,85 @@ export function SettingsDialog({
                 ) : null}
               </div>
             </div>
+
+            <div className="toggle-row">
+              <div>
+                <label
+                  htmlFor={remoteDebugToggleId}
+                  className="toggle-row-title"
+                >
+                  Envoyer le flux de debug vers Homy
+                </label>
+                <p id={remoteDebugHintId} className="toggle-row-hint">
+                  Transmet les trames Bluetooth brutes et la télémétrie toutes les 3 s vers votre serveur Homy pour diagnostiquer le home-trainer.
+                </p>
+              </div>
+              <input
+                id={remoteDebugToggleId}
+                type="checkbox"
+                className="switch-input"
+                aria-describedby={remoteDebugHintId}
+                checked={Boolean(draft.remoteDebugEnabled)}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    remoteDebugEnabled: e.target.checked,
+                  })
+                }
+              />
+            </div>
+
+            {draft.remoteDebugEnabled && (
+              <div className="settings-debug-fields">
+                <div className="form-field">
+                  <label htmlFor={remoteDebugUrlId}>
+                    URL du collecteur Homy
+                  </label>
+                  <input
+                    id={remoteDebugUrlId}
+                    type="url"
+                    autoComplete="off"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    placeholder={DEFAULT_REMOTE_DEBUG_URL}
+                    value={draft.remoteDebugUrl ?? DEFAULT_REMOTE_DEBUG_URL}
+                    onChange={(e) =>
+                      setDraft({ ...draft, remoteDebugUrl: e.target.value })
+                    }
+                    required
+                  />
+                </div>
+
+                <div className="form-field">
+                  <label htmlFor={remoteDebugTokenId}>
+                    Clé d&apos;accès (token Bearer)
+                  </label>
+                  <div className="token-input-row">
+                    <input
+                      id={remoteDebugTokenId}
+                      type={showRemoteToken ? "text" : "password"}
+                      autoComplete="off"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      value={draft.remoteDebugToken ?? ""}
+                      onChange={(e) =>
+                        setDraft({ ...draft, remoteDebugToken: e.target.value })
+                      }
+                    />
+                    <button
+                      type="button"
+                      className="btn btn--secondary btn--compact"
+                      aria-pressed={showRemoteToken}
+                      onClick={() => setShowRemoteToken((prev) => !prev)}
+                    >
+                      {showRemoteToken ? "Masquer" : "Afficher"}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </section>
         </div>
 

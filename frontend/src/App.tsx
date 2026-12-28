@@ -41,6 +41,9 @@ const DEFAULT_PROFILE: UserProfile = {
   useSimulator: false,
   routesDir: "",
   weeklyGoalKm: 80,
+  remoteDebugEnabled: false,
+  remoteDebugUrl: "https://veloway.homylab.dev/v1/telemetry",
+  remoteDebugToken: "",
 };
 
 const DEFAULT_SENSORS: SensorState = {
@@ -108,6 +111,14 @@ function normalizeProfile(loaded: UserProfile): UserProfile {
     ftpWatts: loaded.ftpWatts ?? DEFAULT_PROFILE.ftpWatts,
     autoPause: loaded.autoPause ?? DEFAULT_PROFILE.autoPause,
     weeklyGoalKm: loaded.weeklyGoalKm ?? DEFAULT_PROFILE.weeklyGoalKm,
+    remoteDebugEnabled:
+      loaded.remoteDebugEnabled ?? DEFAULT_PROFILE.remoteDebugEnabled,
+    remoteDebugUrl:
+      loaded.remoteDebugUrl && loaded.remoteDebugUrl.trim().length > 0
+        ? loaded.remoteDebugUrl
+        : DEFAULT_PROFILE.remoteDebugUrl,
+    remoteDebugToken:
+      loaded.remoteDebugToken ?? DEFAULT_PROFILE.remoteDebugToken,
   };
 }
 

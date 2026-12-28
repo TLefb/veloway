@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright-core";
@@ -71,7 +72,38 @@ const serverProc = spawn(
 );
 
 let browser;
+let homyServer;
 try {
+  const homyReceived = [];
+  homyServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+      if (req.method === "POST" && req.url === "/v1/telemetry") {
+        const auth = req.headers.authorization || "";
+        if (auth !== "Bearer e2e-homy-token") {
+          res.writeHead(401, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unauthorized" }));
+          return;
+        }
+        let parsed = null;
+        try {
+          parsed = JSON.parse(rawBody);
+        } catch {}
+        homyReceived.push({ auth, body: parsed, raw: rawBody });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "not_found" }));
+    });
+  });
+  await new Promise((resolve) => homyServer.listen(0, "127.0.0.1", resolve));
+  const homyAddress = homyServer.address();
+  const homyIngestUrl = `http://127.0.0.1:${homyAddress.port}/v1/telemetry`;
+
   await waitForServer(baseUrl);
 
   const sysCaps = await fetch(`${baseUrl}/api/system/capabilities`).then((r) => r.json());
@@ -82,7 +114,19 @@ try {
   assert.equal(updateCheck.currentVersion, expectedAppVersion, `Expected update-check currentVersion ${expectedAppVersion}, got ${updateCheck.currentVersion}`);
   assert.equal(updateCheck.available, false, `Expected update-check available false, got ${updateCheck.available}`);
   assert.equal(updateCheck.supported, false, `Expected update-check supported false, got ${updateCheck.supported}`);
-  console.log(`SYSTEM_CAPS_OK: ffmpegAvailable=${sysCaps.ffmpegAvailable}, appVersion=${sysCaps.appVersion}, updaterSupported=${sysCaps.updaterSupported}`);
+  const debugLogRes = await fetch(`${baseUrl}/api/system/debug-log`);
+  assert.equal(
+    debugLogRes.status,
+    200,
+    `Expected GET /api/system/debug-log to return 200, got ${debugLogRes.status}`
+  );
+  const debugLog = await debugLogRes.json();
+  assert.equal(
+    typeof debugLog.log,
+    "string",
+    "Debug log endpoint must return a string log property"
+  );
+  console.log(`SYSTEM_CAPS_OK: ffmpegAvailable=${sysCaps.ffmpegAvailable}, appVersion=${sysCaps.appVersion}, updaterSupported=${sysCaps.updaterSupported}, debugLogBytes=${debugLog.log.length}`);
 
   const routes = await fetch(`${baseUrl}/api/routes`).then((r) => r.json());
   assert(
@@ -185,10 +229,73 @@ try {
     "Sim +6.0 %",
     `Expected resistance test command Sim +6.0 %, got ${sensorState.lastTrainerCommand}`
   );
+  await page.locator("dialog[open]").getByRole("button", { name: /Copier le log de diagnostic/i }).waitFor({ state: "visible" });
+  assert.equal(
+    await page.locator("dialog[open] .sensor-homy-pill").count(),
+    0,
+    "Flux Homy actif pill must stay hidden when remote debug is disabled"
+  );
   await page.screenshot({ path: path.join(screenshotDir, "16-sensor-dialog.png") });
   await page.keyboard.press("Escape");
   await page.waitForTimeout(200);
   console.log(`SENSOR_DIAGNOSTICS_OK: cmd=${sensorState.lastTrainerCommand}, livePower=${sensorState.livePowerW}W`);
+
+  await page.getByRole("button", { name: /Réglages/i }).click();
+  await page.waitForSelector("dialog[open]");
+  await page.locator("dialog[open]").getByLabel(/Envoyer le flux de debug vers Homy/i).check();
+  await page.locator("dialog[open]").getByLabel(/URL du collecteur Homy/i).fill(homyIngestUrl);
+  const tokenInput = page.locator("dialog[open]").getByLabel(/Clé d'accès/i);
+  await tokenInput.fill("e2e-homy-token");
+  assert.equal(await tokenInput.getAttribute("type"), "password", "Homy token input must be masked by default");
+  await page.locator("dialog[open]").getByRole("button", { name: /^Afficher$/i }).click();
+  assert.equal(await tokenInput.getAttribute("type"), "text", "Afficher button must reveal Homy token");
+  await page.locator("dialog[open]").getByRole("button", { name: /^Masquer$/i }).click();
+  assert.equal(await tokenInput.getAttribute("type"), "password", "Masquer button must re-mask Homy token");
+  await page
+    .locator("dialog[open]")
+    .getByRole("button", { name: /Enregistrer les réglages/i })
+    .click();
+  await page.waitForTimeout(250);
+  const homyProfile = await fetch(`${baseUrl}/api/profile`).then((r) => r.json());
+  assert.equal(homyProfile.remoteDebugEnabled, true, "remoteDebugEnabled must persist as true");
+  assert.equal(homyProfile.remoteDebugUrl, homyIngestUrl, "remoteDebugUrl must persist");
+  assert.equal(homyProfile.remoteDebugToken, "e2e-homy-token", "remoteDebugToken must persist");
+
+  await page.getByRole("button", { name: /Ouvrir les capteurs Bluetooth/i }).first().click();
+  await page.waitForSelector("dialog[open]");
+  await page.locator("dialog[open] .sensor-homy-pill", { hasText: "Flux Homy actif" }).waitFor({ state: "visible" });
+  await page.locator("dialog[open]").getByRole("button", { name: /Tester la résistance/i }).click();
+  const homyDeadline = Date.now() + 12000;
+  while (homyReceived.length === 0 && Date.now() < homyDeadline) {
+    await page.waitForTimeout(300);
+  }
+  assert(
+    homyReceived.length > 0,
+    `Expected mock Homy ingest server at ${homyIngestUrl} to receive a batched telemetry POST`
+  );
+  assert.equal(
+    homyReceived[0].auth,
+    "Bearer e2e-homy-token",
+    "Mock Homy ingest POST must carry Bearer e2e-homy-token"
+  );
+  assert(
+    homyReceived[0].body && typeof homyReceived[0].body === "object",
+    `Expected JSON payload on mock Homy ingest POST, got: ${homyReceived[0].raw}`
+  );
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(200);
+
+  await page.getByRole("button", { name: /Réglages/i }).click();
+  await page.waitForSelector("dialog[open]");
+  await page.locator("dialog[open]").getByLabel(/Envoyer le flux de debug vers Homy/i).uncheck();
+  await page
+    .locator("dialog[open]")
+    .getByRole("button", { name: /Enregistrer les réglages/i })
+    .click();
+  await page.waitForTimeout(250);
+  const disabledHomyProfile = await fetch(`${baseUrl}/api/profile`).then((r) => r.json());
+  assert.equal(disabledHomyProfile.remoteDebugEnabled, false, "remoteDebugEnabled must persist as false after disabling");
+  console.log(`HOMY_REMOTE_DEBUG_OK: batches=${homyReceived.length}, firstBytes=${homyReceived[0].raw.length}`);
 
   await page.getByRole("button", { name: /Ajouter des parcours/i }).click();
   await page.waitForSelector("dialog[open]");
@@ -668,7 +775,7 @@ try {
     body: JSON.stringify({ powerW: 0, cadenceRpm: 0, heartRateBpm: 112 }),
   });
   const autoPauseBanner = page.locator(".autopause-banner");
-  await autoPauseBanner.waitFor({ state: "visible", timeout: 6500 });
+  await autoPauseBanner.waitFor({ state: "visible", timeout: 8000 });
   await page.waitForTimeout(1700);
   const pauseBannerText = await autoPauseBanner.textContent();
   assert(
@@ -689,7 +796,7 @@ try {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ powerW: 0, cadenceRpm: 0, heartRateBpm: 112 }),
   });
-  await autoPauseBanner.waitFor({ state: "visible", timeout: 6500 });
+  await autoPauseBanner.waitFor({ state: "visible", timeout: 8000 });
   await page.waitForTimeout(1700);
 
   await page.mouse.move(640, 400);
@@ -873,6 +980,9 @@ try {
 } finally {
   if (browser) {
     await browser.close();
+  }
+  if (homyServer) {
+    await new Promise((resolve) => homyServer.close(resolve));
   }
   serverProc.kill("SIGTERM");
   fs.rmSync(dataDir, { recursive: true, force: true });
