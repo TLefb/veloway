@@ -29,7 +29,7 @@ Conçue pour rester fluide sur un PC sans carte graphique dédiée (cible de ré
 
 ## Installation sous Windows
 
-1. Télécharger l'installeur Windows (**`Veloway_<version>_x64-setup.exe`** NSIS recommandé, ou **`.msi`**) ainsi que `veloway-cli.exe` depuis la page [GitHub Releases](https://github.com/TLefb/veloway/releases/latest).
+1. Ouvrir la page de téléchargement **[https://tlefb.github.io/veloway/](https://tlefb.github.io/veloway/)** (ou directement [GitHub Releases](https://github.com/TLefb/veloway/releases/latest)) et télécharger l'installeur **`Veloway_<version>_x64-setup.exe`** (NSIS recommandé, ou **`.msi`**).
 2. Lancer l'installeur **Veloway** : l'installation s'effectue en mode **utilisateur courant (`currentUser`)**, **sans droits administrateur**, en français par défaut (dossier Démarrer `Veloway`, WebView2 téléchargé automatiquement si absent).
 3. *(Optionnel — recommandé pour l'optimisation automatique 1080p 60 fps des vidéos locales)* Installer FFmpeg en une commande dans PowerShell (ou placer `ffmpeg.exe` à côté de `Veloway.exe`) :
    ```powershell

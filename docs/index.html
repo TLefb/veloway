@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <meta
+      name="description"
+      content="Téléchargez Veloway pour Windows : simulateur de cyclisme indoor gratuit et sans abonnement, 116 parcours vidéo HD, compatible Tacx Flux 2 et Polar H10 en Bluetooth."
+    />
+    <title>Veloway — Télécharger pour Windows</title>
+    <link rel="icon" type="image/png" href="assets/veloway-icon.png" />
+    <link rel="stylesheet" href="styles.css" />
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="container header-inner">
+        <a href="#top" class="brand" aria-label="Veloway, accueil">
+          <img
+            src="assets/veloway-icon.png"
+            alt=""
+            width="32"
+            height="32"
+            class="brand-icon"
+          />
+          <span class="brand-name">Veloway</span>
+        </a>
+
+        <nav aria-label="Liens principaux" class="header-nav">
+          <a href="#installation">Installation</a>
+          <a href="#apercu">Aperçu</a>
+          <a
+            href="https://github.com/TLefb/veloway/releases"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Notes de version
+          </a>
+          <a
+            href="https://github.com/TLefb/veloway"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            GitHub
+          </a>
+        </nav>
+      </div>
+    </header>
+
+    <main id="top">
+      <section class="hero" aria-labelledby="hero-title">
+        <div class="container hero-grid">
+          <div class="hero-copy">
+            <h1 id="hero-title" class="hero-title">
+              Roulez sur de vraies routes depuis votre salon.
+            </h1>
+
+            <p class="hero-lead">
+              Veloway est un simulateur de cyclisme indoor gratuit, en français
+              et sans abonnement. Branchez votre Tacx Flux 2 et votre ceinture
+              Polar H10 en Bluetooth, choisissez un col parmi 116 parcours vidéo
+              HD, et pédalez.
+            </p>
+
+            <div class="download-block">
+              <a
+                id="download-exe-btn"
+                class="download-cta"
+                href="https://github.com/TLefb/veloway/releases/download/v1.0.0/Veloway_1.0.0_x64-setup.exe"
+              >
+                <svg
+                  width="22"
+                  height="22"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2.2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M12 3v12" />
+                  <path d="m7 10 5 5 5-5" />
+                  <path d="M5 21h14" />
+                </svg>
+                <span class="download-cta-text">
+                  <span id="download-cta-label">Télécharger pour Windows</span>
+                  <span id="download-cta-meta" class="download-cta-meta tabular">
+                    Version 1.0.0 — Windows 10/11 (64 bits)
+                  </span>
+                </span>
+              </a>
+
+              <p class="download-sublinks">
+                <a
+                  id="download-msi-link"
+                  href="https://github.com/TLefb/veloway/releases/download/v1.0.0/Veloway_1.0.0_x64_en-US.msi"
+                >
+                  Paquet MSI
+                </a>
+                <span aria-hidden="true">/</span>
+                <a
+                  id="release-notes-link"
+                  href="https://github.com/TLefb/veloway/releases/latest"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Toutes les versions
+                </a>
+              </p>
+              <p id="release-date-meta" class="download-release-note tabular">
+                Installation sans droits administrateur
+              </p>
+            </div>
+
+            <dl class="facts-strip">
+              <div class="fact-item">
+                <dt>Parcours vidéo HD</dt>
+                <dd class="tabular">116 (dont 102 en France)</dd>
+              </div>
+              <div class="fact-item">
+                <dt>Capteurs Bluetooth</dt>
+                <dd>FTMS (Tacx) et HRS (Polar)</dd>
+              </div>
+              <div class="fact-item">
+                <dt>Mises à jour</dt>
+                <dd>Automatiques et signées</dd>
+              </div>
+            </dl>
+          </div>
+
+          <figure class="hero-stage">
+            <img
+              src="assets/cockpit-alpe-dhuez.webp"
+              alt="Cockpit en sortie sur l'Alpe d'Huez dans Veloway : vitesse, puissance, fréquence cardiaque, pente, minimap en direct et profil d'altitude sur vidéo HD"
+              width="1280"
+              height="800"
+              fetchpriority="high"
+            />
+            <figcaption>
+              Alpe d'Huez — cockpit épuré, zéro souris nécessaire pendant l'effort.
+            </figcaption>
+          </figure>
+        </div>
+      </section>
+
+      <section
+        id="installation"
+        class="section section-steps"
+        aria-labelledby="steps-title"
+      >
+        <div class="container">
+          <div class="section-head">
+            <h2 id="steps-title">Prêt à rouler en trois étapes</h2>
+            <p>
+              Conçu pour tourner de façon fluide sur un PC de bureau classique
+              (Intel Core i5, sans carte graphique dédiée).
+            </p>
+          </div>
+
+          <ol class="steps-list">
+            <li class="step-item">
+              <span class="step-num tabular" aria-hidden="true">1</span>
+              <div class="step-body">
+                <h3>Installer en deux clics</h3>
+                <p>
+                  Ouvrez le fichier téléchargé
+                  <code id="installer-filename">Veloway_1.0.0_x64-setup.exe</code>.
+                  L'installation s'effectue dans votre session utilisateur, sans
+                  mot de passe administrateur, et crée le raccourci Veloway.
+                </p>
+              </div>
+            </li>
+
+            <li class="step-item">
+              <span class="step-num tabular" aria-hidden="true">2</span>
+              <div class="step-body">
+                <h3>Connecter le home-trainer et la ceinture</h3>
+                <p>
+                  Activez le Bluetooth de Windows, donnez deux coups de pédale
+                  sur le Tacx Flux 2, portez la ceinture Polar H10, puis cliquez
+                  sur <strong>Capteurs</strong> dans Veloway. Un bouton permet de
+                  tester la résistance (+6 % pendant 3 s) avant de démarrer.
+                </p>
+              </div>
+            </li>
+
+            <li class="step-item">
+              <span class="step-num tabular" aria-hidden="true">3</span>
+              <div class="step-body">
+                <h3>Choisir une route et pédaler</h3>
+                <p>
+                  27 circuits vidéo HD sont prêts dès l'ouverture, et 102 cols
+                  français sont accessibles depuis le catalogue intégré. La
+                  résistance suit la pente réelle, la pause automatique se
+                  déclenche après 3 s d'arrêt, et les mises à jour se proposent
+                  d'elles-mêmes au démarrage.
+                </p>
+              </div>
+            </li>
+          </ol>
+        </div>
+      </section>
+
+      <section id="apercu" class="section" aria-labelledby="preview-title">
+        <div class="container">
+          <div class="section-head">
+            <h2 id="preview-title">À l'intérieur de l'application</h2>
+            <p>
+              Interface lisible à distance depuis le vélo, séances guidées ERG,
+              import Zwift <code>.zwo</code>, export <code>.GPX</code> et
+              <code>.TCX</code>.
+            </p>
+          </div>
+
+          <div class="preview-grid">
+            <figure class="preview-figure">
+              <img
+                src="assets/home-catalog.webp"
+                alt="Écran d'accueil Veloway avec parcours du jour, filtres France et Europe, et cartes de cols"
+                width="1280"
+                height="800"
+                loading="lazy"
+              />
+              <figcaption>
+                Accueil clair : parcours du jour, filtres par relief ou région,
+                et catalogue de 102 circuits en France.
+              </figcaption>
+            </figure>
+
+            <figure class="preview-figure">
+              <img
+                src="assets/summary-autopause.webp"
+                alt="Bilan post-sortie Veloway affichant la durée active, les pauses comptées, les zones cardiaques Z1 à Z5 et le profil altimétrique"
+                width="1280"
+                height="800"
+                loading="lazy"
+              />
+              <figcaption>
+                Bilan post-sortie : durée active, pauses en cours de sortie
+                (sans compter l'arrêt final), zones cardiaques Z1 à Z5 et export
+                GPX/TCX.
+              </figcaption>
+            </figure>
+          </div>
+        </div>
+      </section>
+
+      <section class="section section-faq" aria-labelledby="faq-title">
+        <div class="container">
+          <div class="faq-wrap">
+            <h2 id="faq-title">Questions pratiques</h2>
+
+          <div class="faq-list">
+            <details name="faq" open>
+              <summary>
+                Windows affiche « Windows a protégé votre ordinateur » au lancement
+              </summary>
+              <div class="faq-content">
+                <p>
+                  Veloway est un logiciel libre publié sans certificat commercial
+                  Microsoft. Si l'écran bleu SmartScreen apparaît lors de la
+                  première installation, cliquez sur
+                  <strong>Informations complémentaires</strong>, puis sur
+                  <strong>Exécuter quand même</strong>.
+                </p>
+              </div>
+            </details>
+
+            <details name="faq">
+              <summary>
+                Activer l'optimisation automatique 1080p 60 fps des vidéos locales
+              </summary>
+              <div class="faq-content">
+                <p>
+                  Les vidéos se lisent directement en streaming avec tampon RAM.
+                  Si vous téléchargez un parcours en local et souhaitez que
+                  Veloway l'upscale automatiquement en 1080p 60 fps, installez
+                  <code>ffmpeg</code> une seule fois depuis le Terminal Windows :
+                </p>
+                <div class="code-copy-box">
+                  <pre
+                    role="region"
+                    aria-label="Commande d'installation de ffmpeg sur Windows"
+                    tabindex="0"
+                  ><code id="ffmpeg-cmd">winget install Gyan.FFmpeg</code></pre>
+                  <button
+                    type="button"
+                    id="copy-ffmpeg-btn"
+                    class="copy-btn"
+                  >
+                    Copier
+                  </button>
+                </div>
+              </div>
+            </details>
+
+            <details name="faq">
+              <summary>
+                Comment fonctionnent les mises à jour automatiques ?
+              </summary>
+              <div class="faq-content">
+                <p>
+                  À chaque ouverture, Veloway vérifie discrètement si une version
+                  plus récente et signée est disponible sur GitHub Releases. Si
+                  c'est le cas, un bandeau doré vous propose de l'installer et de
+                  redémarrer en un clic. Vous pouvez aussi lancer la vérification
+                  manuellement depuis <strong>Réglages</strong>.
+                </p>
+              </div>
+            </details>
+          </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <span>Veloway — Logiciel libre (licence MIT)</span>
+        <a
+          href="https://github.com/TLefb/veloway"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          Code source sur GitHub
+        </a>
+      </div>
+    </footer>
+  </body>
+</html>
