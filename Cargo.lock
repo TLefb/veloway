@@ -2410,6 +2410,7 @@ version = "0.1.0"
 dependencies = [
  "btleplug",
  "chrono",
+ "flate2",
  "futures",
  "libdbus-sys",
  "quick-xml",

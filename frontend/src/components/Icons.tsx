@@ -200,3 +200,12 @@ export function MapIcon({ size = 20, ...props }: IconProps) {
     </svg>
   );
 }
+
+export function SearchIcon({ size = 20, ...props }: IconProps) {
+  return (
+    <svg {...baseProps(size, props)}>
+      <circle cx="11" cy="11" r="7" />
+      <line x1="20" y1="20" x2="16.2" y2="16.2" />
+    </svg>
+  );
+}

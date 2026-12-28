@@ -19,20 +19,21 @@ Dès qu'un nouveau dossier contenant `route.json` y est ajouté, Veloway l'affic
 
 Quand l'utilisateur demande un parcours (ex. *« Ajoute le col du Tourmalet dans Veloway »*, *« Je veux monter l'Alpe d'Huez »*, *« Trouve-moi un beau col alpin en vidéo »*) :
 
-### 1. Vérifier d'abord le catalogue RLV gratuit (36 parcours vidéo filmés)
+### 1. Vérifier d'abord le catalogue RLV & Vidéo HD gratuit (75 parcours en France, 88+ au total)
 Lancer :
 ```bash
 veloway-cli catalog list
 ```
-Le catalogue rassemble **36 vrais parcours RLV filmés** :
-- **13 parcours en streaming HD instantané** (H.264 prêt à rouler immédiatement, sans téléchargement lourd),
-- **23 archives locales Van Gestel RLV** (avec transcodage automatique H.264 disponible pour un décodage matériel fluide).
+Le catalogue rassemble une large bibliothèque française et européenne de **vrais parcours vidéo filmés** :
+- **7 parcours français en streaming direct H.264** (+ routes européennes en streaming HD instantané, sans téléchargement lourd),
+- **49 cols mythiques et régions de France en Vidéo HD YouTube** (Ventoux, Galibier, Tourmalet, Alpe d'Huez, Verdon, Vercors, Alsace, Corse… — installation instantanée en ~2 s, zéro Go téléchargé, lecture synchronisée via le lecteur officiel YouTube IFrame HD),
+- **19 archives locales Van Gestel RLV (Vercors / Drôme)** (plus archives européennes, avec transcodage automatique H.264 disponible pour un décodage matériel fluide).
 
 Si un parcours correspond à la demande :
 ```bash
 veloway-cli catalog download <catalog-id>
 ```
-Les vrais fichiers RLV offrent la meilleure synchronisation vidéo ↔ pente au mètre près.
+Les vrais fichiers RLV et flux synchronisés offrent une correspondance vidéo ↔ pente fidèle au terrain.
 
 ### 2. Pour n'importe quel col ou route absent du catalogue (YouTube POV + trace GPX)
 Idéal pour des cols précis comme l'*Alpe d'Huez*, le *Mont Ventoux*, le *Col du Tourmalet* ou le *Col du Galibier* :

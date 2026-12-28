@@ -12,10 +12,11 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Notify;
 use tokio::time::MissedTickBehavior;
 use veloway_core::{
-    ensure_demo_routes, ensure_starter_routes, fetch_catalog as fetch_remote_catalog,
-    install_catalog_entry, CatalogEntry, GhostConfig, PanoramaxClient, RideEngine, RideRecord,
-    RideState, RideTelemetry, RouteDetail, RouteLibrary, RoutePoint, RouteSummary, SensorHub,
-    SensorState, SimulatorInput, Storage, UserProfile, VelowayError, VisualMode,
+    curated_catalog_entries, ensure_demo_routes, ensure_starter_routes,
+    fetch_catalog as fetch_remote_catalog, french_youtube_catalog_entries, install_catalog_entry,
+    CatalogEntry, GhostConfig, PanoramaxClient, RideEngine, RideRecord, RideState, RideTelemetry,
+    RouteDetail, RouteLibrary, RoutePoint, RouteSummary, SensorHub, SensorState, SimulatorInput,
+    Storage, UserProfile, VelowayError, VisualMode,
 };
 
 const EVENT_TELEMETRY: &str = "veloway:telemetry";
@@ -404,16 +405,25 @@ async fn install_catalog_route(
     let entry = match cached_entry {
         Some(entry) => entry,
         None => {
-            let entries = fetch_remote_catalog(&library, None).await;
-            let found = entries.iter().find(|e| e.id == catalog_id).cloned();
+            if let Some(preset) = curated_catalog_entries()
+                .into_iter()
+                .chain(french_youtube_catalog_entries())
+                .find(|e| e.id == catalog_id)
             {
-                let mut cache = state
-                    .catalog_cache
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
-                *cache = entries;
+                preset
+            } else {
+                let entries = fetch_remote_catalog(&library, None).await;
+                let found = entries.iter().find(|e| e.id == catalog_id).cloned();
+                {
+                    let mut cache = state
+                        .catalog_cache
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    *cache = entries;
+                }
+                found
+                    .ok_or_else(|| VelowayError::CatalogNotFound(catalog_id.clone()).to_string())?
             }
-            found.ok_or_else(|| VelowayError::CatalogNotFound(catalog_id.clone()).to_string())?
         }
     };
 
@@ -612,7 +622,7 @@ pub fn run() {
                     .clone();
                 let seed_library = RouteLibrary::new(dir);
                 let seeded = tokio::time::timeout(
-                    Duration::from_secs(30),
+                    Duration::from_secs(45),
                     ensure_starter_routes(&seed_library),
                 )
                 .await;

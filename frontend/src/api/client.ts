@@ -28,6 +28,7 @@ export function resolveMediaUrl(url: string | null): string | null {
   if (
     url.startsWith("http://") ||
     url.startsWith("https://") ||
+    url.startsWith("youtube://") ||
     url.startsWith("asset://") ||
     url.startsWith("blob:") ||
     url.startsWith("data:") ||

@@ -1461,12 +1461,21 @@ impl RouteLibrary {
                 media_base_url,
             ));
         }
-        manifest
+        let remote = manifest
             .video_url
             .as_deref()
             .map(str::trim)
-            .filter(|url| !url.is_empty())
-            .map(ToString::to_string)
+            .filter(|url| !url.is_empty())?;
+        if remote.starts_with("zipstream://") {
+            if let Some(base) = media_base_url {
+                return Some(format!(
+                    "{}/zip-stream/{}",
+                    base.trim_end_matches('/'),
+                    manifest.id
+                ));
+            }
+        }
+        Some(remote.to_string())
     }
 
     pub fn build_summary(
@@ -1675,6 +1684,71 @@ mod tests {
             Some("thumb.jpg")
         );
         assert_eq!(detail_no_base.video_url.as_deref(), Some("video.mp4"));
+    }
+
+    #[test]
+    fn detail_resolves_zipstream_and_preserves_youtube_urls() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let library = RouteLibrary::new(dir.path().join("routes"));
+        let favs = HashSet::new();
+
+        let zip_manifest = RouteManifest {
+            id: "zipstream-fr-col-de-pennes".to_string(),
+            name: "Col de Pennes".to_string(),
+            region: "Drôme · Vercors".to_string(),
+            country: "France".to_string(),
+            visual_mode: VisualMode::Video,
+            distance_m: 46_200.0,
+            elevation_gain_m: 1_177.0,
+            max_grade_pct: 9.0,
+            avg_grade_pct: 5.0,
+            difficulty: Difficulty::Montagne,
+            video_file: None,
+            video_url: Some("zipstream://local".to_string()),
+            thumbnail_file: None,
+            thumbnail_url: Some(
+                "https://cycling.vangestel.online/img/col_de_pennes_tn.jpg".to_string(),
+            ),
+            points: Vec::new(),
+        };
+        let zip_detail = library.build_detail(&zip_manifest, &favs, &[], Some("/media"));
+        assert_eq!(
+            zip_detail.video_url.as_deref(),
+            Some("/media/zip-stream/zipstream-fr-col-de-pennes")
+        );
+        let zip_tauri = library.build_detail(
+            &zip_manifest,
+            &favs,
+            &[],
+            Some("http://127.0.0.1:42000/media/"),
+        );
+        assert_eq!(
+            zip_tauri.video_url.as_deref(),
+            Some("http://127.0.0.1:42000/media/zip-stream/zipstream-fr-col-de-pennes")
+        );
+
+        let yt_manifest = RouteManifest {
+            id: "yt-alpe-dhuez".to_string(),
+            name: "Alpe d'Huez".to_string(),
+            region: "Isère · Oisans".to_string(),
+            country: "France".to_string(),
+            visual_mode: VisualMode::Video,
+            distance_m: 15_100.0,
+            elevation_gain_m: 1_071.0,
+            max_grade_pct: 12.0,
+            avg_grade_pct: 8.1,
+            difficulty: Difficulty::Montagne,
+            video_file: None,
+            video_url: Some("youtube://X9pjATWhGas?start=24".to_string()),
+            thumbnail_file: None,
+            thumbnail_url: Some("https://i.ytimg.com/vi/X9pjATWhGas/hqdefault.jpg".to_string()),
+            points: Vec::new(),
+        };
+        let yt_detail = library.build_detail(&yt_manifest, &favs, &[], Some("/media"));
+        assert_eq!(
+            yt_detail.video_url.as_deref(),
+            Some("youtube://X9pjATWhGas?start=24")
+        );
     }
 
     #[test]

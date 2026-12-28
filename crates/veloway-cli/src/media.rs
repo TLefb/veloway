@@ -8,6 +8,10 @@ use axum::response::{IntoResponse, Response};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
+use veloway_core::{
+    load_zip_stream_config, open_zip_range_stream, parse_zip_range_header, ZipRangeResult,
+    MAX_OPEN_RANGE_CHUNK_BYTES,
+};
 
 use crate::server::SharedState;
 
@@ -181,6 +185,107 @@ pub async fn serve_media(
             resp.headers_mut()
                 .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
             if let Ok(val) = HeaderValue::from_str(&file_size.to_string()) {
+                resp.headers_mut().insert(header::CONTENT_LENGTH, val);
+            }
+            resp
+        }
+    }
+}
+
+fn build_unsatisfiable_response(total: u64) -> Response {
+    let mut resp = Response::new(Body::empty());
+    *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+    if let Ok(val) = HeaderValue::from_str(&format!("bytes */{total}")) {
+        resp.headers_mut().insert(header::CONTENT_RANGE, val);
+    }
+    resp.headers_mut()
+        .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    resp
+}
+
+pub async fn serve_zip_stream_head(
+    State(state): State<SharedState>,
+    AxumPath(route_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_safe_segment(&route_id) {
+        return (StatusCode::BAD_REQUEST, "Chemin média invalide").into_response();
+    }
+    let route_dir = state.library.route_dir(&route_id);
+    let Some(cfg) = load_zip_stream_config(&route_dir) else {
+        return (StatusCode::NOT_FOUND, "Flux ZIP introuvable").into_response();
+    };
+
+    let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    if range_header.is_none() {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::OK;
+        resp.headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+        resp.headers_mut()
+            .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        if let Ok(val) = HeaderValue::from_str(&cfg.length.to_string()) {
+            resp.headers_mut().insert(header::CONTENT_LENGTH, val);
+        }
+        return resp;
+    }
+
+    match parse_zip_range_header(range_header, cfg.length, MAX_OPEN_RANGE_CHUNK_BYTES) {
+        ZipRangeResult::Unsatisfiable { total } => build_unsatisfiable_response(total),
+        ZipRangeResult::Partial { start, end, total } => {
+            let chunk_len = end - start + 1;
+            let mut resp = Response::new(Body::empty());
+            *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+            resp.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+            resp.headers_mut()
+                .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            if let Ok(val) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
+                resp.headers_mut().insert(header::CONTENT_RANGE, val);
+            }
+            if let Ok(val) = HeaderValue::from_str(&chunk_len.to_string()) {
+                resp.headers_mut().insert(header::CONTENT_LENGTH, val);
+            }
+            resp
+        }
+    }
+}
+
+pub async fn serve_zip_stream(
+    State(state): State<SharedState>,
+    AxumPath(route_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_safe_segment(&route_id) {
+        return (StatusCode::BAD_REQUEST, "Chemin média invalide").into_response();
+    }
+    let route_dir = state.library.route_dir(&route_id);
+    let Some(cfg) = load_zip_stream_config(&route_dir) else {
+        return (StatusCode::NOT_FOUND, "Flux ZIP introuvable").into_response();
+    };
+
+    let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    match parse_zip_range_header(range_header, cfg.length, MAX_OPEN_RANGE_CHUNK_BYTES) {
+        ZipRangeResult::Unsatisfiable { total } => build_unsatisfiable_response(total),
+        ZipRangeResult::Partial { start, end, total } => {
+            let Ok(stream) = open_zip_range_stream(&cfg, start, end).await else {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    "Flux vidéo ZIP distant temporairement inaccessible",
+                )
+                    .into_response();
+            };
+            let chunk_len = end - start + 1;
+            let mut resp = Response::new(Body::from_stream(stream));
+            *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+            resp.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+            resp.headers_mut()
+                .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            if let Ok(val) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
+                resp.headers_mut().insert(header::CONTENT_RANGE, val);
+            }
+            if let Ok(val) = HeaderValue::from_str(&chunk_len.to_string()) {
                 resp.headers_mut().insert(header::CONTENT_LENGTH, val);
             }
             resp
