@@ -810,3 +810,148 @@ async fn remote_video_and_thumbnail_urls_are_preserved_in_api_responses() {
 
     server.shutdown();
 }
+
+#[tokio::test]
+async fn zip_stream_proxy_serves_head_and_partial_mp4_ranges() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use veloway_core::{save_zip_stream_config, ZipStreamConfig};
+
+    let prefix = b"ZIP_HEADER_PADDING_BYTES_0123456789";
+    let mp4_body = b"FTYPISOM_FAKE_H264_VIDEO_STREAM_PAYLOAD_9876543210";
+    let mut full_zip = Vec::new();
+    full_zip.extend_from_slice(prefix);
+    full_zip.extend_from_slice(mp4_body);
+    let mp4_offset = prefix.len() as u64;
+    let mp4_len = mp4_body.len() as u64;
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let upstream_addr = upstream_listener.local_addr().expect("addr");
+    let upstream_bytes = full_zip.clone();
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = upstream_listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let range = req
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()))
+                .unwrap_or_default();
+            if let Some((s, e)) = range.strip_prefix("bytes=").and_then(|r| r.split_once('-')) {
+                let start: usize = s.parse().unwrap_or(0);
+                let end: usize = e.parse().unwrap_or(upstream_bytes.len() - 1);
+                let slice = &upstream_bytes[start..=end];
+                let header = format!(
+                    "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    upstream_bytes.len(),
+                    slice.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(slice).await;
+            }
+        }
+    });
+
+    let dir = tempdir().expect("tempdir");
+    let storage = Storage::new(dir.path().to_path_buf());
+    let library = RouteLibrary::new(storage.routes_dir());
+    let route_id = "zipstream-fr-col-de-pennes";
+    let route_dir = library.route_dir(route_id);
+    save_zip_stream_config(
+        &route_dir,
+        &ZipStreamConfig {
+            zip_url: format!("http://{upstream_addr}/FR_Col_de_Pennes.zip"),
+            offset: mp4_offset,
+            length: mp4_len,
+        },
+    )
+    .expect("save zip cfg");
+
+    let manifest = RouteManifest {
+        id: route_id.to_string(),
+        name: "Col de Pennes — Double ascension".to_string(),
+        region: "Drôme · Vercors".to_string(),
+        country: "France".to_string(),
+        visual_mode: VisualMode::Video,
+        distance_m: 46_200.0,
+        elevation_gain_m: 1_177.0,
+        max_grade_pct: 9.0,
+        avg_grade_pct: 5.0,
+        difficulty: Difficulty::Montagne,
+        video_file: None,
+        video_url: Some("zipstream://local".to_string()),
+        thumbnail_file: None,
+        thumbnail_url: None,
+        points: vec![],
+    };
+    library.save_manifest(&manifest).expect("save manifest");
+
+    let config = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        data_dir: dir.path().to_path_buf(),
+        simulator: true,
+        static_dir: None,
+        offline_seed: true,
+    };
+    let server = TestServer::start(config).await;
+    let client = reqwest::Client::new();
+    let base = server.base_url();
+
+    let detail: RouteDetail = client
+        .get(format!("{base}/api/routes/{route_id}"))
+        .send()
+        .await
+        .expect("detail")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(
+        detail.video_url.as_deref(),
+        Some("/media/zip-stream/zipstream-fr-col-de-pennes")
+    );
+
+    let head_resp = client
+        .head(format!("{base}/media/zip-stream/{route_id}"))
+        .send()
+        .await
+        .expect("head");
+    assert_eq!(head_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        head_resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+        Some(mp4_len.to_string().as_str())
+    );
+    assert_eq!(
+        head_resp
+            .headers()
+            .get(reqwest::header::ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes")
+    );
+
+    let part_resp = client
+        .get(format!("{base}/media/zip-stream/{route_id}"))
+        .header(reqwest::header::RANGE, "bytes=4-15")
+        .send()
+        .await
+        .expect("get range");
+    assert_eq!(part_resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        part_resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("bytes 4-15/{mp4_len}").as_str())
+    );
+    let body = part_resp.bytes().await.expect("body");
+    assert_eq!(&body[..], &mp4_body[4..=15]);
+
+    upstream_task.abort();
+    server.shutdown();
+}

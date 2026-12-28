@@ -12,6 +12,7 @@ ble = ["dep:btleplug", "dep:libdbus-sys"]
 
 [dependencies]
 chrono = { version = "0.4", features = ["serde"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 futures = "0.3"
 quick-xml = "0.37"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }

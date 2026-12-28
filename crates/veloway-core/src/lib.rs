@@ -3,12 +3,14 @@ pub mod catalog;
 pub mod demo;
 pub mod elevation;
 pub mod engine;
+pub mod french_catalog;
 pub mod ftms;
 pub mod ghost;
 pub mod physics;
 pub mod route;
 pub mod storage;
 pub mod types;
+pub mod zip_stream;
 
 use thiserror::Error;
 
@@ -51,6 +53,10 @@ pub use elevation::{
     resample_track, smooth_elevation_savgol, ElevationStats, RawTrackPoint, SlopeRateLimiter,
 };
 pub use engine::RideEngine;
+pub use french_catalog::{
+    find_french_youtube_spec, french_youtube_catalog_entries, french_youtube_starter_specs,
+    install_youtube_hd_route, FrenchYouTubeSpec, FRENCH_YOUTUBE_HD_SPECS,
+};
 pub use ftms::{
     encode_indoor_bike_simulation, encode_request_control, encode_reset, encode_start_resume,
     encode_stop_pause, parse_heart_rate_measurement, parse_indoor_bike_data, IndoorBikeSample,
@@ -68,4 +74,10 @@ pub use types::{
     CatalogEntry, Difficulty, DownloadProgress, DownloadStatus, GhostConfig, ProfilePreviewPoint,
     RideRecord, RideSample, RideState, RideTelemetry, RouteDetail, RoutePoint, RouteSummary,
     SensorState, SimulatorInput, StreetViewProvider, UserProfile, VisualMode,
+};
+pub use zip_stream::{
+    find_zip_stream_spec, install_remote_zip_stream_route, load_zip_stream_config,
+    open_zip_range_stream, parse_zip_range_header, save_zip_stream_config,
+    zip_stream_catalog_entries, ZipRangeResult, ZipStreamConfig, ZipStreamSpec,
+    BUILTIN_ZIP_STREAM_SPECS, MAX_OPEN_RANGE_CHUNK_BYTES,
 };

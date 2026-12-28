@@ -21,13 +21,13 @@ use tower_http::services::{ServeDir, ServeFile};
 use tracing::{info, warn};
 use veloway_core::catalog::{curated_catalog_entries, fetch_catalog, install_catalog_entry};
 use veloway_core::{
-    ensure_demo_routes, ensure_starter_routes, CatalogEntry, DownloadProgress, GhostConfig,
-    PanoramaxClient, RideEngine, RideRecord, RideState, RideTelemetry, RouteDetail, RouteLibrary,
-    RouteManifest, RoutePoint, RouteSummary, SensorHub, SensorState, SimulatorInput, Storage,
-    UserProfile, VelowayError, VisualMode,
+    ensure_demo_routes, ensure_starter_routes, french_youtube_catalog_entries, CatalogEntry,
+    DownloadProgress, GhostConfig, PanoramaxClient, RideEngine, RideRecord, RideState,
+    RideTelemetry, RouteDetail, RouteLibrary, RouteManifest, RoutePoint, RouteSummary, SensorHub,
+    SensorState, SimulatorInput, Storage, UserProfile, VelowayError, VisualMode,
 };
 
-use crate::media::serve_media;
+use crate::media::{serve_media, serve_zip_stream, serve_zip_stream_head};
 
 const DEFAULT_SIM_POWER_W: f64 = 185.0;
 const DEFAULT_SIM_CADENCE_RPM: f64 = 82.0;
@@ -220,7 +220,7 @@ pub async fn build_server(config: &ServerConfig) -> Result<ServerRuntime> {
     if config.offline_seed {
         let _ = ensure_demo_routes(&library)?;
     } else {
-        match tokio::time::timeout(Duration::from_secs(25), ensure_starter_routes(&library)).await {
+        match tokio::time::timeout(Duration::from_secs(45), ensure_starter_routes(&library)).await {
             Ok(Ok(manifests)) if !manifests.is_empty() => {}
             Ok(Ok(_)) => {
                 let _ = ensure_demo_routes(&library)?;
@@ -456,6 +456,10 @@ fn build_router(state: SharedState, static_dir: Option<&PathBuf>) -> Router {
         .route("/api/history", get(list_history))
         .route("/api/catalog", get(get_catalog))
         .route("/api/catalog/install", post(install_catalog))
+        .route(
+            "/media/zip-stream/{route_id}",
+            get(serve_zip_stream).head(serve_zip_stream_head),
+        )
         .route("/media/{route_id}/{filename}", get(serve_media))
         .route("/ws", get(ws_handler))
         .with_state(state)
@@ -694,6 +698,7 @@ async fn install_catalog(
 ) -> Result<Json<RouteSummary>, ApiError> {
     let entry = if let Some(preset) = curated_catalog_entries()
         .into_iter()
+        .chain(french_youtube_catalog_entries())
         .find(|e| e.id == req.catalog_id)
     {
         preset

@@ -10,9 +10,15 @@ use crate::demo::generate_route_thumbnail_svg;
 use crate::elevation::{
     assign_slope_weighted_video_times, bearing_deg, compute_grades_and_gain, haversine_distance_m,
 };
+use crate::french_catalog::{
+    find_french_youtube_spec, french_youtube_catalog_entries, install_youtube_hd_route,
+};
 use crate::route::{parse_epm_or_rlv_xml, parse_gpx, slugify, RouteLibrary, RouteManifest};
 use crate::types::{
     CatalogEntry, Difficulty, DownloadProgress, DownloadStatus, RoutePoint, VisualMode,
+};
+use crate::zip_stream::{
+    find_zip_stream_spec, install_remote_zip_stream_route, zip_stream_catalog_entries,
 };
 use crate::{Result, VelowayError};
 
@@ -156,7 +162,7 @@ struct BuiltinStreamingSpec {
     preview_url: &'static str,
 }
 
-const BUILTIN_STREAMING_SPECS: [BuiltinStreamingSpec; 13] = [
+const BUILTIN_STREAMING_SPECS: [BuiltinStreamingSpec; 16] = [
     BuiltinStreamingSpec {
         id_prefix: "incyclist",
         remote_id: "e28066cd-5c00-462f-97a5-07ce2e8e1aae",
@@ -171,6 +177,51 @@ const BUILTIN_STREAMING_SPECS: [BuiltinStreamingSpec; 13] = [
         difficulty: Difficulty::Vallonne,
         video_url: "https://cycling.vangestel.online/incyclist/FR_Le_petit_Menglonnais.mp4",
         preview_url: "https://cycling.vangestel.online/img/le_petit_menglonnais_preview.png",
+    },
+    BuiltinStreamingSpec {
+        id_prefix: "incyclist",
+        remote_id: "a07c62c0-61a0-4f81-b55f-e743b9245006",
+        base_api_url: INCYCLIST_PUBLIC_API,
+        source_name: "Incyclist RLV",
+        page_url: "https://cycling.vangestel.online/indoor/videos/france/valdrome-1/",
+        name: "Valdrôme 1 — Col de Prémol",
+        region: "Drôme · Vercors",
+        country: "France",
+        distance_m: 22_646.0,
+        elevation_gain_m: 518.0,
+        difficulty: Difficulty::Montagne,
+        video_url: "https://cycling.vangestel.online/incyclist/FR_Valdrome_Part_1.mp4",
+        preview_url: "https://cycling.vangestel.online/img/valdrome_1_preview.png",
+    },
+    BuiltinStreamingSpec {
+        id_prefix: "incyclist",
+        remote_id: "63389bb8-0aee-4da3-8fca-4f55657c3c53",
+        base_api_url: INCYCLIST_PUBLIC_API,
+        source_name: "Incyclist RLV",
+        page_url: "https://cycling.vangestel.online/indoor/videos/france/valdrome-2/",
+        name: "Valdrôme 2 — Col du Fays & Col de Rossas",
+        region: "Drôme · Vercors",
+        country: "France",
+        distance_m: 17_117.0,
+        elevation_gain_m: 409.0,
+        difficulty: Difficulty::Vallonne,
+        video_url: "https://cycling.vangestel.online/incyclist/FR_Valdrome_Part_2.mp4",
+        preview_url: "https://cycling.vangestel.online/img/valdrome_2_preview.png",
+    },
+    BuiltinStreamingSpec {
+        id_prefix: "incyclist",
+        remote_id: "8dbfa4c8-be36-4068-9ca1-cc9dcbfd42d7",
+        base_api_url: INCYCLIST_PUBLIC_API,
+        source_name: "Incyclist RLV",
+        page_url: "https://cycling.vangestel.online/indoor/videos/france/valdrome-3/",
+        name: "Valdrôme 3 — Claps de Luc",
+        region: "Drôme · Vercors",
+        country: "France",
+        distance_m: 27_205.0,
+        elevation_gain_m: 136.0,
+        difficulty: Difficulty::Plat,
+        video_url: "https://cycling.vangestel.online/incyclist/FR_Valdrome_Part_3.mp4",
+        preview_url: "https://cycling.vangestel.online/img/valdrome_3_preview.png",
     },
     BuiltinStreamingSpec {
         id_prefix: "incyclist",
@@ -365,8 +416,12 @@ pub(crate) fn known_preview_url_for_id(route_id: &str) -> Option<&'static str> {
     find_builtin_spec(route_id).map(|spec| spec.preview_url)
 }
 
+pub(crate) fn known_video_url_for_id(route_id: &str) -> Option<&'static str> {
+    find_builtin_spec(route_id).map(|spec| spec.video_url)
+}
+
 pub fn curated_catalog_entries() -> Vec<CatalogEntry> {
-    BUILTIN_STREAMING_SPECS
+    let mut entries: Vec<CatalogEntry> = BUILTIN_STREAMING_SPECS
         .iter()
         .map(|spec| CatalogEntry {
             id: format!("{}-{}", spec.id_prefix, spec.remote_id),
@@ -383,7 +438,10 @@ pub fn curated_catalog_entries() -> Vec<CatalogEntry> {
             download_url: Some(format!("{}/{}", spec.base_api_url, spec.remote_id)),
             installed: false,
         })
-        .collect()
+        .collect();
+    entries.extend(zip_stream_catalog_entries());
+    sort_streaming_entries(&mut entries);
+    entries
 }
 
 pub(crate) fn map_country_code(code: Option<&str>, title: &str) -> String {
@@ -404,6 +462,12 @@ pub(crate) fn map_country_code(code: Option<&str>, title: &str) -> String {
             if upper.starts_with("FR_")
                 || upper.starts_with("FR ")
                 || lower.contains("menglonnais")
+                || lower.contains("valdrôme")
+                || lower.contains("valdrome")
+                || lower.contains("prémol")
+                || lower.contains("premol")
+                || lower.contains("claps de luc")
+                || lower.contains("pennes")
                 || lower.contains("landes")
                 || (lower.contains("laon") && lower.contains("paris"))
             {
@@ -456,6 +520,26 @@ pub(crate) fn normalize_incyclist_title(raw: &str) -> String {
     let lower = trimmed.to_lowercase();
     if lower.contains("menglonnais") {
         return "Le Petit Menglonnais — Vercors".to_string();
+    }
+    if lower.contains("valdrôme 1")
+        || lower.contains("valdrome 1")
+        || lower.contains("prémol")
+        || lower.contains("premol")
+    {
+        return "Valdrôme 1 — Col de Prémol".to_string();
+    }
+    if lower.contains("valdrôme 2")
+        || lower.contains("valdrome 2")
+        || lower.contains("col du fays")
+        || lower.contains("rossas")
+    {
+        return "Valdrôme 2 — Col du Fays & Col de Rossas".to_string();
+    }
+    if lower.contains("valdrôme 3")
+        || lower.contains("valdrome 3")
+        || lower.contains("claps de luc")
+    {
+        return "Valdrôme 3 — Claps de Luc".to_string();
     }
     if lower.contains("landes de gascogne") || lower == "fr_landes" {
         return "Landes de Gascogne".to_string();
@@ -583,11 +667,14 @@ fn parse_incyclist_api_list(
 ) -> Vec<CatalogEntry> {
     let mut entries = Vec::new();
     for item in items {
+        let catalog_id = format!("{id_prefix}-{}", item.id);
         let has_playable_mp4 = item
             .video
             .as_ref()
             .and_then(|v| v.url.as_deref())
-            .is_some_and(is_playable_mp4_url);
+            .filter(|u| is_playable_mp4_url(u))
+            .or_else(|| known_video_url_for_id(&catalog_id).filter(|u| is_playable_mp4_url(u)))
+            .is_some();
         if !has_playable_mp4 {
             continue;
         }
@@ -617,11 +704,12 @@ fn parse_incyclist_api_list(
             .as_ref()
             .and_then(|p| p.url.clone())
             .filter(|u| u.starts_with("http"))
+            .or_else(|| find_builtin_spec(&catalog_id).map(|s| s.page_url.to_string()))
             .or_else(|| item.preview_url.clone().filter(|u| u.starts_with("http")))
             .unwrap_or_else(|| default_page_url.to_string());
 
         entries.push(CatalogEntry {
-            id: format!("{id_prefix}-{}", item.id),
+            id: catalog_id,
             name,
             region,
             country,
@@ -651,14 +739,22 @@ fn sort_streaming_entries(entries: &mut [CatalogEntry]) {
         let rank_of = |entry: &CatalogEntry| -> (u8, u8) {
             let lower = entry.name.to_lowercase();
             if entry.country == "France" {
-                let fr_sub = if lower.contains("menglonnais") {
+                let fr_sub = if lower.contains("pennes") {
                     0u8
-                } else if lower.contains("landes") {
+                } else if lower.contains("menglonnais") {
                     1u8
-                } else if lower.contains("laon") {
+                } else if lower.contains("valdrôme 1") || lower.contains("valdrome 1") {
                     2u8
-                } else {
+                } else if lower.contains("valdrôme 2") || lower.contains("valdrome 2") {
                     3u8
+                } else if lower.contains("valdrôme 3") || lower.contains("valdrome 3") {
+                    4u8
+                } else if lower.contains("landes") {
+                    5u8
+                } else if lower.contains("laon") {
+                    6u8
+                } else {
+                    7u8
                 };
                 (0u8, fr_sub)
             } else {
@@ -1334,11 +1430,13 @@ fn parse_incyclist_streaming_targets(
 ) -> Vec<StreamingRouteTarget> {
     let mut targets = Vec::new();
     for item in items {
+        let id = format!("{id_prefix}-{}", item.id);
         let video_url = item
             .video
             .as_ref()
             .and_then(|v| v.url.as_deref())
             .filter(|u| is_playable_mp4_url(u))
+            .or_else(|| known_video_url_for_id(&id).filter(|u| is_playable_mp4_url(u)))
             .map(ToString::to_string);
         if video_url.is_none() {
             continue;
@@ -1351,7 +1449,6 @@ fn parse_incyclist_streaming_targets(
         {
             continue;
         }
-        let id = format!("{id_prefix}-{}", item.id);
         let title = normalize_incyclist_title(&item.title);
         let country = map_country_code(item.country.as_deref(), &item.title);
         let preview_url = item
@@ -1568,8 +1665,20 @@ pub async fn fetch_catalog(
         }
     }
 
+    for entry in zip_stream_catalog_entries() {
+        if seen.insert(entry.id.clone()) {
+            streaming_entries.push(entry);
+        }
+    }
+
     sort_streaming_entries(&mut streaming_entries);
     entries.extend(streaming_entries);
+
+    for entry in french_youtube_catalog_entries() {
+        if seen.insert(entry.id.clone()) {
+            entries.push(entry);
+        }
+    }
 
     for entry in vangestel_entries {
         if seen.insert(entry.id.clone()) {
@@ -1652,6 +1761,66 @@ pub async fn install_catalog_entry<F>(
 where
     F: Fn(DownloadProgress) + Send + Sync,
 {
+    if entry.id.starts_with("zipstream-") {
+        let spec = find_zip_stream_spec(&entry.id)
+            .ok_or_else(|| VelowayError::CatalogNotFound(entry.id.clone()))?;
+        on_progress(DownloadProgress {
+            catalog_id: entry.id.clone(),
+            status: DownloadStatus::Downloading,
+            progress_pct: 25.0,
+            message: format!("Indexation du flux HD de {}…", entry.name),
+        });
+        let manifest = match install_remote_zip_stream_route(spec, library).await {
+            Ok(m) => m,
+            Err(err) => {
+                on_progress(DownloadProgress {
+                    catalog_id: entry.id.clone(),
+                    status: DownloadStatus::Error,
+                    progress_pct: 0.0,
+                    message: err.to_string(),
+                });
+                return Err(err);
+            }
+        };
+        on_progress(DownloadProgress {
+            catalog_id: entry.id.clone(),
+            status: DownloadStatus::Ready,
+            progress_pct: 100.0,
+            message: "Parcours streaming HD prêt".to_string(),
+        });
+        return Ok(manifest);
+    }
+
+    if entry.id.starts_with("yt-") {
+        let spec = find_french_youtube_spec(&entry.id)
+            .ok_or_else(|| VelowayError::CatalogNotFound(entry.id.clone()))?;
+        on_progress(DownloadProgress {
+            catalog_id: entry.id.clone(),
+            status: DownloadStatus::Downloading,
+            progress_pct: 25.0,
+            message: format!("Téléchargement du tracé et relief SRTM de {}…", entry.name),
+        });
+        let manifest = match install_youtube_hd_route(spec, library).await {
+            Ok(m) => m,
+            Err(err) => {
+                on_progress(DownloadProgress {
+                    catalog_id: entry.id.clone(),
+                    status: DownloadStatus::Error,
+                    progress_pct: 0.0,
+                    message: err.to_string(),
+                });
+                return Err(err);
+            }
+        };
+        on_progress(DownloadProgress {
+            catalog_id: entry.id.clone(),
+            status: DownloadStatus::Ready,
+            progress_pct: 100.0,
+            message: "Parcours vidéo HD prêt".to_string(),
+        });
+        return Ok(manifest);
+    }
+
     if entry.id.starts_with("incyclist-") || entry.id.starts_with("meisterlampe-") {
         let detail_url = entry.download_url.as_deref().ok_or_else(|| {
             VelowayError::InvalidRoute("URL de détail API manquante pour ce parcours".to_string())
@@ -1667,8 +1836,8 @@ where
             &entry.id,
             &entry.name,
             &entry.country,
-            None,
-            None,
+            known_video_url_for_id(&entry.id),
+            known_preview_url_for_id(&entry.id),
             library,
         )
         .await
@@ -2187,13 +2356,86 @@ mod tests {
     #[test]
     fn curated_catalog_lists_only_real_streaming_video_routes() {
         let entries = curated_catalog_entries();
-        assert_eq!(entries.len(), 13);
+        assert_eq!(entries.len(), 17);
         assert!(entries.iter().all(|e| !e.id.starts_with("preset-")));
         assert!(entries.iter().all(|e| e.codec == "H.264 Streaming"));
         assert!(entries.iter().all(|e| e.download_url.is_some()));
-        assert_eq!(entries[0].name, "Le Petit Menglonnais — Vercors");
-        assert_eq!(entries[1].name, "Landes de Gascogne");
-        assert_eq!(entries[2].name, "Laon – Paris");
-        assert_eq!(entries[3].name, "Lago del Sambuco — Alpes Suisses");
+        assert_eq!(entries[0].name, "Col de Pennes — Double ascension");
+        assert_eq!(entries[1].name, "Le Petit Menglonnais — Vercors");
+        assert_eq!(entries[2].name, "Valdrôme 1 — Col de Prémol");
+        assert_eq!(entries[3].name, "Valdrôme 2 — Col du Fays & Col de Rossas");
+        assert_eq!(entries[4].name, "Valdrôme 3 — Claps de Luc");
+        assert_eq!(entries[5].name, "Landes de Gascogne");
+        assert_eq!(entries[6].name, "Laon – Paris");
+    }
+
+    #[test]
+    fn unlocks_valdrome_routes_when_incyclist_video_url_is_null() {
+        let json = r#"[
+            {
+                "id": "a07c62c0-61a0-4f81-b55f-e743b9245006",
+                "title": "Valdrôme 1 - Col de Prémol",
+                "distance": 22645.5,
+                "elevation": 517.6,
+                "country": "FR",
+                "previewUrl": "https://cycling.vangestel.online/img/valdrome_1_preview.png",
+                "video": { "format": "mp4" }
+            },
+            {
+                "id": "63389bb8-0aee-4da3-8fca-4f55657c3c53",
+                "title": "Valdrôme 2 - Col du Fays, Col de Rossas ",
+                "distance": 17116.5,
+                "elevation": 408.6,
+                "country": "FR",
+                "video": { "format": "mp4" }
+            },
+            {
+                "id": "8dbfa4c8-be36-4068-9ca1-cc9dcbfd42d7",
+                "title": "Valdrôme 3 - Les Claps de Luc",
+                "distance": 27205.0,
+                "elevation": 136.0,
+                "country": "FR",
+                "video": { "format": "mp4" }
+            },
+            {
+                "id": "unknown-null-video",
+                "title": "Unknown Route",
+                "distance": 15000.0,
+                "elevation": 200.0,
+                "country": "FR",
+                "video": { "format": "mp4" }
+            }
+        ]"#;
+
+        let items: Vec<IncyclistListRoute> = serde_json::from_str(json).expect("list");
+        let entries = parse_incyclist_api_list(
+            items,
+            INCYCLIST_PUBLIC_API,
+            "incyclist",
+            "Incyclist RLV",
+            "https://incyclist.com/",
+        );
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].name, "Valdrôme 1 — Col de Prémol");
+        assert_eq!(entries[0].region, "Drôme · Vercors");
+        assert_eq!(entries[1].name, "Valdrôme 2 — Col du Fays & Col de Rossas");
+        assert_eq!(entries[2].name, "Valdrôme 3 — Claps de Luc");
+
+        let items_for_targets: Vec<IncyclistListRoute> = serde_json::from_str(json).expect("list");
+        let targets =
+            parse_incyclist_streaming_targets(items_for_targets, INCYCLIST_PUBLIC_API, "incyclist");
+        assert_eq!(targets.len(), 3);
+        assert_eq!(
+            targets[0].video_url.as_deref(),
+            Some("https://cycling.vangestel.online/incyclist/FR_Valdrome_Part_1.mp4")
+        );
+        assert_eq!(
+            targets[1].video_url.as_deref(),
+            Some("https://cycling.vangestel.online/incyclist/FR_Valdrome_Part_2.mp4")
+        );
+        assert_eq!(
+            targets[2].video_url.as_deref(),
+            Some("https://cycling.vangestel.online/incyclist/FR_Valdrome_Part_3.mp4")
+        );
     }
 }

@@ -5,8 +5,9 @@ use anyhow::{bail, Context, Result};
 use veloway_core::catalog::{curated_catalog_entries, fetch_catalog, install_catalog_entry};
 use veloway_core::{
     assign_slope_weighted_video_times, compute_grades_and_gain, ensure_demo_routes,
-    ensure_starter_routes, generate_route_thumbnail_svg, parse_epm_or_rlv_xml, parse_gpx, slugify,
-    PanoramaxClient, RouteLibrary, RouteManifest, Storage, VisualMode,
+    ensure_starter_routes, french_youtube_catalog_entries, generate_route_thumbnail_svg,
+    parse_epm_or_rlv_xml, parse_gpx, slugify, PanoramaxClient, RouteLibrary, RouteManifest,
+    Storage, VisualMode,
 };
 
 use crate::video::{
@@ -383,6 +384,7 @@ pub async fn cmd_catalog_download(data_dir: &Path, catalog_id: &str) -> Result<R
 
     let entry = if let Some(preset) = curated_catalog_entries()
         .into_iter()
+        .chain(french_youtube_catalog_entries())
         .find(|e| e.id == catalog_id)
     {
         preset

@@ -8,19 +8,25 @@ use tracing::warn;
 use crate::catalog::{
     fetch_playable_streaming_targets, infer_region_for_title,
     install_incyclist_api_route_with_client, known_preview_url_for_id, map_country_code,
-    normalize_incyclist_title,
+    normalize_incyclist_title, StreamingRouteTarget,
 };
 use crate::elevation::{
     compute_grades_and_gain, resample_track, smooth_elevation_savgol, RawTrackPoint,
 };
+use crate::french_catalog::{
+    french_youtube_starter_specs, install_youtube_hd_route_with_client, FrenchYouTubeSpec,
+};
 use crate::route::{RouteLibrary, RouteManifest};
 use crate::types::{RoutePoint, VisualMode};
+use crate::zip_stream::{
+    install_remote_zip_stream_route_with_client, ZipStreamSpec, BUILTIN_ZIP_STREAM_SPECS,
+};
 use crate::Result;
 
 const MIN_REAL_VIDEO_BYTES: u64 = 15_000_000;
 const STREETVIEW_RESAMPLE_STEP_M: f64 = 10.0;
 const MIN_LEGACY_VG_DISTINCT_PANOS: usize = 10;
-const STARTER_INSTALL_CONCURRENCY: usize = 6;
+const STARTER_INSTALL_CONCURRENCY: usize = 4;
 const LEGACY_PHOTO_STARTER_IDS: [&str; 3] = [
     "alpe-dhuez-21-virages",
     "col-du-galibier-lautaret",
@@ -425,6 +431,12 @@ fn refresh_starter_manifest_titles(library: &RouteLibrary) -> Result<()> {
     Ok(())
 }
 
+enum StarterJob {
+    Incyclist(StreamingRouteTarget),
+    ZipStream(&'static ZipStreamSpec),
+    YouTube(&'static FrenchYouTubeSpec),
+}
+
 pub async fn ensure_starter_routes(library: &RouteLibrary) -> Result<Vec<RouteManifest>> {
     migrate_synthetic_alpe_video(library)?;
     cleanup_legacy_photo_starter_routes(library)?;
@@ -446,30 +458,62 @@ pub async fn ensure_starter_routes(library: &RouteLibrary) -> Result<Vec<RouteMa
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
-    let targets = fetch_playable_streaming_targets(&client).await;
-    let missing: Vec<_> = targets
-        .into_iter()
-        .filter(|target| !existing_video_ids.contains(&target.id))
-        .collect();
+    let mut jobs = Vec::new();
 
-    let results: Vec<(String, Result<RouteManifest>)> = stream::iter(missing)
-        .map(|target| {
+    for spec in &BUILTIN_ZIP_STREAM_SPECS {
+        if !existing_video_ids.contains(spec.id) {
+            jobs.push(StarterJob::ZipStream(spec));
+        }
+    }
+
+    for spec in french_youtube_starter_specs() {
+        if !existing_video_ids.contains(spec.id) {
+            jobs.push(StarterJob::YouTube(spec));
+        }
+    }
+
+    let targets = fetch_playable_streaming_targets(&client).await;
+    for target in targets {
+        if !existing_video_ids.contains(&target.id) {
+            jobs.push(StarterJob::Incyclist(target));
+        }
+    }
+
+    let results: Vec<(String, Result<RouteManifest>)> = stream::iter(jobs)
+        .map(|job| {
             let client = client.clone();
             let library = library.clone();
             async move {
-                let title = target.title.clone();
-                let res = install_incyclist_api_route_with_client(
-                    &client,
-                    &target.detail_url,
-                    &target.id,
-                    &target.title,
-                    &target.country,
-                    target.video_url.as_deref(),
-                    target.preview_url.as_deref(),
-                    &library,
-                )
-                .await;
-                (title, res)
+                match job {
+                    StarterJob::Incyclist(target) => {
+                        let title = target.title.clone();
+                        let res = install_incyclist_api_route_with_client(
+                            &client,
+                            &target.detail_url,
+                            &target.id,
+                            &target.title,
+                            &target.country,
+                            target.video_url.as_deref(),
+                            target.preview_url.as_deref(),
+                            &library,
+                        )
+                        .await;
+                        (title, res)
+                    }
+                    StarterJob::ZipStream(spec) => {
+                        let title = spec.name.to_string();
+                        let res =
+                            install_remote_zip_stream_route_with_client(&client, spec, &library)
+                                .await;
+                        (title, res)
+                    }
+                    StarterJob::YouTube(spec) => {
+                        let title = spec.name.to_string();
+                        let res =
+                            install_youtube_hd_route_with_client(&client, spec, &library).await;
+                        (title, res)
+                    }
+                }
             }
         })
         .buffer_unordered(STARTER_INSTALL_CONCURRENCY)
