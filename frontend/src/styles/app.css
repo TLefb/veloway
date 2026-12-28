@@ -1329,7 +1329,7 @@
   position: absolute;
   inset: 0;
   opacity: 0;
-  transition: opacity 0.65s ease;
+  transition: opacity 0.38s ease, transform 0.12s linear;
   will-change: opacity, transform;
 }
 
@@ -1341,21 +1341,6 @@
   width: 100%;
   height: 100%;
   object-fit: cover;
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  .streetview-layer--moving {
-    animation: pano-drift 10s linear forwards;
-  }
-}
-
-@keyframes pano-drift {
-  from {
-    transform: scale(1);
-  }
-  to {
-    transform: scale(1.06);
-  }
 }
 
 .streetview-vignette {

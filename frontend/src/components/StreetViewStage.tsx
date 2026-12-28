@@ -11,7 +11,7 @@ interface StreetViewStageProps {
   nextPanoUrls: string[];
   routeName: string;
   region: string;
-  speedKmh: number;
+  distanceM: number;
   gradePct: number;
   altitudeM: number;
   bearingDeg: number;
@@ -21,6 +21,7 @@ interface StreetViewStageProps {
 interface LayerState {
   url: string | null;
   key: number;
+  exitScale: number;
 }
 
 export function StreetViewStage({
@@ -28,7 +29,7 @@ export function StreetViewStage({
   nextPanoUrls,
   routeName,
   region,
-  speedKmh,
+  distanceM,
   gradePct,
   altitudeM,
   bearingDeg,
@@ -36,13 +37,40 @@ export function StreetViewStage({
 }: StreetViewStageProps) {
   const [activeSlot, setActiveSlot] = useState<0 | 1>(0);
   const [layers, setLayers] = useState<[LayerState, LayerState]>([
-    { url: currentPanoUrl, key: 0 },
-    { url: null, key: 1 },
+    { url: currentPanoUrl, key: 0, exitScale: 1 },
+    { url: null, key: 1, exitScale: 1 },
   ]);
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
-  const preloadedRef = useRef<Set<string>>(new Set());
+  const [reducedMotion, setReducedMotion] = useState<boolean>(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      : false
+  );
+  const preloadedRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const counterRef = useRef<number>(2);
   const activeUrlRef = useRef<string | null>(currentPanoUrl);
+  const panoStartDistRef = useRef<number>(distanceM);
+  const distanceMRef = useRef<number>(distanceM);
+  const currentScaleRef = useRef<number>(1);
+  distanceMRef.current = distanceM;
+
+  useEffect(() => {
+    if (
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    ) {
+      return;
+    }
+    const mediaQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+    setReducedMotion(mediaQuery.matches);
+    const handleChange = (event: MediaQueryListEvent) => {
+      setReducedMotion(event.matches);
+    };
+    mediaQuery.addEventListener("change", handleChange);
+    return () => {
+      mediaQuery.removeEventListener("change", handleChange);
+    };
+  }, []);
 
   useEffect(() => {
     for (const url of nextPanoUrls) {
@@ -50,8 +78,15 @@ export function StreetViewStage({
         continue;
       }
       const img = new Image();
+      img.decoding = "async";
       img.src = url;
-      preloadedRef.current.add(url);
+      preloadedRef.current.set(url, img);
+      if (preloadedRef.current.size > 32) {
+        const oldestKey = preloadedRef.current.keys().next().value;
+        if (oldestKey !== undefined) {
+          preloadedRef.current.delete(oldestKey);
+        }
+      }
     }
   }, [nextPanoUrls]);
 
@@ -61,32 +96,55 @@ export function StreetViewStage({
     }
 
     let cancelled = false;
-    const loader = new Image();
 
-    loader.onload = () => {
+    const activateLayer = () => {
       if (cancelled) {
         return;
       }
       setFailedUrl(null);
       activeUrlRef.current = currentPanoUrl;
+      panoStartDistRef.current = distanceMRef.current;
+      const outgoingSlot: 0 | 1 = activeSlot;
       const nextSlot: 0 | 1 = activeSlot === 0 ? 1 : 0;
       const nextKey = counterRef.current;
       counterRef.current += 1;
+      const frozenScale = currentScaleRef.current;
 
       setLayers((prev) => {
-        const updated: [LayerState, LayerState] = [prev[0], prev[1]];
-        updated[nextSlot] = { url: currentPanoUrl, key: nextKey };
+        const updated: [LayerState, LayerState] = [
+          { ...prev[0] },
+          { ...prev[1] },
+        ];
+        updated[outgoingSlot] = {
+          ...updated[outgoingSlot],
+          exitScale: frozenScale,
+        };
+        updated[nextSlot] = {
+          url: currentPanoUrl,
+          key: nextKey,
+          exitScale: 1,
+        };
         return updated;
       });
       setActiveSlot(nextSlot);
     };
 
+    const cached = preloadedRef.current.get(currentPanoUrl);
+    if (cached && cached.complete && cached.naturalWidth > 0) {
+      activateLayer();
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const loader = new Image();
+    loader.decoding = "async";
+    loader.onload = activateLayer;
     loader.onerror = () => {
       if (!cancelled) {
         setFailedUrl(currentPanoUrl);
       }
     };
-
     loader.src = currentPanoUrl;
 
     return () => {
@@ -94,10 +152,12 @@ export function StreetViewStage({
     };
   }, [currentPanoUrl, activeSlot]);
 
-  const isMoving = !paused && speedKmh >= 1;
-  const kenBurnsDuration = isMoving
-    ? Math.max(4, Math.min(18, 260 / Math.max(8, speedKmh)))
-    : 0;
+  const progress =
+    paused || reducedMotion
+      ? 0
+      : Math.min(1, Math.max(0, (distanceM - panoStartDistRef.current) / 16));
+  const scale = 1 + progress * 0.14;
+  currentScaleRef.current = scale;
 
   const hasValidImage =
     Boolean(layers[0].url || layers[1].url) && failedUrl !== currentPanoUrl;
@@ -112,17 +172,14 @@ export function StreetViewStage({
             if (!layer.url) {
               return null;
             }
+            const layerScale = isActive ? scale : layer.exitScale;
             return (
               <div
                 key={layer.key}
                 className={`streetview-layer ${
                   isActive ? "streetview-layer--active" : ""
-                } ${isActive && isMoving ? "streetview-layer--moving" : ""}`}
-                style={
-                  isActive && kenBurnsDuration > 0
-                    ? { animationDuration: `${kenBurnsDuration.toFixed(1)}s` }
-                    : undefined
-                }
+                }`}
+                style={{ transform: `scale(${layerScale.toFixed(4)})` }}
               >
                 <img
                   src={layer.url}

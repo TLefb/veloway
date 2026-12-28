@@ -74,6 +74,7 @@ export function HomeScreen({
       return null;
     }
     return (
+      routes.find((r) => r.favorite && r.visualMode === "video") ??
       routes.find((r) => r.favorite) ??
       routes.find((r) => r.visualMode === "video") ??
       routes[0] ??
@@ -82,20 +83,34 @@ export function HomeScreen({
   }, [routes]);
 
   const filteredRoutes = useMemo(() => {
+    let base: RouteSummary[];
     switch (filter) {
       case "plat":
-        return routes.filter((r) => r.difficulty === "plat");
+        base = routes.filter((r) => r.difficulty === "plat");
+        break;
       case "vallonne":
-        return routes.filter((r) => r.difficulty === "vallonne");
+        base = routes.filter((r) => r.difficulty === "vallonne");
+        break;
       case "montagne":
-        return routes.filter((r) => r.difficulty === "montagne");
+        base = routes.filter((r) => r.difficulty === "montagne");
+        break;
       case "favoris":
-        return routes.filter((r) => r.favorite);
+        base = routes.filter((r) => r.favorite);
+        break;
       case "tous":
-        return routes;
+        base = routes;
+        break;
       case "historique":
         return [];
     }
+    return [...base].sort((a, b) => {
+      if (a.favorite !== b.favorite) {
+        return a.favorite ? -1 : 1;
+      }
+      const aVideo = a.visualMode === "video" ? 0 : 1;
+      const bVideo = b.visualMode === "video" ? 0 : 1;
+      return aVideo - bVideo;
+    });
   }, [routes, filter]);
 
   const featuredThumb = featuredRoute
@@ -198,7 +213,9 @@ export function HomeScreen({
                   </span>
                   <span className="tag-chip tag-chip--dark">
                     <RoadIcon size={14} />
-                    {featuredRoute.visualMode === "video" ? "Vidéo" : "Vue rue"}
+                    {featuredRoute.visualMode === "video"
+                      ? "Vidéo HD"
+                      : "Vue rue · Photos"}
                   </span>
                 </div>
               </div>
@@ -417,7 +434,9 @@ export function HomeScreen({
                     </div>
                     <div className="route-card-top-badges">
                       <span className="tag-chip tag-chip--dark">
-                        {route.visualMode === "video" ? "Vidéo" : "Vue rue"}
+                        {route.visualMode === "video"
+                          ? "Vidéo HD"
+                          : "Vue rue · Photos"}
                       </span>
                       <button
                         type="button"

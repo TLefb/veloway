@@ -139,7 +139,7 @@ export function StartRideDialog({
               </span>
               <span className="tag-chip">
                 <RoadIcon size={14} />
-                {route.visualMode === "video" ? "Vidéo" : "Vue rue"}
+                {route.visualMode === "video" ? "Vidéo HD" : "Vue rue · Photos"}
               </span>
               {route.bestTimeSec !== null && (
                 <span className="tag-chip tag-chip--gold">

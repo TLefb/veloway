@@ -163,7 +163,7 @@ export function RideScreen({
           nextPanoUrls={telemetry.nextPanoUrls}
           routeName={route.name}
           region={route.region}
-          speedKmh={telemetry.speedKmh}
+          distanceM={telemetry.distanceM}
           gradePct={telemetry.gradePct}
           altitudeM={telemetry.altitudeM}
           bearingDeg={telemetry.bearingDeg}
