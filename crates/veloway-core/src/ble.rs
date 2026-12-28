@@ -61,6 +61,8 @@ const HR_SCAN_BACKOFF_MID_SECS: u64 = 15;
 const HR_SCAN_BACKOFF_MAX_SECS: u64 = 30;
 #[cfg(feature = "ble")]
 const BLE_RX_LOG_INTERVAL: Duration = Duration::from_millis(450);
+#[cfg(feature = "ble")]
+const BLE_HR_RX_LOG_INTERVAL: Duration = Duration::from_secs(5);
 #[cfg(any(feature = "ble", test))]
 const TRAINER_SILENT_WATCHDOG: Duration = Duration::from_secs(20);
 #[cfg(any(feature = "ble", test))]
@@ -190,8 +192,12 @@ pub struct SensorReading {
 
 pub fn format_ride_debug_line(telemetry: &RideTelemetry) -> String {
     let route = telemetry.route_id.as_deref().unwrap_or("-");
+    let hr = telemetry
+        .heart_rate_bpm
+        .map(|v| format!("{v}bpm"))
+        .unwrap_or_else(|| "-".to_string());
     format!(
-        "RIDE state={:?} route={} dist={:.0}m grade={:+.1}% sent={:+.1}% pwr={:.0}W cad={:.0}rpm v={:.1}km/h rate={:.2}x autopause={}",
+        "RIDE state={:?} route={} dist={:.0}m grade={:+.1}% sent={:+.1}% pwr={:.0}W cad={:.0}rpm hr={} v={:.1}km/h rate={:.2}x autopause={} pause={:.0}s",
         telemetry.state,
         route,
         telemetry.distance_m,
@@ -199,10 +205,22 @@ pub fn format_ride_debug_line(telemetry: &RideTelemetry) -> String {
         telemetry.sent_grade_pct,
         telemetry.power_w,
         telemetry.cadence_rpm,
+        hr,
         telemetry.speed_kmh,
         telemetry.video_playback_rate,
         telemetry.auto_paused,
+        telemetry.current_pause_sec,
     )
+}
+
+#[cfg(any(feature = "ble", test))]
+fn format_short_uuid(uuid: Uuid) -> String {
+    let s = uuid.to_string();
+    if s.ends_with("-0000-1000-8000-00805f9b34fb") && s.starts_with("0000") {
+        s[4..8].to_ascii_uppercase()
+    } else {
+        s
+    }
 }
 
 #[cfg(any(feature = "ble", test))]
@@ -1080,21 +1098,25 @@ impl BtleplugBackend {
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
                     .last_trainer_at;
+                let now = Instant::now();
                 let watchdog_tripped = is_silent_watchdog_triggered(
                     conn.connected_at,
                     last_notif,
-                    Instant::now(),
+                    now,
                     TRAINER_SILENT_WATCHDOG,
                 );
                 if !connected || !stream_ok || watchdog_tripped {
+                    let silent_s = now
+                        .saturating_duration_since(last_notif.unwrap_or(conn.connected_at))
+                        .as_secs_f64();
                     if watchdog_tripped {
-                        self.hub.record_debug_line(
-                            "BLE WATCHDOG trainer silent >20s — disconnecting to allow auto-reconnect"
-                                .to_string(),
-                        );
+                        self.hub.record_debug_line(format!(
+                            "BLE WATCHDOG trainer connected={connected} stream_ok={stream_ok} silent={silent_s:.1}s"
+                        ));
                     } else {
-                        self.hub
-                            .record_debug_line("BLE DISCONNECT trainer".to_string());
+                        self.hub.record_debug_line(format!(
+                            "BLE DISCONNECT trainer connected={connected} stream_ok={stream_ok} silent={silent_s:.1}s"
+                        ));
                     }
                     if connected || watchdog_tripped {
                         let _ = conn.peripheral.disconnect().await;
@@ -1125,20 +1147,25 @@ impl BtleplugBackend {
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
                     .last_hr_at;
+                let now = Instant::now();
                 let watchdog_tripped = is_silent_watchdog_triggered(
                     conn.connected_at,
                     last_notif,
-                    Instant::now(),
+                    now,
                     HR_SILENT_WATCHDOG,
                 );
                 if !connected || !stream_ok || watchdog_tripped {
+                    let silent_s = now
+                        .saturating_duration_since(last_notif.unwrap_or(conn.connected_at))
+                        .as_secs_f64();
                     if watchdog_tripped {
-                        self.hub.record_debug_line(
-                            "BLE WATCHDOG hr silent >30s — disconnecting to allow auto-reconnect"
-                                .to_string(),
-                        );
+                        self.hub.record_debug_line(format!(
+                            "BLE WATCHDOG hr connected={connected} stream_ok={stream_ok} silent={silent_s:.1}s"
+                        ));
                     } else {
-                        self.hub.record_debug_line("BLE DISCONNECT hr".to_string());
+                        self.hub.record_debug_line(format!(
+                            "BLE DISCONNECT hr connected={connected} stream_ok={stream_ok} silent={silent_s:.1}s"
+                        ));
                     }
                     if connected || watchdog_tripped {
                         let _ = conn.peripheral.disconnect().await;
@@ -1453,14 +1480,24 @@ impl BtleplugBackend {
         peripheral: &Peripheral,
         name: &str,
     ) -> std::result::Result<ConnectedTrainer, String> {
-        self.hub
-            .record_debug_line(format!("BLE CONNECTING trainer={name:?}"));
         let already_connected =
             tokio::time::timeout(Duration::from_secs(3), peripheral.is_connected())
                 .await
                 .ok()
                 .and_then(Result::ok)
                 .unwrap_or(false);
+        let rssi_label = peripheral
+            .properties()
+            .await
+            .ok()
+            .flatten()
+            .and_then(|p| p.rssi)
+            .map(|r| format!("{r}dBm"))
+            .unwrap_or_else(|| "-".to_string());
+        self.hub.record_debug_line(format!(
+            "BLE CONNECTING trainer={name:?} id={} rssi={rssi_label} already_connected={already_connected}",
+            peripheral.id()
+        ));
         if !already_connected {
             match tokio::time::timeout(BLE_CONNECT_TIMEOUT, peripheral.connect()).await {
                 Ok(Ok(())) => {}
@@ -1531,6 +1568,15 @@ impl BtleplugBackend {
         ));
 
         if bike_data.is_none() && cps_char.is_none() {
+            let all_uuids: Vec<String> = chars
+                .iter()
+                .take(24)
+                .map(|c| format_short_uuid(c.uuid))
+                .collect();
+            self.hub.record_debug_line(format!(
+                "BLE SERVICES MISSING trainer={name:?} all_uuids=[{}]",
+                all_uuids.join(",")
+            ));
             let _ = tokio::time::timeout(Duration::from_secs(2), peripheral.disconnect()).await;
             return Err(format!("Aucun service FTMS ou CPS détecté sur {name}"));
         }
@@ -1856,6 +1902,7 @@ impl BtleplugBackend {
                     let hub = self.hub.clone();
                     let alive_flag = stream_alive.clone();
                     tokio::spawn(async move {
+                        let mut last_hr_log_at: Option<Instant> = None;
                         while let Some(notif) = stream.next().await {
                             if notif.uuid == HEART_RATE_MEASUREMENT {
                                 if let Ok(bpm) = parse_heart_rate_measurement(&notif.value) {
@@ -1864,6 +1911,12 @@ impl BtleplugBackend {
                                         live.reading.heart_rate_bpm = Some(bpm);
                                         live.last_hr_at = Some(now);
                                     });
+                                    if last_hr_log_at.is_none_or(|ts| {
+                                        now.saturating_duration_since(ts) >= BLE_HR_RX_LOG_INTERVAL
+                                    }) {
+                                        last_hr_log_at = Some(now);
+                                        hub.record_debug_line(format!("BLE RX 2A37 bpm={bpm}"));
+                                    }
                                 }
                             }
                         }
