@@ -1133,33 +1133,38 @@
   padding: 5px 14px;
   border-radius: var(--radius-pill);
   font-weight: 700;
-  font-size: 0.95rem;
+  font-size: 0.92rem;
   font-variant-numeric: tabular-nums;
-  border: 1px solid transparent;
-  background-color: var(--bg-scrim-strong);
+  border: 1px solid rgba(243, 245, 247, 0.11);
+  background-color: rgba(18, 22, 26, 0.86);
 }
 
 .elevation-zoom-btn {
-  min-block-size: 32px;
-  padding: 0 12px;
+  min-block-size: 30px;
+  padding: 0 11px;
   border-radius: var(--radius-pill);
-  border: 1px solid var(--border-strong);
-  background-color: var(--bg-scrim-strong);
-  color: var(--ink-primary);
+  border: 1px solid rgba(243, 245, 247, 0.11);
+  background-color: rgba(18, 22, 26, 0.86);
+  color: var(--ink-muted);
   font-weight: 600;
-  font-size: 0.85rem;
-  backdrop-filter: blur(8px);
-  transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+  font-size: 0.8rem;
+  opacity: 0.18;
+  transition: opacity 0.18s ease, border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
 }
 
-.elevation-zoom-btn:hover {
-  border-color: var(--accent-gold);
+.cockpit-bottom-strip:hover .elevation-zoom-btn,
+.elevation-chart--cockpit:hover .elevation-zoom-btn,
+.elevation-zoom-btn:hover,
+.elevation-zoom-btn:focus-visible {
+  opacity: 1;
+  color: var(--ink-primary);
+  border-color: rgba(243, 245, 247, 0.24);
 }
 
 .elevation-zoom-btn--active {
-  border-color: var(--accent-gold);
-  background-color: var(--accent-gold);
-  color: var(--ink-on-accent);
+  border-color: rgba(243, 245, 247, 0.26);
+  background-color: rgba(34, 40, 47, 0.92);
+  color: var(--ink-primary);
 }
 
 .ghost-delta-pill--ahead {
@@ -1592,6 +1597,54 @@
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.start-video-cache-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-canvas);
+}
+
+.start-video-cache-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.start-video-cache-hint {
+  font-size: 0.86rem;
+  color: var(--ink-muted);
+}
+
+.video-cache-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
+  font-size: 0.84rem;
+  font-weight: 600;
+}
+
+.video-cache-tag--optimal {
+  border-color: rgba(77, 163, 122, 0.5);
+  background-color: rgba(77, 163, 122, 0.14);
+  color: #8ee5bb;
+}
+
+.start-video-cache-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .option-group {
@@ -2244,11 +2297,17 @@
   overflow: hidden;
 }
 
+.video-stage {
+  transform: translateZ(0);
+  contain: strict;
+}
+
 .video-stage-element {
   width: 100%;
   height: 100%;
   object-fit: cover;
   background-color: #0d1013;
+  transform: translateZ(0);
 }
 
 .youtube-stage-wrapper {
@@ -2416,18 +2475,17 @@
 
 .hud-cluster {
   pointer-events: auto;
-  background-color: var(--bg-scrim);
-  backdrop-filter: blur(10px);
-  border: 1px solid rgba(243, 245, 247, 0.14);
+  background-color: rgba(18, 22, 26, 0.86);
+  border: 1px solid rgba(243, 245, 247, 0.11);
   border-radius: var(--radius-lg);
-  padding: 18px 24px;
+  padding: 14px 18px;
 }
 
 .hud-cluster--left {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  min-width: 248px;
+  gap: 8px;
+  min-width: 212px;
 }
 
 .hud-primary-speed {
@@ -2439,13 +2497,13 @@
 .hud-huge-value {
   font-family: var(--font-display);
   font-weight: 700;
-  font-size: clamp(3.4rem, 5.4vw, 5.1rem);
+  font-size: clamp(3.2rem, 5vw, 4.8rem);
   line-height: 0.92;
   color: var(--ink-primary);
 }
 
 .hud-unit {
-  font-size: 1.15rem;
+  font-size: 1.1rem;
   font-weight: 600;
   color: var(--ink-muted);
 }
@@ -2453,9 +2511,9 @@
 .hud-secondary-pair {
   display: flex;
   align-items: center;
-  gap: 18px;
-  padding-top: 10px;
-  border-top: 1px solid rgba(243, 245, 247, 0.12);
+  gap: 16px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(243, 245, 247, 0.11);
 }
 
 .hud-metric-block {
@@ -2464,68 +2522,55 @@
   gap: 6px;
 }
 
-.hud-power-col {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.hud-wkg-sub {
-  font-size: 0.86rem;
-  font-weight: 600;
-  color: var(--accent-gold);
-  line-height: 1.1;
-}
-
 .hud-metric-value {
   font-family: var(--font-display);
   font-weight: 700;
-  font-size: 2.25rem;
+  font-size: 2.15rem;
   line-height: 1;
 }
 
 .hud-metric-unit {
-  font-size: 0.95rem;
+  font-size: 0.92rem;
   font-weight: 600;
   color: var(--ink-muted);
 }
 
 .hud-metric-divider {
   width: 1px;
-  height: 28px;
-  background-color: rgba(243, 245, 247, 0.16);
+  height: 26px;
+  background-color: rgba(243, 245, 247, 0.14);
 }
 
 .hud-cluster--right {
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  min-width: 320px;
+  gap: 10px;
+  min-width: 268px;
 }
 
 .hud-right-top {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 24px;
+  gap: 20px;
 }
 
 .hud-hr-block {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 4px;
 }
 
 .hud-hr-line {
   display: flex;
   align-items: baseline;
-  gap: 8px;
+  gap: 7px;
 }
 
 .hud-hr-value {
   font-family: var(--font-display);
   font-weight: 700;
-  font-size: 2.35rem;
+  font-size: 2.25rem;
   line-height: 1;
 }
 
@@ -2533,101 +2578,42 @@
   padding: 2px 7px;
   border-radius: var(--radius-sm);
   border: 1px solid currentColor;
-  font-size: 0.8rem;
+  font-size: 0.78rem;
   font-weight: 700;
-}
-
-.hr-zone-bar {
-  display: grid;
-  grid-template-columns: repeat(5, 24px);
-  gap: 4px;
-}
-
-.hr-zone-segment {
-  height: 6px;
-  border-radius: 2px;
-}
-
-.hr-zone-segment--active {
-  transform: scaleY(1.3);
 }
 
 .hud-grade-block {
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  gap: 4px;
+  gap: 3px;
 }
 
 .hud-grade-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
 }
 
 .hud-grade-value {
   font-family: var(--font-display);
   font-weight: 700;
-  font-size: 2.5rem;
+  font-size: 2.35rem;
   line-height: 1;
 }
 
 .hud-altitude-sub {
-  font-size: 0.88rem;
+  font-size: 0.84rem;
   color: var(--ink-muted);
   font-weight: 500;
-}
-
-.hud-climb-tags {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
-  flex-wrap: wrap;
-  margin-top: 2px;
-}
-
-.hud-climb-tag {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 8px;
-  border-radius: var(--radius-pill);
-  border: 1px solid rgba(243, 245, 247, 0.18);
-  background-color: rgba(20, 23, 26, 0.66);
-  color: var(--ink-muted);
-  font-size: 0.78rem;
-  font-weight: 600;
-  line-height: 1.25;
-}
-
-.hud-climb-tag--vam {
-  border-color: rgba(232, 185, 35, 0.42);
-  color: var(--accent-gold);
-}
-
-.hud-upcoming-grade {
-  display: inline-flex;
-  align-items: center;
-  padding: 3px 9px;
-  margin-top: 2px;
-  border-radius: var(--radius-pill);
-  border: 1px solid currentColor;
-  background-color: rgba(20, 23, 26, 0.72);
-  font-size: 0.84rem;
-  font-weight: 700;
-  line-height: 1.2;
 }
 
 .hud-progress-line {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
-  padding-top: 10px;
-  border-top: 1px solid rgba(243, 245, 247, 0.12);
-}
-
-.hud-progress-line--four {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  padding-top: 8px;
+  border-top: 1px solid rgba(243, 245, 247, 0.11);
 }
 
 .hud-progress-cell {
@@ -2637,13 +2623,13 @@
 }
 
 .hud-progress-label {
-  font-size: 0.78rem;
+  font-size: 0.76rem;
   color: var(--ink-muted);
 }
 
 .hud-progress-val {
   font-weight: 700;
-  font-size: 1.15rem;
+  font-size: 1.08rem;
 }
 
 .cockpit-center-stack {
@@ -2652,136 +2638,102 @@
   flex-direction: column;
   align-items: center;
   gap: 10px;
-  max-width: min(100%, 540px);
+  max-width: min(100%, 580px);
   pointer-events: none;
 }
 
 .workout-hud {
   pointer-events: auto;
-  width: min(100%, 500px);
-  padding: 14px 18px;
-  border-radius: var(--radius-lg);
-  background-color: var(--bg-scrim-strong);
-  border: 1px solid rgba(232, 185, 35, 0.36);
-  backdrop-filter: blur(10px);
+  width: auto;
+  max-width: min(100%, 580px);
+  padding: 8px 14px 7px;
+  border-radius: var(--radius-md);
+  background-color: rgba(18, 22, 26, 0.86);
+  border: 1px solid rgba(243, 245, 247, 0.11);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 6px;
 }
 
-.workout-hud-top {
+.workout-hud-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 14px;
+  flex-wrap: wrap;
 }
 
-.workout-hud-title-row {
-  display: flex;
-  align-items: center;
+.workout-hud-info {
+  display: inline-flex;
+  align-items: baseline;
   gap: 8px;
-  flex-wrap: wrap;
+  min-width: 0;
 }
 
 .workout-hud-label {
   font-family: var(--font-display);
   font-weight: 700;
-  font-size: 1.35rem;
+  font-size: 1.15rem;
   color: var(--ink-primary);
   line-height: 1.1;
+  white-space: nowrap;
 }
 
-.workout-hud-step {
-  font-size: 0.84rem;
-  font-weight: 600;
+.workout-hud-sep {
   color: var(--ink-muted);
-}
-
-.workout-cadence-pill {
-  padding: 2px 8px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--border-strong);
-  background-color: var(--bg-surface);
-  color: var(--ink-primary);
-  font-size: 0.82rem;
-  font-weight: 600;
-}
-
-.workout-hud-countdown {
-  font-family: var(--font-display);
-  font-weight: 700;
-  font-size: 1.6rem;
-  color: var(--accent-gold);
-  line-height: 1;
-}
-
-.workout-hud-main {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.workout-target-readout {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
+  opacity: 0.6;
 }
 
 .workout-target-value {
   font-family: var(--font-display);
   font-weight: 700;
-  font-size: 2.3rem;
-  line-height: 0.95;
+  font-size: 1.35rem;
+  line-height: 1;
   color: var(--ink-primary);
+  white-space: nowrap;
 }
 
-.workout-delta-pill {
-  padding: 3px 9px;
-  border-radius: var(--radius-pill);
-  font-size: 0.84rem;
-  font-weight: 700;
-  border: 1px solid transparent;
-}
-
-.workout-delta-pill--on-target {
-  background-color: rgba(77, 163, 122, 0.18);
-  border-color: rgba(77, 163, 122, 0.6);
+.workout-target-value--on-target {
   color: #8ee5bb;
 }
 
-.workout-delta-pill--near {
-  background-color: var(--accent-gold-subtle);
-  border-color: rgba(232, 185, 35, 0.55);
+.workout-target-value--near {
   color: var(--accent-gold);
 }
 
-.workout-delta-pill--off {
-  background-color: rgba(229, 122, 46, 0.18);
-  border-color: rgba(229, 122, 46, 0.6);
+.workout-target-value--off {
   color: #f6b281;
 }
 
+.workout-hud-countdown {
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-size: 1.25rem;
+  color: var(--accent-gold);
+  line-height: 1;
+  white-space: nowrap;
+}
+
 .workout-hud-actions {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
+  gap: 4px;
+  flex: none;
 }
 
 .workout-ctrl-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  min-block-size: 34px;
-  padding: 0 10px;
+  justify-content: center;
+  min-block-size: 28px;
+  min-inline-size: 30px;
+  padding: 0 8px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border-strong);
-  background-color: var(--bg-surface);
+  border: 1px solid rgba(243, 245, 247, 0.14);
+  background-color: rgba(29, 34, 39, 0.85);
   color: var(--ink-primary);
   font-weight: 600;
-  font-size: 0.85rem;
+  font-size: 0.78rem;
 }
 
 .workout-ctrl-btn:hover:not(:disabled) {
@@ -2790,14 +2742,17 @@
 }
 
 .workout-ctrl-btn--skip {
-  border-color: rgba(232, 185, 35, 0.45);
+  padding: 0 7px;
+  border-color: rgba(232, 185, 35, 0.35);
 }
 
 .workout-bias-badge {
-  font-size: 0.84rem;
+  font-size: 0.78rem;
   font-weight: 700;
-  color: var(--accent-gold);
+  color: var(--ink-muted);
   padding: 0 4px;
+  min-width: 36px;
+  text-align: center;
 }
 
 .workout-progress-blocks {
@@ -2808,7 +2763,7 @@
 }
 
 .workout-block-track {
-  height: 6px;
+  height: 4px;
   border-radius: var(--radius-pill);
   background-color: rgba(243, 245, 247, 0.14);
   overflow: hidden;
@@ -2821,7 +2776,7 @@
 
 .workout-progress-track {
   width: 100%;
-  height: 6px;
+  height: 4px;
   border-radius: var(--radius-pill);
   background-color: rgba(243, 245, 247, 0.14);
   overflow: hidden;
@@ -2834,24 +2789,6 @@
   transition: width 0.25s linear;
 }
 
-.workout-hud-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  font-size: 0.85rem;
-  color: var(--ink-muted);
-}
-
-.workout-next-preview {
-  color: var(--ink-primary);
-  font-weight: 500;
-}
-
-.workout-name-sub {
-  color: var(--ink-muted);
-}
-
 .autopause-banner {
   pointer-events: auto;
   display: inline-flex;
@@ -2859,9 +2796,8 @@
   gap: 10px;
   padding: 9px 18px;
   border-radius: var(--radius-pill);
-  background-color: var(--bg-scrim-strong);
-  border: 1px solid rgba(232, 185, 35, 0.55);
-  backdrop-filter: blur(10px);
+  background-color: rgba(18, 22, 26, 0.86);
+  border: 1px solid rgba(232, 185, 35, 0.48);
   color: var(--ink-primary);
   font-weight: 600;
   font-size: 0.94rem;
@@ -2883,9 +2819,8 @@
   gap: 10px;
   padding: 12px 16px;
   border-radius: var(--radius-lg);
-  background-color: var(--bg-scrim-strong);
-  border: 1px solid rgba(243, 245, 247, 0.14);
-  backdrop-filter: blur(10px);
+  background-color: rgba(18, 22, 26, 0.86);
+  border: 1px solid rgba(243, 245, 247, 0.11);
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.22s ease;
@@ -2941,8 +2876,7 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  background-color: rgba(14, 17, 20, 0.68);
-  backdrop-filter: blur(6px);
+  background-color: rgba(14, 17, 20, 0.78);
 }
 
 .pause-card {
@@ -3033,9 +2967,8 @@
   z-index: 22;
   width: 300px;
   border-radius: var(--radius-md);
-  background-color: var(--bg-scrim-strong);
-  border: 1px solid var(--border-strong);
-  backdrop-filter: blur(10px);
+  background-color: rgba(18, 22, 26, 0.86);
+  border: 1px solid rgba(243, 245, 247, 0.11);
   overflow: hidden;
 }
 
@@ -3439,12 +3372,11 @@
   min-block-size: 38px;
   padding: 0 14px;
   border-radius: var(--radius-pill);
-  border: 1px solid var(--border-strong);
-  background-color: var(--bg-scrim-strong);
+  border: 1px solid rgba(243, 245, 247, 0.11);
+  background-color: rgba(18, 22, 26, 0.86);
   color: var(--ink-primary);
   font-weight: 600;
   font-size: 0.9rem;
-  backdrop-filter: blur(10px);
 }
 
 .minimap-pill-btn:hover {

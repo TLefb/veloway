@@ -12,6 +12,7 @@ import type {
   RouteSummary,
   SensorState,
   SimulatorInput,
+  SystemCapabilities,
   UserProfile,
   WorkoutPreset,
 } from "../types";
@@ -183,6 +184,32 @@ export const velowayApi = {
     return httpJson<void>(`/api/routes/${encodeURIComponent(id)}`, {
       method: "DELETE",
     });
+  },
+
+  getSystemCapabilities(): Promise<SystemCapabilities> {
+    if (isTauriRuntime()) {
+      return invoke<SystemCapabilities>("get_system_capabilities");
+    }
+    return httpJson<SystemCapabilities>("/api/system/capabilities");
+  },
+
+  cacheRouteVideo(
+    routeId: string,
+    smooth60fps: boolean
+  ): Promise<RouteSummary> {
+    if (isTauriRuntime()) {
+      return invoke<RouteSummary>("cache_route_video", {
+        routeId,
+        smooth60fps,
+      });
+    }
+    return httpJson<RouteSummary>(
+      `/api/routes/${encodeURIComponent(routeId)}/cache-video`,
+      {
+        method: "POST",
+        body: JSON.stringify({ smooth60fps }),
+      }
+    );
   },
 
   listWorkouts(): Promise<WorkoutPreset[]> {

@@ -1,6 +1,11 @@
 import { useEffect, useId, useState } from "react";
 import { useModalDialog } from "../hooks/useModalDialog";
-import type { GhostConfig, RouteSummary, WorkoutPreset } from "../types";
+import type {
+  DownloadProgress,
+  GhostConfig,
+  RouteSummary,
+  WorkoutPreset,
+} from "../types";
 import {
   formatDifficultyLabel,
   formatDistanceKm,
@@ -12,7 +17,14 @@ import {
   formatVisualModeLabel,
 } from "../utils/format";
 import { ElevationProfile } from "./ElevationProfile";
-import { CloseIcon, PlayIcon, RoadIcon, TrophyIcon } from "./Icons";
+import {
+  CheckIcon,
+  CloseIcon,
+  DownloadIcon,
+  PlayIcon,
+  RoadIcon,
+  TrophyIcon,
+} from "./Icons";
 
 interface StartRideDialogProps {
   route: RouteSummary | null;
@@ -20,6 +32,8 @@ interface StartRideDialogProps {
   workouts: WorkoutPreset[];
   ftpWatts: number;
   starting: boolean;
+  ffmpegAvailable: boolean;
+  cachingProgress: DownloadProgress | null;
   onClose: () => void;
   onStart: (
     route: RouteSummary,
@@ -27,6 +41,10 @@ interface StartRideDialogProps {
     slopeIntensityPct: number,
     options: { startDistanceM: number; workoutId: string | null }
   ) => void;
+  onCacheRouteVideo?: (
+    route: RouteSummary,
+    smooth60fps: boolean
+  ) => Promise<void>;
   onDeleteRoute?: (route: RouteSummary) => Promise<void>;
 }
 
@@ -72,8 +90,11 @@ export function StartRideDialog({
   workouts,
   ftpWatts,
   starting,
+  ffmpegAvailable,
+  cachingProgress,
   onClose,
   onStart,
+  onCacheRouteVideo,
   onDeleteRoute,
 }: StartRideDialogProps) {
   const open = route !== null;
@@ -95,6 +116,8 @@ export function StartRideDialog({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [cachingLocal, setCachingLocal] = useState(false);
+  const [cacheError, setCacheError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!route) {
@@ -108,7 +131,9 @@ export function StartRideDialog({
     setConfirmDelete(false);
     setDeleting(false);
     setDeleteError(null);
-  }, [route, defaultSlopeIntensityPct, workouts]);
+    setCachingLocal(false);
+    setCacheError(null);
+  }, [route?.id, defaultSlopeIntensityPct, workouts]);
 
   const safeFtp = ftpWatts > 0 ? ftpWatts : 200;
   const maxStartM = route
@@ -139,6 +164,33 @@ export function StartRideDialog({
       startDistanceM,
       workoutId,
     });
+  };
+
+  const isCacheableVideoRoute = Boolean(
+    route && route.visualMode === "video" && !route.id.startsWith("yt-")
+  );
+  const isCachingBusy =
+    cachingLocal ||
+    cachingProgress?.status === "downloading" ||
+    cachingProgress?.status === "extracting";
+
+  const handleCacheVideo = async (smooth60fps: boolean) => {
+    if (!route || !onCacheRouteVideo || isCachingBusy) {
+      return;
+    }
+    setCachingLocal(true);
+    setCacheError(null);
+    try {
+      await onCacheRouteVideo(route, smooth60fps);
+    } catch (err: unknown) {
+      setCacheError(
+        err instanceof Error
+          ? err.message
+          : "Impossible d'enregistrer la vidéo en local."
+      );
+    } finally {
+      setCachingLocal(false);
+    }
   };
 
   const handleConfirmDelete = async () => {
@@ -291,6 +343,87 @@ export function StartRideDialog({
                 </span>
               )}
             </div>
+
+            {isCacheableVideoRoute && (
+              <div className="start-video-cache-box">
+                <div className="start-video-cache-row">
+                  {route.videoOptimized60fps ? (
+                    <span className="video-cache-tag video-cache-tag--optimal">
+                      <CheckIcon size={14} />
+                      <span>Vidéo locale 60 fps ✓</span>
+                    </span>
+                  ) : route.videoCachedLocal ? (
+                    <>
+                      <span className="video-cache-tag">
+                        <CheckIcon size={14} />
+                        <span>Vidéo en local ✓</span>
+                      </span>
+                      {ffmpegAvailable && onCacheRouteVideo && (
+                        <button
+                          type="button"
+                          className="btn btn--secondary btn--compact"
+                          disabled={isCachingBusy || starting || deleting}
+                          onClick={() => void handleCacheVideo(true)}
+                        >
+                          <DownloadIcon size={14} />
+                          <span>
+                            {isCachingBusy
+                              ? "Optimisation…"
+                              : "Fluidifier en 60 fps"}
+                          </span>
+                        </button>
+                      )}
+                    </>
+                  ) : (
+                    onCacheRouteVideo && (
+                      <>
+                        <span className="start-video-cache-hint">
+                          Lecture hors-ligne fluide sans saccades
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn--secondary btn--compact"
+                          disabled={isCachingBusy || starting || deleting}
+                          onClick={() => void handleCacheVideo(ffmpegAvailable)}
+                        >
+                          <DownloadIcon size={14} />
+                          <span>
+                            {isCachingBusy
+                              ? "Traitement en cours…"
+                              : ffmpegAvailable
+                                ? "Enregistrer & fluidifier (60 fps)"
+                                : "Enregistrer en local"}
+                          </span>
+                        </button>
+                      </>
+                    )
+                  )}
+                </div>
+
+                {isCachingBusy && (
+                  <div className="start-video-cache-progress">
+                    <progress
+                      value={cachingProgress?.progressPct ?? 0}
+                      max={100}
+                      aria-label={`Optimisation locale pour ${route.name}`}
+                    />
+                    <span className="catalog-progress-text tabular">
+                      {cachingProgress?.message ||
+                        "Préparation de la vidéo locale…"}{" "}
+                      {cachingProgress && cachingProgress.progressPct > 0
+                        ? `(${Math.round(cachingProgress.progressPct)} %)`
+                        : ""}
+                    </span>
+                  </div>
+                )}
+
+                {(cacheError || cachingProgress?.status === "error") && (
+                  <div role="alert" className="inline-alert">
+                    {cacheError || cachingProgress?.message}
+                  </div>
+                )}
+              </div>
+            )}
 
             <fieldset className="option-group">
               <legend className="option-legend">Mode de sortie</legend>
