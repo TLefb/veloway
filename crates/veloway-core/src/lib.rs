@@ -41,8 +41,11 @@ pub enum VelowayError {
 pub type Result<T> = std::result::Result<T, VelowayError>;
 
 pub use ble::{SensorHub, SensorReading};
-pub use catalog::{curated_catalog_entries, fetch_catalog, install_catalog_entry};
-pub use demo::{ensure_demo_routes, ensure_demo_video_if_ffmpeg, generate_route_thumbnail_svg};
+pub use catalog::{
+    curated_catalog_entries, fetch_catalog, install_catalog_entry, install_incyclist_api_route,
+    INCYCLIST_PUBLIC_API, MEISTERLAMPE_API, VANGESTEL_CATALOG_URL,
+};
+pub use demo::{ensure_demo_routes, ensure_starter_routes, generate_route_thumbnail_svg};
 pub use elevation::{
     assign_slope_weighted_video_times, bearing_deg, compute_grades_and_gain, haversine_distance_m,
     resample_track, smooth_elevation_savgol, ElevationStats, RawTrackPoint, SlopeRateLimiter,
@@ -56,9 +59,9 @@ pub use ftms::{
 pub use ghost::{GhostStatus, GhostTracker};
 pub use physics::{heart_rate_zone, CyclingPhysics};
 pub use route::{
-    build_profile_preview, estimate_minutes, google_street_view_url, parse_epm_or_rlv_xml,
-    parse_gpx, sample_at_distance, slugify, PanoramaxClient, RouteLibrary, RouteManifest,
-    SampledPoint,
+    build_profile_preview, estimate_minutes, fetch_osrm_road_track, google_street_view_url,
+    parse_epm_or_rlv_xml, parse_gpx, sample_at_distance, slugify, PanoramaxClient, RouteLibrary,
+    RouteManifest, SampledPoint,
 };
 pub use storage::Storage;
 pub use types::{

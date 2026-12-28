@@ -13,10 +13,10 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use veloway_cli::commands::{cmd_import_gpx, cmd_import_rlv, cmd_list, cmd_seed_demo};
 use veloway_cli::server::{build_server, ServerConfig, ServerRuntime};
-use veloway_cli::video::{ffmpeg_available, probe_video_codec, probe_video_duration_sec};
 use veloway_core::{
-    GhostConfig, RideRecord, RideState, RideTelemetry, RouteDetail, RouteLibrary, RouteSummary,
-    SensorState, SimulatorInput, Storage, UserProfile, VisualMode,
+    Difficulty, GhostConfig, RideRecord, RideState, RideTelemetry, RouteDetail, RouteLibrary,
+    RouteManifest, RoutePoint, RouteSummary, SensorState, SimulatorInput, Storage, UserProfile,
+    VisualMode,
 };
 
 struct TestServer {
@@ -27,7 +27,7 @@ struct TestServer {
 
 impl TestServer {
     async fn start(config: ServerConfig) -> Self {
-        let runtime = build_server(&config).expect("build server");
+        let runtime = build_server(&config).await.expect("build server");
         let router = runtime.router.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
@@ -78,7 +78,7 @@ async fn http_api_end_to_end_profile_routes_and_ride_lifecycle() {
         data_dir: dir.path().to_path_buf(),
         simulator: true,
         static_dir: None,
-        generate_demo_video: false,
+        offline_seed: true,
     };
     let server = TestServer::start(config).await;
     let client = reqwest::Client::new();
@@ -396,7 +396,7 @@ async fn media_range_206_streaming_and_path_traversal_protection() {
         data_dir: dir.path().to_path_buf(),
         simulator: true,
         static_dir: None,
-        generate_demo_video: false,
+        offline_seed: true,
     };
     let server = TestServer::start(config).await;
     let client = reqwest::Client::new();
@@ -524,7 +524,7 @@ async fn websocket_streams_sensors_telemetry_and_routes_changed() {
         data_dir: dir.path().to_path_buf(),
         simulator: true,
         static_dir: None,
-        generate_demo_video: false,
+        offline_seed: true,
     };
     let server = TestServer::start(config).await;
     let client = reqwest::Client::new();
@@ -637,7 +637,7 @@ async fn static_dir_spa_fallback_and_cli_commands_work() {
     .expect("write index");
 
     let data_dir = dir.path().join("data");
-    cmd_seed_demo(&data_dir, false).expect("seed demo");
+    cmd_seed_demo(&data_dir, true).await.expect("seed demo");
     cmd_list(&data_dir).expect("list routes");
 
     let gpx_file = dir.path().join("sample.gpx");
@@ -679,7 +679,7 @@ async fn static_dir_spa_fallback_and_cli_commands_work() {
         data_dir: data_dir.clone(),
         simulator: true,
         static_dir: Some(static_dir),
-        generate_demo_video: false,
+        offline_seed: true,
     };
     let server = TestServer::start(config).await;
     let client = reqwest::Client::new();
@@ -714,34 +714,99 @@ async fn static_dir_spa_fallback_and_cli_commands_work() {
 }
 
 #[tokio::test]
-async fn seed_demo_with_video_generates_real_h264_mp4_when_ffmpeg_available() {
-    if !ffmpeg_available() {
-        return;
-    }
-
+async fn remote_video_and_thumbnail_urls_are_preserved_in_api_responses() {
     let dir = tempdir().expect("tempdir");
-    cmd_seed_demo(dir.path(), true).expect("seed demo with video");
-
     let storage = Storage::new(dir.path().to_path_buf());
     let library = RouteLibrary::new(storage.routes_dir());
-    let alpe = library
-        .load_manifest("alpe-dhuez-21-virages")
-        .expect("load alpe");
+    let route_dir = library.route_dir("streaming-col-test");
+    fs::create_dir_all(&route_dir).expect("mkdir route");
+    fs::write(route_dir.join("thumb.svg"), "<svg/>").expect("write fallback svg");
 
-    assert_eq!(alpe.visual_mode, VisualMode::Video);
-    assert_eq!(alpe.video_file.as_deref(), Some("video.mp4"));
-    assert!(alpe.points.first().and_then(|p| p.video_sec).is_some());
-    let last_video_sec = alpe
-        .points
-        .last()
-        .and_then(|p| p.video_sec)
-        .expect("last video sec");
-    assert!((last_video_sec - 30.0).abs() < 0.5);
+    let remote_video = "https://videos.incyclist-cdn.com/FR_Landes.mp4";
+    let remote_thumb = "https://videos.incyclist.com/FR_Landes_preview.png";
+    let manifest = RouteManifest {
+        id: "streaming-col-test".to_string(),
+        name: "Streaming Col Test".to_string(),
+        region: "Landes".to_string(),
+        country: "France".to_string(),
+        visual_mode: VisualMode::Video,
+        distance_m: 1000.0,
+        elevation_gain_m: 45.0,
+        max_grade_pct: 5.0,
+        avg_grade_pct: 2.5,
+        difficulty: Difficulty::Plat,
+        video_file: None,
+        video_url: Some(remote_video.to_string()),
+        thumbnail_file: Some("thumb.svg".to_string()),
+        thumbnail_url: Some(remote_thumb.to_string()),
+        points: vec![
+            RoutePoint {
+                dist_m: 0.0,
+                lat: 44.0,
+                lon: -0.9,
+                alt_m: 50.0,
+                grade_pct: 2.0,
+                bearing_deg: 90.0,
+                video_sec: Some(0.0),
+                pano_url: None,
+            },
+            RoutePoint {
+                dist_m: 1000.0,
+                lat: 44.009,
+                lon: -0.9,
+                alt_m: 75.0,
+                grade_pct: 2.5,
+                bearing_deg: 90.0,
+                video_sec: Some(120.0),
+                pano_url: None,
+            },
+        ],
+    };
+    library
+        .save_manifest(&manifest)
+        .expect("save remote manifest");
 
-    let video_path = library.route_dir("alpe-dhuez-21-virages").join("video.mp4");
-    assert!(video_path.is_file());
-    let codec = probe_video_codec(&video_path).expect("probe codec");
-    assert_eq!(codec, "h264");
-    let duration = probe_video_duration_sec(&video_path).expect("probe duration");
-    assert!((duration - 30.0).abs() < 0.5);
+    let config = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        data_dir: dir.path().to_path_buf(),
+        simulator: true,
+        static_dir: None,
+        offline_seed: true,
+    };
+    let server = TestServer::start(config).await;
+    let client = reqwest::Client::new();
+    let base = server.base_url();
+
+    let routes: Vec<RouteSummary> = client
+        .get(format!("{base}/api/routes"))
+        .send()
+        .await
+        .expect("list routes")
+        .error_for_status()
+        .expect("routes ok")
+        .json()
+        .await
+        .expect("routes json");
+    let summary = routes
+        .iter()
+        .find(|r| r.id == "streaming-col-test")
+        .expect("remote route in list");
+    assert_eq!(summary.thumbnail_url.as_deref(), Some(remote_thumb));
+    assert_eq!(summary.visual_mode, VisualMode::Video);
+
+    let detail: RouteDetail = client
+        .get(format!("{base}/api/routes/streaming-col-test"))
+        .send()
+        .await
+        .expect("get detail")
+        .error_for_status()
+        .expect("detail ok")
+        .json()
+        .await
+        .expect("detail json");
+    assert_eq!(detail.summary.thumbnail_url.as_deref(), Some(remote_thumb));
+    assert_eq!(detail.video_url.as_deref(), Some(remote_video));
+
+    server.shutdown();
 }

@@ -212,6 +212,9 @@ export function CatalogDialog({
 
   const getCodecBadge = (codec: string) => {
     const normalized = codec.toLowerCase();
+    if (normalized.includes("streaming")) {
+      return { label: "Streaming HD · H.264", tone: "codec-badge--optimal" };
+    }
     if (normalized.includes("264") || normalized.includes("avc")) {
       return { label: "H.264 optimal", tone: "codec-badge--optimal" };
     }

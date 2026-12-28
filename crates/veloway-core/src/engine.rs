@@ -8,8 +8,8 @@ use crate::physics::{heart_rate_zone, CyclingPhysics};
 use crate::route::{google_street_view_url, sample_at_distance, RouteLibrary, RouteManifest};
 use crate::storage::Storage;
 use crate::types::{
-    GhostConfig, RideRecord, RideSample, RideState, RideTelemetry, StreetViewProvider, UserProfile,
-    VisualMode,
+    GhostConfig, RideRecord, RideSample, RideState, RideTelemetry, RoutePoint, StreetViewProvider,
+    UserProfile, VisualMode,
 };
 use crate::{Result, VelowayError};
 
@@ -103,6 +103,46 @@ impl RideEngine {
 
     pub fn telemetry(&self) -> RideTelemetry {
         self.last_telemetry.clone()
+    }
+
+    pub fn active_route_context(&self) -> Option<(String, VisualMode, f64, Vec<RoutePoint>)> {
+        if !matches!(self.state, RideState::Running | RideState::Paused) {
+            return None;
+        }
+        let route = self.active_route.as_ref()?;
+        Some((
+            route.id.clone(),
+            route.visual_mode,
+            self.distance_m,
+            route.points.clone(),
+        ))
+    }
+
+    pub fn apply_panoramas(&mut self, route_id: &str, updates: &[(usize, String)]) {
+        if updates.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        if let Some(route) = self.active_route.as_mut() {
+            if route.id != route_id {
+                return;
+            }
+            for (idx, url) in updates {
+                if let Some(point) = route.points.get_mut(*idx) {
+                    point.pano_url = Some(url.clone());
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            if let Some(route) = self.active_route.as_ref() {
+                let sampled = sample_at_distance(&route.points, self.distance_m);
+                let (current_pano, next_panos) =
+                    self.resolve_panoramas(route, self.distance_m, sampled.as_ref());
+                self.last_telemetry.current_pano_url = current_pano;
+                self.last_telemetry.next_pano_urls = next_panos;
+            }
+        }
     }
 
     pub fn set_slope_intensity(&mut self, pct: f64) {
@@ -607,5 +647,45 @@ mod tests {
         assert!(second.is_personal_best);
         assert!(second.previous_best_sec.is_some());
         assert!(second.distance_m > record.distance_m);
+    }
+
+    #[test]
+    fn apply_panoramas_updates_active_ride_and_telemetry_live() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Storage::new(dir.path().to_path_buf());
+        let library = RouteLibrary::new(storage.routes_dir());
+        ensure_demo_routes(&library).expect("seed demos");
+
+        let mut engine = RideEngine::new(storage, library).expect("engine");
+        assert!(engine.active_route_context().is_none());
+
+        let started = engine
+            .start_ride("col-du-galibier-lautaret", GhostConfig::None)
+            .expect("start");
+        assert!(started.current_pano_url.is_none());
+
+        let (route_id, mode, dist_m, pts) = engine.active_route_context().expect("active context");
+        assert_eq!(route_id, "col-du-galibier-lautaret");
+        assert_eq!(mode, VisualMode::StreetView);
+        assert_eq!(dist_m, 0.0);
+        assert!(pts.len() > 5);
+
+        engine.apply_panoramas(
+            &route_id,
+            &[
+                (0, "https://panoramax.ign.fr/p0.jpg".to_string()),
+                (3, "https://panoramax.ign.fr/p3.jpg".to_string()),
+            ],
+        );
+
+        let updated = engine.telemetry();
+        assert_eq!(
+            updated.current_pano_url.as_deref(),
+            Some("https://panoramax.ign.fr/p0.jpg")
+        );
+        assert_eq!(
+            updated.next_pano_urls,
+            vec!["https://panoramax.ign.fr/p3.jpg".to_string()]
+        );
     }
 }

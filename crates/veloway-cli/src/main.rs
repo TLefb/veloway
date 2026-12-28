@@ -31,7 +31,7 @@ enum Commands {
         #[arg(long)]
         data_dir: Option<PathBuf>,
         #[arg(long)]
-        with_video: bool,
+        offline: bool,
     },
     ImportGpx {
         #[arg(long)]
@@ -120,11 +120,8 @@ async fn main() -> Result<()> {
         Commands::List { data_dir } => {
             cmd_list(&resolve_data_dir(data_dir))?;
         }
-        Commands::SeedDemo {
-            data_dir,
-            with_video,
-        } => {
-            cmd_seed_demo(&resolve_data_dir(data_dir), with_video)?;
+        Commands::SeedDemo { data_dir, offline } => {
+            cmd_seed_demo(&resolve_data_dir(data_dir), offline).await?;
         }
         Commands::ImportGpx {
             gpx,
@@ -199,7 +196,7 @@ async fn main() -> Result<()> {
                 data_dir: resolve_data_dir(data_dir),
                 simulator,
                 static_dir,
-                generate_demo_video: simulator,
+                offline_seed: false,
             };
             run_server(config).await?;
         }

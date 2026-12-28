@@ -3,13 +3,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use futures::stream::{self, StreamExt};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use serde::{Deserialize, Serialize};
 
 use crate::demo::generate_route_thumbnail_svg;
 use crate::elevation::{
-    compute_grades_and_gain, resample_track, smooth_elevation_savgol, RawTrackPoint,
+    compute_grades_and_gain, haversine_distance_m, resample_track, smooth_elevation_savgol,
+    RawTrackPoint,
 };
 use crate::physics::CyclingPhysics;
 use crate::storage::select_best_ride;
@@ -41,8 +43,12 @@ pub struct RouteManifest {
     pub difficulty: Difficulty,
     #[serde(alias = "video_file")]
     pub video_file: Option<String>,
+    #[serde(default, alias = "video_url")]
+    pub video_url: Option<String>,
     #[serde(alias = "thumbnail_file")]
     pub thumbnail_file: Option<String>,
+    #[serde(default, alias = "thumbnail_url")]
+    pub thumbnail_url: Option<String>,
     pub points: Vec<RoutePoint>,
 }
 
@@ -121,10 +127,40 @@ pub fn sample_at_distance(points: &[RoutePoint], dist_m: f64) -> Option<SampledP
         (None, None) => (None, None),
     };
 
-    let current_pano_url = points[..=i0]
-        .iter()
-        .rev()
-        .find_map(|p| p.pano_url.clone())
+    let mut best_near: Option<(f64, &str)> = None;
+    let mut back_idx = i0;
+    loop {
+        let d = (clamped_d - points[back_idx].dist_m).abs();
+        if d > 400.0 {
+            break;
+        }
+        if let Some(ref url) = points[back_idx].pano_url {
+            if best_near.is_none_or(|(best_d, _)| d < best_d) {
+                best_near = Some((d, url.as_str()));
+            }
+            break;
+        }
+        if back_idx == 0 {
+            break;
+        }
+        back_idx -= 1;
+    }
+    for p in &points[i1..] {
+        let d = (p.dist_m - clamped_d).abs();
+        if d > 400.0 {
+            break;
+        }
+        if let Some(ref url) = p.pano_url {
+            if best_near.is_none_or(|(best_d, _)| d < best_d) {
+                best_near = Some((d, url.as_str()));
+            }
+            break;
+        }
+    }
+
+    let current_pano_url = best_near
+        .map(|(_, url)| url.to_string())
+        .or_else(|| points[..=i0].iter().rev().find_map(|p| p.pano_url.clone()))
         .or_else(|| points[i1..].iter().find_map(|p| p.pano_url.clone()));
 
     let mut next_pano_urls = Vec::with_capacity(3);
@@ -472,6 +508,8 @@ struct PanoramaxSearchResponse {
 #[derive(Debug, Deserialize)]
 struct PanoramaxFeature {
     #[serde(default)]
+    geometry: serde_json::Value,
+    #[serde(default)]
     properties: serde_json::Value,
     #[serde(default)]
     assets: serde_json::Value,
@@ -483,6 +521,79 @@ fn angular_diff_deg(a: f64, b: f64) -> f64 {
         diff = 360.0 - diff;
     }
     diff
+}
+
+fn extract_feature_href(feature: &PanoramaxFeature) -> Option<&str> {
+    feature
+        .assets
+        .get("sd")
+        .and_then(|v| v.get("href"))
+        .and_then(|v| v.as_str())
+        .filter(|s| s.starts_with("http"))
+        .or_else(|| {
+            feature
+                .assets
+                .get("hd")
+                .and_then(|v| v.get("href"))
+                .and_then(|v| v.as_str())
+                .filter(|s| s.starts_with("http"))
+        })
+}
+
+fn extract_feature_distance_m(feature: &PanoramaxFeature, lat: f64, lon: f64) -> f64 {
+    let coords = feature
+        .geometry
+        .get("coordinates")
+        .and_then(|v| v.as_array());
+    if let Some(arr) = coords {
+        if arr.len() >= 2 {
+            if let (Some(feat_lon), Some(feat_lat)) = (arr[0].as_f64(), arr[1].as_f64()) {
+                return haversine_distance_m(lat, lon, feat_lat, feat_lon);
+            }
+        }
+    }
+    150.0
+}
+
+fn select_best_panoramax_feature(
+    features: &[PanoramaxFeature],
+    lat: f64,
+    lon: f64,
+    bearing_deg: f64,
+) -> Option<String> {
+    let mut best: Option<(f64, String)> = None;
+    for feature in features {
+        let Some(href) = extract_feature_href(feature) else {
+            continue;
+        };
+
+        let dist_m = extract_feature_distance_m(feature, lat, lon);
+        let azimuth = feature
+            .properties
+            .get("view:azimuth")
+            .and_then(|v| v.as_f64());
+
+        let score = match azimuth {
+            Some(az) => {
+                let diff = angular_diff_deg(az, bearing_deg);
+                if diff <= 75.0 {
+                    dist_m + diff * 0.5
+                } else {
+                    500.0 + dist_m + diff * 0.5
+                }
+            }
+            None => 400.0 + dist_m,
+        };
+
+        if best
+            .as_ref()
+            .is_none_or(|(best_score, _)| score < *best_score)
+        {
+            best = Some((score, href.to_string()));
+        }
+    }
+
+    best.map(|(_, url)| url)
 }
 
 #[derive(Debug, Clone)]
@@ -510,9 +621,15 @@ impl PanoramaxClient {
         }
     }
 
-    pub async fn find_panorama(&self, lat: f64, lon: f64, bearing_deg: f64) -> Option<String> {
-        let delta_lat = 0.00045;
-        let delta_lon = 0.00045 / lat.to_radians().cos().abs().max(0.2);
+    async fn query_bbox(
+        &self,
+        lat: f64,
+        lon: f64,
+        bearing_deg: f64,
+        radius_deg: f64,
+    ) -> Option<String> {
+        let delta_lat = radius_deg;
+        let delta_lon = radius_deg / lat.to_radians().cos().abs().max(0.2);
         let bbox = format!(
             "{:.6},{:.6},{:.6},{:.6}",
             lon - delta_lon,
@@ -520,56 +637,109 @@ impl PanoramaxClient {
             lon + delta_lon,
             lat + delta_lat
         );
-        let url = format!("{}?bbox={bbox}&limit=10", self.base_url);
+        let url = format!("{}?bbox={bbox}&limit=20", self.base_url);
         let resp = self.client.get(&url).send().await.ok()?;
         if !resp.status().is_success() {
             return None;
         }
         let parsed: PanoramaxSearchResponse = resp.json().await.ok()?;
+        if parsed.features.is_empty() {
+            return None;
+        }
+        select_best_panoramax_feature(&parsed.features, lat, lon, bearing_deg)
+    }
 
-        let mut best: Option<(f64, String)> = None;
-        for feature in parsed.features {
-            let href = feature
-                .assets
-                .get("sd")
-                .and_then(|v| v.get("href"))
-                .and_then(|v| v.as_str())
-                .or_else(|| {
-                    feature
-                        .assets
-                        .get("hd")
-                        .and_then(|v| v.get("href"))
-                        .and_then(|v| v.as_str())
-                });
-            let Some(href) = href else {
+    pub async fn fetch_nearest_panorama(
+        &self,
+        lat: f64,
+        lon: f64,
+        bearing_deg: f64,
+    ) -> Option<String> {
+        if let Some(url) = self.query_bbox(lat, lon, bearing_deg, 0.0008).await {
+            return Some(url);
+        }
+        self.query_bbox(lat, lon, bearing_deg, 0.0025).await
+    }
+
+    pub async fn find_panorama(&self, lat: f64, lon: f64, bearing_deg: f64) -> Option<String> {
+        self.fetch_nearest_panorama(lat, lon, bearing_deg).await
+    }
+
+    pub async fn populate_window(
+        &self,
+        points: &mut [RoutePoint],
+        start_dist_m: f64,
+        end_dist_m: f64,
+        step_m: f64,
+    ) -> Vec<(usize, String)> {
+        if points.is_empty() || end_dist_m < start_dist_m {
+            return Vec::new();
+        }
+        let spacing = step_m.max(20.0);
+        let mut targets: Vec<(usize, f64, f64, f64)> = Vec::new();
+        let mut last_covered_dist: Option<f64> = None;
+
+        for (idx, p) in points.iter().enumerate() {
+            if p.dist_m < start_dist_m || p.dist_m > end_dist_m {
                 continue;
-            };
-
-            let azimuth = feature
-                .properties
-                .get("view:azimuth")
-                .and_then(|v| v.as_f64());
-
-            let score = match azimuth {
-                Some(az) => {
-                    let diff = angular_diff_deg(az, bearing_deg);
-                    if diff > 65.0 {
-                        continue;
-                    }
-                    diff
-                }
-                None => 60.0,
-            };
-
-            if best
-                .as_ref()
-                .is_none_or(|(best_score, _)| score < *best_score)
-            {
-                best = Some((score, href.to_string()));
+            }
+            if p.pano_url.is_some() {
+                last_covered_dist = Some(p.dist_m);
+                continue;
+            }
+            if last_covered_dist.is_none_or(|d| p.dist_m - d >= spacing) {
+                targets.push((idx, p.lat, p.lon, p.bearing_deg));
+                last_covered_dist = Some(p.dist_m);
             }
         }
 
-        best.map(|(_, url)| url)
+        let fetched: Vec<(usize, Option<String>)> = stream::iter(targets)
+            .map(|(idx, lat, lon, bearing)| async move {
+                let url = self.fetch_nearest_panorama(lat, lon, bearing).await;
+                (idx, url)
+            })
+            .buffer_unordered(4)
+            .collect()
+            .await;
+
+        let mut updates: Vec<(usize, String)> = Vec::new();
+        for (idx, url_opt) in fetched {
+            if let Some(url) = url_opt {
+                if let Some(point) = points.get_mut(idx) {
+                    point.pano_url = Some(url.clone());
+                    updates.push((idx, url));
+                }
+            }
+        }
+
+        let populated_anchors: Vec<(f64, String)> = points
+            .iter()
+            .filter(|p| p.dist_m >= start_dist_m && p.dist_m <= end_dist_m)
+            .filter_map(|p| p.pano_url.as_ref().map(|u| (p.dist_m, u.clone())))
+            .collect();
+
+        if !populated_anchors.is_empty() {
+            for (idx, point) in points.iter_mut().enumerate() {
+                if point.dist_m < start_dist_m
+                    || point.dist_m > end_dist_m
+                    || point.pano_url.is_some()
+                {
+                    continue;
+                }
+                let nearest = populated_anchors.iter().min_by(|a, b| {
+                    (a.0 - point.dist_m)
+                        .abs()
+                        .total_cmp(&(b.0 - point.dist_m).abs())
+                });
+                if let Some((_, url)) = nearest {
+                    point.pano_url = Some(url.clone());
+                    updates.push((idx, url.clone()));
+                }
+            }
+        }
+
+        updates.sort_by_key(|(idx, _)| *idx);
+        updates
     }
 
     pub async fn populate_route_panoramas(
@@ -581,32 +751,133 @@ impl PanoramaxClient {
             return 0;
         }
         let spacing = min_spacing_m.max(40.0);
-        let mut last_queried_dist = -spacing;
-        let mut queried = 0usize;
-        let mut populated = 0usize;
-
-        for point in points.iter_mut() {
-            if point.dist_m - last_queried_dist < spacing {
-                continue;
-            }
-            if queried >= 60 {
-                break;
-            }
-            last_queried_dist = point.dist_m;
-            queried += 1;
-
-            if let Some(url) = self
-                .find_panorama(point.lat, point.lon, point.bearing_deg)
-                .await
-            {
-                point.pano_url = Some(url);
-                populated += 1;
-            }
-            tokio::time::sleep(Duration::from_millis(75)).await;
-        }
-
-        populated
+        let max_dist = points
+            .last()
+            .map(|p| p.dist_m)
+            .unwrap_or(0.0)
+            .min(spacing * 60.0);
+        let updates = self.populate_window(points, 0.0, max_dist, spacing).await;
+        updates.len()
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct OsrmRouteResponse {
+    #[serde(default)]
+    routes: Vec<OsrmRouteItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OsrmRouteItem {
+    geometry: OsrmGeometry,
+}
+
+#[derive(Debug, Deserialize)]
+struct OsrmGeometry {
+    #[serde(default)]
+    coordinates: Vec<[f64; 2]>,
+}
+
+fn select_osrm_waypoints(anchors: &[(f64, f64, f64)]) -> Vec<(f64, f64, f64)> {
+    let n = anchors.len();
+    if n <= 4 {
+        return anchors.to_vec();
+    }
+    let mut anchor_total = 0.0;
+    for pair in anchors.windows(2) {
+        anchor_total += haversine_distance_m(pair[0].0, pair[0].1, pair[1].0, pair[1].1);
+    }
+    let direct_end = haversine_distance_m(
+        anchors[0].0,
+        anchors[0].1,
+        anchors[n - 1].0,
+        anchors[n - 1].1,
+    );
+    if anchor_total > 100.0 && direct_end < anchor_total * 0.35 {
+        vec![anchors[0], anchors[n / 2], anchors[n - 1]]
+    } else {
+        vec![anchors[0], anchors[n - 1]]
+    }
+}
+
+fn project_osrm_coordinates_onto_anchors(
+    coords: &[[f64; 2]],
+    anchors: &[(f64, f64, f64)],
+) -> Option<Vec<RawTrackPoint>> {
+    if coords.len() < 2 || anchors.len() < 2 {
+        return None;
+    }
+
+    let mut anchor_cum = Vec::with_capacity(anchors.len());
+    anchor_cum.push(0.0);
+    for pair in anchors.windows(2) {
+        let seg = haversine_distance_m(pair[0].0, pair[0].1, pair[1].0, pair[1].1);
+        let prev = anchor_cum.last().copied().unwrap_or(0.0);
+        anchor_cum.push(prev + seg);
+    }
+    let anchor_total = anchor_cum.last().copied().unwrap_or(0.0);
+
+    let mut osrm_cum = Vec::with_capacity(coords.len());
+    osrm_cum.push(0.0);
+    for pair in coords.windows(2) {
+        let seg = haversine_distance_m(pair[0][1], pair[0][0], pair[1][1], pair[1][0]);
+        let prev = osrm_cum.last().copied().unwrap_or(0.0);
+        osrm_cum.push(prev + seg);
+    }
+    let osrm_total = osrm_cum.last().copied().unwrap_or(0.0);
+    if osrm_total < 50.0 {
+        return None;
+    }
+    if anchor_total > 500.0 && osrm_total > anchor_total * 3.0 && osrm_total > 50_000.0 {
+        return None;
+    }
+
+    let anchor_profile: Vec<(f64, f64)> = anchor_cum
+        .into_iter()
+        .zip(anchors.iter().map(|a| a.2))
+        .collect();
+
+    let mut raw = Vec::with_capacity(coords.len());
+    for (coord, dist) in coords.iter().zip(osrm_cum) {
+        let frac = (dist / osrm_total).clamp(0.0, 1.0);
+        let target_anchor_dist = frac * anchor_total;
+        let alt_m = interpolate_table(&anchor_profile, target_anchor_dist).unwrap_or(anchors[0].2);
+        raw.push(RawTrackPoint {
+            lat: coord[1],
+            lon: coord[0],
+            alt_m,
+        });
+    }
+
+    Some(raw)
+}
+
+pub async fn fetch_osrm_road_track(anchors: &[(f64, f64, f64)]) -> Option<Vec<RawTrackPoint>> {
+    if anchors.len() < 2 {
+        return None;
+    }
+    let waypoints = select_osrm_waypoints(anchors);
+    let coords_param = waypoints
+        .iter()
+        .map(|&(lat, lon, _)| format!("{lon:.6},{lat:.6}"))
+        .collect::<Vec<_>>()
+        .join(";");
+    let url = format!(
+        "https://router.project-osrm.org/route/v1/driving/{coords_param}?overview=full&geometries=geojson"
+    );
+
+    let client = reqwest::Client::builder()
+        .user_agent("Veloway/0.1 (indoor cycling simulator)")
+        .timeout(Duration::from_secs(6))
+        .build()
+        .ok()?;
+    let resp = client.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let parsed: OsrmRouteResponse = resp.json().await.ok()?;
+    let route = parsed.routes.first()?;
+    project_osrm_coordinates_onto_anchors(&route.geometry.coordinates, anchors)
 }
 
 pub fn slugify(name: &str) -> String {
@@ -768,6 +1039,69 @@ impl RouteLibrary {
         Ok(())
     }
 
+    fn format_local_media_url(route_id: &str, file: &str, media_base_url: Option<&str>) -> String {
+        if let Some(base) = media_base_url {
+            format!("{}/{}/{file}", base.trim_end_matches('/'), route_id)
+        } else {
+            file.to_string()
+        }
+    }
+
+    fn is_raster_image(filename: &str) -> bool {
+        let lower = filename.to_ascii_lowercase();
+        lower.ends_with(".jpg")
+            || lower.ends_with(".jpeg")
+            || lower.ends_with(".png")
+            || lower.ends_with(".webp")
+    }
+
+    fn resolve_thumbnail_url(
+        &self,
+        manifest: &RouteManifest,
+        media_base_url: Option<&str>,
+    ) -> Option<String> {
+        let local_file = manifest
+            .thumbnail_file
+            .as_deref()
+            .filter(|file| self.route_dir(&manifest.id).join(file).is_file());
+        let remote_url = manifest
+            .thumbnail_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty());
+
+        match local_file {
+            Some(file) if Self::is_raster_image(file) || remote_url.is_none() => Some(
+                Self::format_local_media_url(&manifest.id, file, media_base_url),
+            ),
+            _ => remote_url.map(ToString::to_string),
+        }
+    }
+
+    fn resolve_video_url(
+        &self,
+        manifest: &RouteManifest,
+        media_base_url: Option<&str>,
+    ) -> Option<String> {
+        let local_file = manifest
+            .video_file
+            .as_deref()
+            .filter(|file| self.route_dir(&manifest.id).join(file).is_file());
+        if let Some(file) = local_file {
+            return Some(Self::format_local_media_url(
+                &manifest.id,
+                file,
+                media_base_url,
+            ));
+        }
+        manifest
+            .video_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(ToString::to_string)
+    }
+
     pub fn build_summary(
         &self,
         manifest: &RouteManifest,
@@ -777,13 +1111,7 @@ impl RouteLibrary {
     ) -> RouteSummary {
         let ride_count = history.iter().filter(|r| r.route_id == manifest.id).count() as u32;
         let best = select_best_ride(history, &manifest.id, manifest.distance_m);
-        let thumbnail_url = manifest.thumbnail_file.as_ref().map(|file| {
-            if let Some(base) = media_base_url {
-                format!("{}/{}/{file}", base.trim_end_matches('/'), manifest.id)
-            } else {
-                format!("/media/{}/{file}", manifest.id)
-            }
-        });
+        let thumbnail_url = self.resolve_thumbnail_url(manifest, media_base_url);
 
         RouteSummary {
             id: manifest.id.clone(),
@@ -814,13 +1142,7 @@ impl RouteLibrary {
     ) -> RouteDetail {
         let summary = self.build_summary(manifest, favorites, history, media_base_url);
         let last_ride_best = select_best_ride(history, &manifest.id, manifest.distance_m);
-        let video_url = manifest.video_file.as_ref().map(|file| {
-            if let Some(base) = media_base_url {
-                format!("{}/{}/{file}", base.trim_end_matches('/'), manifest.id)
-            } else {
-                format!("/media/{}/{file}", manifest.id)
-            }
-        });
+        let video_url = self.resolve_video_url(manifest, media_base_url);
 
         RouteDetail {
             summary,
@@ -854,7 +1176,9 @@ impl RouteLibrary {
             avg_grade_pct: stats.avg_grade_pct,
             difficulty: stats.difficulty,
             video_file: None,
+            video_url: None,
             thumbnail_file: Some("thumb.svg".to_string()),
+            thumbnail_url: None,
             points,
         };
 
@@ -924,5 +1248,137 @@ mod tests {
         assert!(url.contains("location=45.091000,6.068000"));
         assert!(url.contains("heading=10.5"));
         assert!(url.contains("key=TESTKEY"));
+    }
+
+    #[test]
+    fn summary_and_detail_prefer_remote_thumbnail_over_svg_and_local_raster_over_remote() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let library = RouteLibrary::new(dir.path().join("routes"));
+        let route_dir = library.route_dir("test-route");
+        fs::create_dir_all(&route_dir).expect("mkdir");
+        fs::write(route_dir.join("thumb.svg"), "<svg/>").expect("write svg");
+
+        let mut manifest = RouteManifest {
+            id: "test-route".to_string(),
+            name: "Test".to_string(),
+            region: "Alpes".to_string(),
+            country: "France".to_string(),
+            visual_mode: VisualMode::Video,
+            distance_m: 1000.0,
+            elevation_gain_m: 100.0,
+            max_grade_pct: 8.0,
+            avg_grade_pct: 5.0,
+            difficulty: Difficulty::Vallonne,
+            video_file: None,
+            video_url: Some("https://videos.incyclist-cdn.com/FR_Landes.mp4".to_string()),
+            thumbnail_file: Some("thumb.svg".to_string()),
+            thumbnail_url: Some("https://videos.incyclist.com/FR_Landes_preview.png".to_string()),
+            points: Vec::new(),
+        };
+
+        let favs = HashSet::new();
+        let detail = library.build_detail(&manifest, &favs, &[], Some("/media"));
+        assert_eq!(
+            detail.summary.thumbnail_url.as_deref(),
+            Some("https://videos.incyclist.com/FR_Landes_preview.png")
+        );
+        assert_eq!(
+            detail.video_url.as_deref(),
+            Some("https://videos.incyclist-cdn.com/FR_Landes.mp4")
+        );
+
+        fs::write(route_dir.join("thumb.jpg"), b"jpg").expect("write jpg");
+        fs::write(route_dir.join("video.mp4"), b"mp4").expect("write mp4");
+        manifest.thumbnail_file = Some("thumb.jpg".to_string());
+        manifest.video_file = Some("video.mp4".to_string());
+
+        let detail_local = library.build_detail(&manifest, &favs, &[], Some("/media"));
+        assert_eq!(
+            detail_local.summary.thumbnail_url.as_deref(),
+            Some("/media/test-route/thumb.jpg")
+        );
+        assert_eq!(
+            detail_local.video_url.as_deref(),
+            Some("/media/test-route/video.mp4")
+        );
+
+        let detail_no_base = library.build_detail(&manifest, &favs, &[], None);
+        assert_eq!(
+            detail_no_base.summary.thumbnail_url.as_deref(),
+            Some("thumb.jpg")
+        );
+        assert_eq!(detail_no_base.video_url.as_deref(), Some("video.mp4"));
+    }
+
+    #[test]
+    fn panoramax_scoring_prefers_aligned_and_keeps_unaligned_fallback() {
+        let unaligned_close: PanoramaxFeature = serde_json::from_value(serde_json::json!({
+            "geometry": { "type": "Point", "coordinates": [6.0308, 45.0558] },
+            "properties": { "view:azimuth": 180.0 },
+            "assets": { "sd": { "href": "https://panoramax.ign.fr/unaligned.jpg" } }
+        }))
+        .expect("feature 1");
+        let aligned_near: PanoramaxFeature = serde_json::from_value(serde_json::json!({
+            "geometry": { "type": "Point", "coordinates": [6.0310, 45.0560] },
+            "properties": { "view:azimuth": 35.0 },
+            "assets": { "sd": { "href": "https://panoramax.ign.fr/aligned.jpg" } }
+        }))
+        .expect("feature 2");
+
+        let picked =
+            select_best_panoramax_feature(&[unaligned_close, aligned_near], 45.0558, 6.0308, 40.0);
+        assert_eq!(
+            picked.as_deref(),
+            Some("https://panoramax.ign.fr/aligned.jpg")
+        );
+
+        let only_unaligned: PanoramaxFeature = serde_json::from_value(serde_json::json!({
+            "geometry": { "type": "Point", "coordinates": [6.0309, 45.0559] },
+            "properties": { "view:azimuth": 220.0 },
+            "assets": { "hd": { "href": "https://panoramax.ign.fr/fallback.jpg" } }
+        }))
+        .expect("feature 3");
+        let fallback = select_best_panoramax_feature(&[only_unaligned], 45.0558, 6.0308, 40.0);
+        assert_eq!(
+            fallback.as_deref(),
+            Some("https://panoramax.ign.fr/fallback.jpg")
+        );
+    }
+
+    #[test]
+    fn sample_at_distance_picks_closest_panorama_within_400m() {
+        let mut pts = Vec::new();
+        for i in 0..30 {
+            pts.push(RoutePoint {
+                dist_m: (i as f64) * 20.0,
+                lat: 45.0,
+                lon: 6.0,
+                alt_m: 500.0,
+                grade_pct: 5.0,
+                bearing_deg: 90.0,
+                video_sec: None,
+                pano_url: None,
+            });
+        }
+        pts[0].pano_url = Some("https://panoramax.ign.fr/p0.jpg".to_string());
+        pts[15].pano_url = Some("https://panoramax.ign.fr/p300.jpg".to_string());
+
+        let sampled = sample_at_distance(&pts, 260.0).expect("sample");
+        assert_eq!(
+            sampled.current_pano_url.as_deref(),
+            Some("https://panoramax.ign.fr/p300.jpg")
+        );
+    }
+
+    #[test]
+    fn osrm_projection_maps_elevation_profile_cleanly() {
+        let anchors = [(45.0, 6.0, 500.0), (45.01, 6.0, 700.0)];
+        let coords = [[6.0, 45.0], [6.0, 45.005], [6.0, 45.01]];
+        let projected =
+            project_osrm_coordinates_onto_anchors(&coords, &anchors).expect("projected");
+        assert_eq!(projected.len(), 3);
+        assert!((projected[0].alt_m - 500.0).abs() < 1e-6);
+        assert!((projected[1].alt_m - 600.0).abs() < 1.0);
+        assert!((projected[2].alt_m - 700.0).abs() < 1e-6);
     }
 }
