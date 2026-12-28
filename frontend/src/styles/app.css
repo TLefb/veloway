@@ -153,6 +153,34 @@
   flex-wrap: wrap;
 }
 
+.sensor-bar-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 12px 4px 4px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-hairline);
+  background-color: rgba(29, 34, 39, 0.68);
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+  flex-wrap: wrap;
+}
+
+.sensor-bar-trigger:hover {
+  border-color: var(--accent-gold);
+  background-color: var(--bg-surface-hover);
+}
+
+.sensor-bar-chevron {
+  display: inline-flex;
+  align-items: center;
+  color: var(--ink-muted);
+  transition: color 0.14s ease;
+}
+
+.sensor-bar-trigger:hover .sensor-bar-chevron {
+  color: var(--accent-gold);
+}
+
 .sensor-pill {
   display: inline-flex;
   align-items: center;
@@ -197,7 +225,8 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .sensor-pill--scanning .sensor-dot {
+  .sensor-pill--scanning .sensor-dot,
+  .sensor-status-badge--scanning .sensor-dot {
     animation: pulse-dot 1.2s ease-in-out infinite;
   }
 }
@@ -768,6 +797,144 @@
   color: var(--ink-primary);
 }
 
+.history-dashboard-extras {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  gap: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.weekly-goal-panel,
+.activity-grid-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-canvas);
+}
+
+.weekly-goal-header,
+.activity-grid-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.weekly-goal-title,
+.activity-grid-title {
+  font-weight: 700;
+  font-size: 0.94rem;
+  color: var(--ink-primary);
+}
+
+.weekly-goal-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 0.88rem;
+}
+
+.weekly-goal-progress-text {
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.weekly-goal-pct {
+  font-weight: 700;
+  color: var(--accent-gold);
+}
+
+.weekly-goal-sep,
+.weekly-goal-elev,
+.activity-grid-sub {
+  font-size: 0.85rem;
+  color: var(--ink-muted);
+}
+
+.weekly-streak-chip {
+  padding: 2px 8px;
+  font-size: 0.8rem;
+}
+
+.weekly-goal-track {
+  width: 100%;
+  height: 10px;
+  border-radius: var(--radius-pill);
+  background-color: var(--bg-surface-hover);
+  border: 1px solid var(--border-hairline);
+  overflow: hidden;
+}
+
+.weekly-goal-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background-color: var(--accent-gold);
+  transition: width 0.25s ease;
+}
+
+.weekly-goal-fill--complete {
+  background-color: var(--slope-flat);
+}
+
+.activity-grid-strip {
+  display: grid;
+  grid-template-columns: repeat(28, minmax(0, 1fr));
+  gap: 4px;
+  align-items: center;
+}
+
+.activity-cell {
+  aspect-ratio: 1 / 1;
+  min-height: 14px;
+  border-radius: 3px;
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-surface);
+  transition: transform 0.12s ease, border-color 0.12s ease;
+}
+
+.activity-cell:hover {
+  transform: scale(1.18);
+  border-color: var(--ink-primary);
+}
+
+.activity-cell--lvl-1 {
+  background-color: rgba(232, 185, 35, 0.26);
+  border-color: rgba(232, 185, 35, 0.4);
+}
+
+.activity-cell--lvl-2 {
+  background-color: rgba(232, 185, 35, 0.52);
+  border-color: rgba(232, 185, 35, 0.66);
+}
+
+.activity-cell--lvl-3 {
+  background-color: rgba(232, 185, 35, 0.78);
+  border-color: rgba(232, 185, 35, 0.9);
+}
+
+.activity-cell--lvl-4 {
+  background-color: var(--accent-gold);
+  border-color: var(--accent-gold-hover);
+}
+
+.activity-cell--today {
+  box-shadow: 0 0 0 1.5px var(--ink-primary);
+}
+
+.activity-grid-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.78rem;
+  color: var(--ink-muted);
+}
+
 .history-row-badges {
   display: flex;
   align-items: center;
@@ -786,18 +953,49 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 20px;
-  padding: 18px 22px;
+  gap: 12px;
+  padding: 6px 14px 6px 6px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-hairline);
   background-color: var(--bg-surface);
-  text-align: left;
-  flex-wrap: wrap;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
 }
 
 .history-row:hover {
   background-color: var(--bg-surface-hover);
   border-color: var(--border-strong);
+}
+
+.history-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 12px 16px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  text-align: left;
+  flex-wrap: wrap;
+}
+
+.history-row-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+}
+
+.history-delete-btn {
+  border-color: transparent;
+  color: var(--ink-muted);
+}
+
+.history-delete-btn:hover {
+  border-color: rgba(217, 66, 62, 0.5);
+  background-color: rgba(217, 66, 62, 0.14);
+  color: #ffd7d6;
 }
 
 .history-row-title-col {
@@ -984,6 +1182,245 @@
 
 .modal-dialog--settings {
   max-width: min(92vw, 620px);
+}
+
+.modal-dialog--sensors {
+  max-width: min(94vw, 760px);
+}
+
+.sensor-cards-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.sensor-card {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  padding: 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-canvas);
+}
+
+.sensor-card-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.sensor-card-identity {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.sensor-card-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-surface);
+  color: var(--accent-gold);
+  flex: none;
+}
+
+.sensor-card-title {
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-size: 1.32rem;
+  line-height: 1.1;
+  color: var(--ink-primary);
+}
+
+.sensor-card-protocol {
+  margin-top: 2px;
+  font-size: 0.84rem;
+  color: var(--ink-muted);
+}
+
+.sensor-status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-surface);
+  color: var(--ink-muted);
+  font-size: 0.8rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.sensor-status-badge--connected {
+  color: #8ee5bb;
+  border-color: rgba(77, 163, 122, 0.5);
+  background-color: rgba(77, 163, 122, 0.12);
+}
+
+.sensor-status-badge--connected .sensor-dot {
+  background-color: var(--slope-flat);
+}
+
+.sensor-status-badge--sim {
+  color: var(--accent-gold);
+  border-color: rgba(232, 185, 35, 0.5);
+  background-color: var(--accent-gold-subtle);
+}
+
+.sensor-status-badge--sim .sensor-dot,
+.sensor-status-badge--scanning .sensor-dot {
+  background-color: var(--accent-gold);
+}
+
+.sensor-status-badge--scanning {
+  color: var(--accent-gold);
+  border-color: rgba(232, 185, 35, 0.45);
+}
+
+.sensor-device-name {
+  font-size: 0.95rem;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.sensor-live-strip {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.sensor-live-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-surface);
+}
+
+.sensor-live-label {
+  font-size: 0.78rem;
+  color: var(--ink-muted);
+}
+
+.sensor-live-value {
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-size: 1.75rem;
+  line-height: 1.05;
+  color: var(--ink-primary);
+}
+
+.sensor-live-unit {
+  font-family: var(--font-sans);
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.sensor-command-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background-color: rgba(29, 34, 39, 0.55);
+  font-size: 0.84rem;
+}
+
+.sensor-command-label {
+  color: var(--ink-muted);
+}
+
+.sensor-command-value {
+  color: var(--ink-primary);
+  font-weight: 600;
+  text-align: right;
+}
+
+.sensor-card-footer {
+  margin-top: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sensor-test-btn {
+  width: 100%;
+}
+
+.sensor-test-feedback {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(77, 163, 122, 0.5);
+  background-color: rgba(77, 163, 122, 0.14);
+  color: #8ee5bb;
+  font-size: 0.86rem;
+  font-weight: 600;
+}
+
+.sensor-hr-readout {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-surface);
+}
+
+.sensor-hr-main {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.sensor-hr-bpm {
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-size: 2.6rem;
+  line-height: 1;
+  color: var(--ink-primary);
+}
+
+.sensor-hr-zone-badge {
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid currentColor;
+  font-size: 0.85rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.sensor-hr-meta {
+  margin-top: auto;
+  font-size: 0.85rem;
+  color: var(--ink-muted);
+}
+
+.sensor-tip-box {
+  padding: 12px 15px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(232, 185, 35, 0.32);
+  background-color: rgba(232, 185, 35, 0.08);
+  color: var(--ink-primary);
+  font-size: 0.9rem;
+  line-height: 1.48;
 }
 
 .modal-dialog--confirm {
@@ -2141,6 +2578,33 @@
   font-weight: 500;
 }
 
+.hud-climb-tags {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+.hud-climb-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid rgba(243, 245, 247, 0.18);
+  background-color: rgba(20, 23, 26, 0.66);
+  color: var(--ink-muted);
+  font-size: 0.78rem;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.hud-climb-tag--vam {
+  border-color: rgba(232, 185, 35, 0.42);
+  color: var(--accent-gold);
+}
+
 .hud-upcoming-grade {
   display: inline-flex;
   align-items: center;
@@ -2900,6 +3364,10 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
+  .history-dashboard-extras {
+    grid-template-columns: 1fr;
+  }
+
   .hr-zones-legend {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -2931,8 +3399,19 @@
   .form-grid,
   .segmented-grid--three,
   .segmented-grid--two,
-  .workout-grid {
+  .workout-grid,
+  .sensor-cards-grid {
     grid-template-columns: 1fr;
+  }
+
+  .activity-grid-strip {
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .history-row {
+    flex-wrap: wrap;
+    padding: 8px 12px;
   }
 
   .catalog-row {

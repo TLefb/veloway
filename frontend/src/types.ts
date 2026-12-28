@@ -11,6 +11,7 @@ export interface UserProfile {
   streetViewProvider: "panoramax" | "google";
   useSimulator: boolean;
   routesDir: string;
+  weeklyGoalKm: number;
 }
 
 export interface SensorState {
@@ -21,6 +22,10 @@ export interface SensorState {
   scanning: boolean;
   simulatorActive: boolean;
   lastError: string | null;
+  livePowerW: number;
+  liveCadenceRpm: number;
+  liveHrBpm: number | null;
+  lastTrainerCommand: string | null;
 }
 
 export interface ProfilePreviewPoint {
@@ -140,6 +145,8 @@ export interface RideTelemetry {
   autoPaused: boolean;
   altitudeM: number;
   elevationGainSoFarM: number;
+  vamMph: number | null;
+  remainingElevationGainM: number;
   lat: number;
   lon: number;
   bearingDeg: number;

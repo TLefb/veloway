@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { subscribeLiveEvents, velowayApi } from "./api/client";
 import { CatalogDialog } from "./components/CatalogDialog";
 import { CloseIcon } from "./components/Icons";
+import { SensorDialog } from "./components/SensorDialog";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { StartRideDialog } from "./components/StartRideDialog";
 import { HomeScreen } from "./screens/HomeScreen";
@@ -36,6 +37,7 @@ const DEFAULT_PROFILE: UserProfile = {
   streetViewProvider: "panoramax",
   useSimulator: false,
   routesDir: "",
+  weeklyGoalKm: 80,
 };
 
 const DEFAULT_SENSORS: SensorState = {
@@ -46,6 +48,10 @@ const DEFAULT_SENSORS: SensorState = {
   scanning: false,
   simulatorActive: false,
   lastError: null,
+  livePowerW: 0,
+  liveCadenceRpm: 0,
+  liveHrBpm: null,
+  lastTrainerCommand: null,
 };
 
 const DEFAULT_TELEMETRY: RideTelemetry = {
@@ -70,6 +76,8 @@ const DEFAULT_TELEMETRY: RideTelemetry = {
   autoPaused: false,
   altitudeM: 0,
   elevationGainSoFarM: 0,
+  vamMph: null,
+  remainingElevationGainM: 0,
   lat: 0,
   lon: 0,
   bearingDeg: 0,
@@ -92,6 +100,7 @@ function normalizeProfile(loaded: UserProfile): UserProfile {
     ...loaded,
     ftpWatts: loaded.ftpWatts ?? DEFAULT_PROFILE.ftpWatts,
     autoPause: loaded.autoPause ?? DEFAULT_PROFILE.autoPause,
+    weeklyGoalKm: loaded.weeklyGoalKm ?? DEFAULT_PROFILE.weeklyGoalKm,
   };
 }
 
@@ -108,6 +117,7 @@ export function App() {
   const [selectedRoute, setSelectedRoute] = useState<RouteSummary | null>(null);
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [sensorDialogOpen, setSensorDialogOpen] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
   const [startingRide, setStartingRide] = useState(false);
   const [finishingRide, setFinishingRide] = useState(false);
@@ -283,6 +293,34 @@ export function App() {
         err instanceof Error
           ? err.message
           : "Impossible de lancer la recherche Bluetooth."
+      );
+      throw err;
+    }
+  };
+
+  const handleTestResistance = async (): Promise<SensorState> => {
+    const next = await velowayApi.testTrainerResistance();
+    setSensors(next);
+    return next;
+  };
+
+  const handleToggleSimulatorFromModal = async (enabled: boolean) => {
+    await handleSaveProfile({
+      ...profile,
+      useSimulator: enabled,
+    });
+  };
+
+  const handleDeleteHistory = async (id: string) => {
+    try {
+      const updated = await velowayApi.deleteHistoryEntry(id);
+      setHistory(updated);
+      await velowayApi.listRoutes().then(setRoutes).catch(() => undefined);
+    } catch (err: unknown) {
+      setErrorBanner(
+        err instanceof Error
+          ? err.message
+          : "Impossible de supprimer cette sortie."
       );
     }
   };
@@ -493,13 +531,15 @@ export function App() {
           history={history}
           sensors={sensors}
           riderName={profile.riderName}
+          weeklyGoalKm={profile.weeklyGoalKm}
           loading={loading}
-          onScanSensors={() => void handleScanSensors()}
+          onOpenSensors={() => setSensorDialogOpen(true)}
           onOpenCatalog={() => setCatalogOpen(true)}
           onOpenSettings={() => setSettingsOpen(true)}
           onSelectRoute={(route) => setSelectedRoute(route)}
           onToggleFavorite={(route) => void handleToggleFavorite(route)}
           onSelectHistory={handleSelectHistory}
+          onDeleteHistory={handleDeleteHistory}
         />
       )}
 
@@ -560,6 +600,17 @@ export function App() {
         saving={savingProfile}
         onClose={() => setSettingsOpen(false)}
         onSave={handleSaveProfile}
+      />
+
+      <SensorDialog
+        open={sensorDialogOpen}
+        sensors={sensors}
+        profile={profile}
+        onClose={() => setSensorDialogOpen(false)}
+        onScan={handleScanSensors}
+        onTestResistance={handleTestResistance}
+        onToggleSimulator={handleToggleSimulatorFromModal}
+        onSensorsChange={setSensors}
       />
     </>
   );

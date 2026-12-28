@@ -204,6 +204,11 @@ export function RideScreen({
     Math.abs(telemetry.upcomingGradePct - telemetry.gradePct) >= 1.5 ||
     telemetry.upcomingGradePct >= 4.0;
   const upcomingSlopeColor = getSlopeColor(telemetry.upcomingGradePct);
+  const showRemainingClimb = (telemetry.remainingElevationGainM ?? 0) >= 20;
+  const showVam =
+    telemetry.vamMph !== null &&
+    telemetry.vamMph !== undefined &&
+    telemetry.vamMph >= 150;
   const workoutTargetW = activeWorkout
     ? Math.round(activeWorkout.targetWatts)
     : 0;
@@ -586,6 +591,20 @@ export function RideScreen({
               <span className="hud-altitude-sub tabular">
                 Alt. {formatElevation(telemetry.altitudeM)}
               </span>
+              {(showRemainingClimb || showVam) && (
+                <div className="hud-climb-tags">
+                  {showRemainingClimb && (
+                    <span className="hud-climb-tag tabular">
+                      Reste +{formatElevation(telemetry.remainingElevationGainM)}
+                    </span>
+                  )}
+                  {showVam && telemetry.vamMph !== null && (
+                    <span className="hud-climb-tag hud-climb-tag--vam tabular">
+                      {Math.round(telemetry.vamMph)} m/h VAM
+                    </span>
+                  )}
+                </div>
+              )}
               {showUpcomingGrade && (
                 <span
                   className="hud-upcoming-grade tabular"
