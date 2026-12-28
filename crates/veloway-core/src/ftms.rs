@@ -141,6 +141,12 @@ pub fn encode_stop_pause(pause: bool) -> Vec<u8> {
     vec![0x08, if pause { 0x02 } else { 0x01 }]
 }
 
+pub fn encode_set_target_power(watts: i16) -> Vec<u8> {
+    let clamped = watts.clamp(0, 2000);
+    let bytes = clamped.to_le_bytes();
+    vec![0x05, bytes[0], bytes[1]]
+}
+
 pub fn encode_indoor_bike_simulation(wind_mps: f64, grade_pct: f64, crr: f64, cw: f64) -> Vec<u8> {
     let wind_raw = (wind_mps * 1000.0)
         .round()
@@ -269,6 +275,14 @@ mod tests {
         assert_eq!(encode_start_resume(), vec![0x07]);
         assert_eq!(encode_stop_pause(false), vec![0x08, 0x01]);
         assert_eq!(encode_stop_pause(true), vec![0x08, 0x02]);
+    }
+
+    #[test]
+    fn encode_set_target_power_clamps_and_encodes_le() {
+        assert_eq!(encode_set_target_power(250), vec![0x05, 0xFA, 0x00]);
+        assert_eq!(encode_set_target_power(-50), vec![0x05, 0x00, 0x00]);
+        assert_eq!(encode_set_target_power(2500), vec![0x05, 0xD0, 0x07]);
+        assert_eq!(encode_set_target_power(0), vec![0x05, 0x00, 0x00]);
     }
 
     #[test]

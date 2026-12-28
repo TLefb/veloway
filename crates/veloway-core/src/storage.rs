@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -38,6 +38,10 @@ impl Storage {
 
     fn favorites_path(&self) -> PathBuf {
         self.data_dir.join("favorites.json")
+    }
+
+    fn checkpoints_path(&self) -> PathBuf {
+        self.data_dir.join("checkpoints.json")
     }
 
     fn ensure_dir(&self) -> Result<()> {
@@ -134,6 +138,24 @@ impl Storage {
         self.save_favorites(&favorites)?;
         Ok(is_now_fav)
     }
+
+    pub fn load_checkpoints(&self) -> Result<HashMap<String, f64>> {
+        self.read_json_or_default(&self.checkpoints_path(), HashMap::new())
+    }
+
+    pub fn set_checkpoint(&self, route_id: &str, distance_m: f64) -> Result<()> {
+        let mut checkpoints = self.load_checkpoints()?;
+        checkpoints.insert(route_id.to_string(), distance_m.max(0.0));
+        self.write_json_atomic(&self.checkpoints_path(), &checkpoints)
+    }
+
+    pub fn clear_checkpoint(&self, route_id: &str) -> Result<()> {
+        let mut checkpoints = self.load_checkpoints()?;
+        if checkpoints.remove(route_id).is_some() {
+            self.write_json_atomic(&self.checkpoints_path(), &checkpoints)?;
+        }
+        Ok(())
+    }
 }
 
 pub fn select_best_ride(
@@ -205,5 +227,28 @@ mod tests {
             .expect("load favs")
             .contains("alpe-dhuez"));
         assert!(!storage.toggle_favorite("alpe-dhuez").expect("fav off"));
+
+        assert!(storage
+            .load_checkpoints()
+            .expect("empty checkpoints")
+            .is_empty());
+        storage
+            .set_checkpoint("alpe-dhuez", 4250.5)
+            .expect("set checkpoint");
+        assert_eq!(
+            storage
+                .load_checkpoints()
+                .expect("load checkpoints")
+                .get("alpe-dhuez")
+                .copied(),
+            Some(4250.5)
+        );
+        storage
+            .clear_checkpoint("alpe-dhuez")
+            .expect("clear checkpoint");
+        assert!(!storage
+            .load_checkpoints()
+            .expect("reloaded checkpoints")
+            .contains_key("alpe-dhuez"));
     }
 }

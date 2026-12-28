@@ -1,10 +1,8 @@
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch, Notify};
 
 use crate::types::{SensorState, SimulatorInput};
-
-#[cfg(feature = "ble")]
-use std::time::Duration;
 
 #[cfg(feature = "ble")]
 use btleplug::api::{
@@ -17,10 +15,19 @@ use futures::StreamExt;
 
 #[cfg(feature = "ble")]
 use crate::ftms::{
-    encode_indoor_bike_simulation, encode_request_control, encode_start_resume,
-    parse_heart_rate_measurement, parse_indoor_bike_data, FTMS_CONTROL_POINT, FTMS_SERVICE,
-    HEART_RATE_MEASUREMENT, HRS_SERVICE, INDOOR_BIKE_DATA,
+    encode_indoor_bike_simulation, encode_request_control, encode_set_target_power,
+    encode_start_resume, parse_heart_rate_measurement, parse_indoor_bike_data, FTMS_CONTROL_POINT,
+    FTMS_SERVICE, HEART_RATE_MEASUREMENT, HRS_SERVICE, INDOOR_BIKE_DATA,
 };
+
+const TRAINER_STALE_TIMEOUT: Duration = Duration::from_secs(4);
+const HR_STALE_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TrainerCommand {
+    SimGrade(f64),
+    ErgWatts(u16),
+}
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SensorReading {
@@ -30,12 +37,19 @@ pub struct SensorReading {
     pub trainer_speed_kmh: f64,
 }
 
+#[derive(Debug, Default)]
+struct LiveReading {
+    reading: SensorReading,
+    last_trainer_at: Option<Instant>,
+    last_hr_at: Option<Instant>,
+}
+
 struct SensorHubInner {
     state: RwLock<SensorState>,
-    reading: RwLock<SensorReading>,
+    live_reading: RwLock<LiveReading>,
     simulator_input: RwLock<SimulatorInput>,
     use_simulator: RwLock<bool>,
-    grade_tx: watch::Sender<Option<f64>>,
+    trainer_cmd_tx: watch::Sender<Option<TrainerCommand>>,
     state_tx: broadcast::Sender<SensorState>,
     scan_notify: Notify,
 }
@@ -47,7 +61,7 @@ pub struct SensorHub {
 
 impl SensorHub {
     pub fn new(use_simulator: bool) -> Self {
-        let (grade_tx, _grade_rx) = watch::channel(None);
+        let (trainer_cmd_tx, _trainer_cmd_rx) = watch::channel(None);
         let (state_tx, _state_rx) = broadcast::channel(32);
 
         let initial_state = if use_simulator {
@@ -73,10 +87,10 @@ impl SensorHub {
         Self {
             inner: Arc::new(SensorHubInner {
                 state: RwLock::new(initial_state),
-                reading: RwLock::new(SensorReading::default()),
+                live_reading: RwLock::new(LiveReading::default()),
                 simulator_input: RwLock::new(default_sim),
                 use_simulator: RwLock::new(use_simulator),
-                grade_tx,
+                trainer_cmd_tx,
                 state_tx,
                 scan_notify: Notify::new(),
             }),
@@ -110,11 +124,28 @@ impl SensorHub {
                 trainer_speed_kmh: 0.0,
             }
         } else {
-            self.inner
-                .reading
+            let live = self
+                .inner
+                .live_reading
                 .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut reading = live.reading.clone();
+            let now = Instant::now();
+            if live
+                .last_trainer_at
+                .is_none_or(|ts| now.saturating_duration_since(ts) > TRAINER_STALE_TIMEOUT)
+            {
+                reading.power_w = 0.0;
+                reading.cadence_rpm = 0.0;
+                reading.trainer_speed_kmh = 0.0;
+            }
+            if live
+                .last_hr_at
+                .is_none_or(|ts| now.saturating_duration_since(ts) > HR_STALE_TIMEOUT)
+            {
+                reading.heart_rate_bpm = None;
+            }
+            reading
         }
     }
 
@@ -183,7 +214,17 @@ impl SensorHub {
     }
 
     pub fn send_simulation_grade(&self, grade_pct: f64) {
-        let _ = self.inner.grade_tx.send(Some(grade_pct));
+        let _ = self
+            .inner
+            .trainer_cmd_tx
+            .send(Some(TrainerCommand::SimGrade(grade_pct)));
+    }
+
+    pub fn send_target_power(&self, watts: u16) {
+        let _ = self
+            .inner
+            .trainer_cmd_tx
+            .send(Some(TrainerCommand::ErgWatts(watts)));
     }
 
     pub fn subscribe_state(&self) -> broadcast::Receiver<SensorState> {
@@ -214,14 +255,14 @@ impl SensorHub {
         let _ = self.inner.state_tx.send(snapshot);
     }
 
-    #[cfg(feature = "ble")]
-    fn update_reading<F>(&self, f: F)
+    #[cfg(any(feature = "ble", test))]
+    fn update_live_reading<F>(&self, f: F)
     where
-        F: FnOnce(&mut SensorReading),
+        F: FnOnce(&mut LiveReading),
     {
         let mut guard = self
             .inner
-            .reading
+            .live_reading
             .write()
             .unwrap_or_else(|e| e.into_inner());
         f(&mut guard);
@@ -266,7 +307,7 @@ impl BtleplugBackend {
     pub async fn run_loop(&self) {
         let mut trainer: Option<(Peripheral, Option<Characteristic>)> = None;
         let mut hr_strap: Option<Peripheral> = None;
-        let mut grade_rx = self.hub.inner.grade_tx.subscribe();
+        let mut trainer_cmd_rx = self.hub.inner.trainer_cmd_tx.subscribe();
 
         loop {
             if self.hub.is_simulator_enabled() {
@@ -286,6 +327,12 @@ impl BtleplugBackend {
             if let Some((ref p, _)) = trainer {
                 if !p.is_connected().await.unwrap_or(false) {
                     trainer = None;
+                    self.hub.update_live_reading(|live| {
+                        live.reading.power_w = 0.0;
+                        live.reading.cadence_rpm = 0.0;
+                        live.reading.trainer_speed_kmh = 0.0;
+                        live.last_trainer_at = None;
+                    });
                     self.hub.update_state(|s| {
                         s.trainer_connected = false;
                         s.trainer_name = None;
@@ -296,6 +343,10 @@ impl BtleplugBackend {
             if let Some(ref p) = hr_strap {
                 if !p.is_connected().await.unwrap_or(false) {
                     hr_strap = None;
+                    self.hub.update_live_reading(|live| {
+                        live.reading.heart_rate_bpm = None;
+                        live.last_hr_at = None;
+                    });
                     self.hub.update_state(|s| {
                         s.hr_connected = false;
                         s.hr_name = None;
@@ -316,12 +367,19 @@ impl BtleplugBackend {
             }
 
             tokio::select! {
-                changed = grade_rx.changed() => {
+                changed = trainer_cmd_rx.changed() => {
                     if changed.is_ok() {
-                        let maybe_grade = *grade_rx.borrow();
-                        if let Some(grade_pct) = maybe_grade {
+                        let maybe_cmd = *trainer_cmd_rx.borrow();
+                        if let Some(cmd) = maybe_cmd {
                             if let Some((ref p, Some(ref ctrl))) = trainer {
-                                let payload = encode_indoor_bike_simulation(0.0, grade_pct, 0.004, 0.51);
+                                let payload = match cmd {
+                                    TrainerCommand::SimGrade(grade_pct) => {
+                                        encode_indoor_bike_simulation(0.0, grade_pct, 0.004, 0.51)
+                                    }
+                                    TrainerCommand::ErgWatts(watts) => {
+                                        encode_set_target_power(watts.min(2000) as i16)
+                                    }
+                                };
                                 let _ = p.write(ctrl, &payload, WriteType::WithResponse).await;
                             }
                         }
@@ -432,6 +490,7 @@ impl BtleplugBackend {
         let control_point = chars.iter().find(|c| c.uuid == FTMS_CONTROL_POINT).cloned();
 
         if let Some(ref ctrl) = control_point {
+            let _ = peripheral.subscribe(ctrl).await;
             let req = encode_request_control();
             if peripheral
                 .write(ctrl, &req, WriteType::WithResponse)
@@ -442,6 +501,7 @@ impl BtleplugBackend {
                     .write(ctrl, &req, WriteType::WithoutResponse)
                     .await;
             }
+            tokio::time::sleep(Duration::from_millis(120)).await;
             let start = encode_start_resume();
             let _ = peripheral
                 .write(ctrl, &start, WriteType::WithResponse)
@@ -461,20 +521,23 @@ impl BtleplugBackend {
                         if notif.uuid == INDOOR_BIKE_DATA {
                             if let Ok(sample) = parse_indoor_bike_data(&notif.value) {
                                 let hr_connected = hub.state().hr_connected;
-                                hub.update_reading(|r| {
+                                let now = Instant::now();
+                                hub.update_live_reading(|live| {
+                                    live.last_trainer_at = Some(now);
                                     if let Some(p) = sample.instantaneous_power_w {
-                                        r.power_w = f64::from(p.max(0));
+                                        live.reading.power_w = f64::from(p.max(0));
                                     }
                                     if let Some(c) = sample.instantaneous_cadence_rpm {
-                                        r.cadence_rpm = c.max(0.0);
+                                        live.reading.cadence_rpm = c.max(0.0);
                                     }
                                     if let Some(s) = sample.instantaneous_speed_kmh {
-                                        r.trainer_speed_kmh = s.max(0.0);
+                                        live.reading.trainer_speed_kmh = s.max(0.0);
                                     }
                                     if !hr_connected {
                                         if let Some(hr) = sample.heart_rate_bpm {
                                             if hr > 0 {
-                                                r.heart_rate_bpm = Some(u16::from(hr));
+                                                live.reading.heart_rate_bpm = Some(u16::from(hr));
+                                                live.last_hr_at = Some(now);
                                             }
                                         }
                                     }
@@ -529,8 +592,10 @@ impl BtleplugBackend {
                 while let Some(notif) = stream.next().await {
                     if notif.uuid == HEART_RATE_MEASUREMENT {
                         if let Ok(bpm) = parse_heart_rate_measurement(&notif.value) {
-                            hub.update_reading(|r| {
-                                r.heart_rate_bpm = Some(bpm);
+                            let now = Instant::now();
+                            hub.update_live_reading(|live| {
+                                live.reading.heart_rate_bpm = Some(bpm);
+                                live.last_hr_at = Some(now);
                             });
                         }
                     }
@@ -573,5 +638,50 @@ mod tests {
         hub.set_use_simulator(false);
         assert!(!hub.state().simulator_active);
         assert!(!hub.state().trainer_connected);
+    }
+
+    #[test]
+    fn stale_ble_readings_zero_out_and_trainer_commands_dispatch() {
+        let hub = SensorHub::new(false);
+        let fresh = Instant::now();
+        hub.update_live_reading(|live| {
+            live.reading = SensorReading {
+                power_w: 220.0,
+                cadence_rpm: 88.0,
+                heart_rate_bpm: Some(150),
+                trainer_speed_kmh: 32.0,
+            };
+            live.last_trainer_at = Some(fresh);
+            live.last_hr_at = Some(fresh);
+        });
+
+        let current = hub.reading();
+        assert_eq!(current.power_w, 220.0);
+        assert_eq!(current.heart_rate_bpm, Some(150));
+
+        if let Some(stale_trainer) = fresh.checked_sub(Duration::from_secs(5)) {
+            hub.update_live_reading(|live| {
+                live.last_trainer_at = Some(stale_trainer);
+            });
+            let after_trainer_stale = hub.reading();
+            assert_eq!(after_trainer_stale.power_w, 0.0);
+            assert_eq!(after_trainer_stale.cadence_rpm, 0.0);
+            assert_eq!(after_trainer_stale.trainer_speed_kmh, 0.0);
+            assert_eq!(after_trainer_stale.heart_rate_bpm, Some(150));
+        }
+
+        if let Some(stale_hr) = fresh.checked_sub(Duration::from_secs(10)) {
+            hub.update_live_reading(|live| {
+                live.last_hr_at = Some(stale_hr);
+            });
+            let after_hr_stale = hub.reading();
+            assert_eq!(after_hr_stale.heart_rate_bpm, None);
+        }
+
+        let rx = hub.inner.trainer_cmd_tx.subscribe();
+        hub.send_simulation_grade(5.5);
+        assert_eq!(*rx.borrow(), Some(TrainerCommand::SimGrade(5.5)));
+        hub.send_target_power(245);
+        assert_eq!(*rx.borrow(), Some(TrainerCommand::ErgWatts(245)));
     }
 }
