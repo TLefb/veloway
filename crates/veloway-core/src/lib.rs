@@ -80,7 +80,10 @@ pub use types::{
     RideTelemetry, RouteDetail, RoutePoint, RouteSummary, SensorState, SimulatorInput,
     StreetViewProvider, UserProfile, VisualMode, WorkoutBlock, WorkoutPreset,
 };
-pub use workout::{builtin_workouts, find_workout, WorkoutRunner};
+pub use workout::{
+    all_workouts, builtin_workouts, find_workout, find_workout_with_storage, parse_zwo_workout,
+    WorkoutRunner,
+};
 pub use zip_stream::{
     find_zip_stream_spec, install_remote_zip_stream_route, load_zip_stream_config,
     open_zip_range_stream, parse_zip_range_header, save_zip_stream_config,

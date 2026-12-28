@@ -65,6 +65,7 @@ export function RideScreen({
 }: RideScreenProps) {
   const [controlsVisible, setControlsVisible] = useState(true);
   const [confirmFinishOpen, setConfirmFinishOpen] = useState(false);
+  const [zoomed3km, setZoomed3km] = useState(false);
   const hideTimerRef = useRef<number | null>(null);
   const prevWorkoutBlockRef = useRef<number | null>(null);
   const confirmTitleId = useId();
@@ -109,9 +110,14 @@ export function RideScreen({
     };
   }, [revealControls]);
 
+  const activeWorkout = telemetry.workout;
+
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (confirmFinishOpen) {
+        return;
+      }
+      if (event.ctrlKey || event.metaKey || event.altKey) {
         return;
       }
       const target = event.target as HTMLElement | null;
@@ -119,7 +125,8 @@ export function RideScreen({
         target &&
         (target.tagName === "INPUT" ||
           target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT")
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
       ) {
         return;
       }
@@ -140,12 +147,54 @@ export function RideScreen({
         } else {
           setConfirmFinishOpen(true);
         }
+      } else if (
+        event.key === "+" ||
+        event.key === "=" ||
+        event.key === "ArrowUp"
+      ) {
+        event.preventDefault();
+        revealControls();
+        if (activeWorkout) {
+          onSetWorkoutBias(Math.min(120, activeWorkout.biasPct + 5));
+        } else {
+          onChangeSlopeIntensity(Math.min(100, slopeIntensityPct + 5));
+        }
+      } else if (event.key === "-" || event.key === "ArrowDown") {
+        event.preventDefault();
+        revealControls();
+        if (activeWorkout) {
+          onSetWorkoutBias(Math.max(80, activeWorkout.biasPct - 5));
+        } else {
+          onChangeSlopeIntensity(Math.max(25, slopeIntensityPct - 5));
+        }
+      } else if (event.key === "z" || event.key === "Z") {
+        event.preventDefault();
+        setZoomed3km((prev) => !prev);
+      } else if (event.key === "f" || event.key === "F") {
+        event.preventDefault();
+        if (document.fullscreenElement) {
+          void document.exitFullscreen().catch(() => undefined);
+        } else if (
+          typeof document.documentElement.requestFullscreen === "function"
+        ) {
+          void document.documentElement.requestFullscreen().catch(() => undefined);
+        }
       }
     };
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [confirmFinishOpen, isPaused, onPause, onResume, revealControls]);
+  }, [
+    activeWorkout,
+    confirmFinishOpen,
+    isPaused,
+    onChangeSlopeIntensity,
+    onPause,
+    onResume,
+    onSetWorkoutBias,
+    revealControls,
+    slopeIntensityPct,
+  ]);
 
   const slopeColor = getSlopeColor(telemetry.gradePct);
   const hrZoneColor = getHrZoneColor(telemetry.hrZone);
@@ -155,7 +204,6 @@ export function RideScreen({
     Math.abs(telemetry.upcomingGradePct - telemetry.gradePct) >= 1.5 ||
     telemetry.upcomingGradePct >= 4.0;
   const upcomingSlopeColor = getSlopeColor(telemetry.upcomingGradePct);
-  const activeWorkout = telemetry.workout;
   const workoutTargetW = activeWorkout
     ? Math.round(activeWorkout.targetWatts)
     : 0;
@@ -432,6 +480,13 @@ export function RideScreen({
                         {pct} %
                       </button>
                     ))}
+                    {!(SLOPE_OPTIONS as readonly number[]).includes(
+                      slopeIntensityPct
+                    ) && (
+                      <span className="slope-toggle-btn slope-toggle-btn--active tabular">
+                        {slopeIntensityPct} %
+                      </span>
+                    )}
                   </div>
                 )}
 
@@ -607,6 +662,23 @@ export function RideScreen({
                 <span>Terminer la sortie</span>
               </button>
             </div>
+            <p className="pause-shortcuts" aria-label="Raccourcis clavier">
+              <span className="pause-shortcut-item">
+                <kbd>Espace</kbd> Pause
+              </span>
+              <span className="pause-shortcut-item">
+                <kbd>↑</kbd>/<kbd>↓</kbd> Intensité
+              </span>
+              <span className="pause-shortcut-item">
+                <kbd>Z</kbd> Zoom 3 km
+              </span>
+              <span className="pause-shortcut-item">
+                <kbd>F</kbd> Plein écran
+              </span>
+              <span className="pause-shortcut-item">
+                <kbd>Échap</kbd> Terminer
+              </span>
+            </p>
           </div>
         </div>
       )}
@@ -634,6 +706,8 @@ export function RideScreen({
           currentDistanceM={telemetry.distanceM}
           ghostDistanceM={telemetry.ghostDistanceM}
           ghostDeltaSec={telemetry.ghostDeltaSec}
+          zoomed3km={zoomed3km}
+          onToggleZoom={() => setZoomed3km((prev) => !prev)}
         />
       </div>
 

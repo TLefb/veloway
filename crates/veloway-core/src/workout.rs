@@ -1,9 +1,19 @@
+use std::collections::HashSet;
+
+use quick_xml::events::{BytesStart, Event};
+use quick_xml::Reader;
+
+use crate::storage::Storage;
 use crate::types::{ActiveWorkoutState, WorkoutBlock, WorkoutPreset};
+use crate::{Result, VelowayError};
 
 const MIN_TARGET_WATTS: f64 = 50.0;
 const MAX_TARGET_WATTS: f64 = 800.0;
 const MIN_BIAS_PCT: f64 = 80.0;
 const MAX_BIAS_PCT: f64 = 120.0;
+const MIN_ZWO_FTP_PCT: f64 = 40.0;
+const MAX_ZWO_FTP_PCT: f64 = 150.0;
+const MAX_ZWO_INTERVAL_REPEATS: usize = 40;
 
 fn block(
     label: &str,
@@ -127,6 +137,266 @@ pub fn builtin_workouts() -> Vec<WorkoutPreset> {
 
 pub fn find_workout(id: &str) -> Option<WorkoutPreset> {
     builtin_workouts().into_iter().find(|w| w.id == id)
+}
+
+pub fn all_workouts(storage: &Storage) -> Vec<WorkoutPreset> {
+    let mut combined = Vec::new();
+    let mut seen = HashSet::new();
+    for workout in storage
+        .load_custom_workouts()
+        .into_iter()
+        .chain(builtin_workouts())
+    {
+        if seen.insert(workout.id.clone()) {
+            combined.push(workout);
+        }
+    }
+    combined
+}
+
+pub fn find_workout_with_storage(storage: &Storage, id: &str) -> Option<WorkoutPreset> {
+    all_workouts(storage).into_iter().find(|w| w.id == id)
+}
+
+#[derive(Clone, Copy)]
+enum ZwoMetaField {
+    Name,
+    Description,
+    Category,
+}
+
+fn extract_zwo_attrs(e: &BytesStart<'_>) -> Vec<(String, String)> {
+    let mut attrs = Vec::new();
+    for attr in e.attributes().flatten() {
+        let key_raw = attr.key.local_name();
+        let Ok(key_str) = std::str::from_utf8(key_raw.as_ref()) else {
+            continue;
+        };
+        if let Ok(val) = attr.unescape_value() {
+            attrs.push((key_str.to_ascii_lowercase(), val.trim().to_string()));
+        }
+    }
+    attrs
+}
+
+fn zwo_attr_f64(attrs: &[(String, String)], key: &str) -> Option<f64> {
+    attrs
+        .iter()
+        .find(|(k, _)| k == key)
+        .and_then(|(_, v)| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+}
+
+fn zwo_attr_duration_sec(attrs: &[(String, String)], key: &str) -> Option<u32> {
+    zwo_attr_f64(attrs, key)
+        .filter(|&v| v >= 1.0)
+        .map(|v| v.round().clamp(1.0, 86_400.0) as u32)
+}
+
+fn zwo_attr_cadence_rpm(attrs: &[(String, String)], key: &str) -> Option<u16> {
+    zwo_attr_f64(attrs, key)
+        .filter(|&v| v > 0.0)
+        .map(|v| v.round().clamp(30.0, 160.0) as u16)
+}
+
+fn zwo_ftp_pct(power_fraction: f64) -> u16 {
+    (power_fraction * 100.0)
+        .round()
+        .clamp(MIN_ZWO_FTP_PCT, MAX_ZWO_FTP_PCT) as u16
+}
+
+fn push_zwo_ramp_blocks(
+    blocks: &mut Vec<WorkoutBlock>,
+    label_prefix: &str,
+    duration_sec: u32,
+    power_low: f64,
+    power_high: f64,
+    cadence: Option<u16>,
+) {
+    if duration_sec < 3 {
+        let mid_pct = zwo_ftp_pct((power_low + power_high) * 0.5);
+        blocks.push(block(label_prefix, duration_sec, mid_pct, cadence));
+        return;
+    }
+    let base = duration_sec / 3;
+    let rem = (duration_sec % 3) as usize;
+    for (idx, step_num) in [1u8, 2, 3].into_iter().enumerate() {
+        let dur = base + u32::from(idx < rem);
+        let t = (idx as f64) / 2.0;
+        let power = power_low + (power_high - power_low) * t;
+        blocks.push(block(
+            &format!("{label_prefix} {step_num}/3"),
+            dur,
+            zwo_ftp_pct(power),
+            cadence,
+        ));
+    }
+}
+
+fn push_zwo_workout_element(tag: &[u8], e: &BytesStart<'_>, blocks: &mut Vec<WorkoutBlock>) {
+    let attrs = extract_zwo_attrs(e);
+    if tag.eq_ignore_ascii_case(b"warmup") {
+        if let Some(dur) = zwo_attr_duration_sec(&attrs, "duration") {
+            let p_low = zwo_attr_f64(&attrs, "powerlow").unwrap_or(0.50);
+            let p_high = zwo_attr_f64(&attrs, "powerhigh").unwrap_or(0.75);
+            let cadence = zwo_attr_cadence_rpm(&attrs, "cadence");
+            push_zwo_ramp_blocks(blocks, "Échauffement", dur, p_low, p_high, cadence);
+        }
+    } else if tag.eq_ignore_ascii_case(b"cooldown") {
+        if let Some(dur) = zwo_attr_duration_sec(&attrs, "duration") {
+            let p_low = zwo_attr_f64(&attrs, "powerlow").unwrap_or(0.70);
+            let p_high = zwo_attr_f64(&attrs, "powerhigh").unwrap_or(0.45);
+            let cadence = zwo_attr_cadence_rpm(&attrs, "cadence");
+            push_zwo_ramp_blocks(blocks, "Retour au calme", dur, p_low, p_high, cadence);
+        }
+    } else if tag.eq_ignore_ascii_case(b"ramp") {
+        if let Some(dur) = zwo_attr_duration_sec(&attrs, "duration") {
+            let p_low = zwo_attr_f64(&attrs, "powerlow").unwrap_or(0.60);
+            let p_high = zwo_attr_f64(&attrs, "powerhigh").unwrap_or(0.95);
+            let cadence = zwo_attr_cadence_rpm(&attrs, "cadence");
+            push_zwo_ramp_blocks(blocks, "Rampe", dur, p_low, p_high, cadence);
+        }
+    } else if tag.eq_ignore_ascii_case(b"steadystate") {
+        if let Some(dur) = zwo_attr_duration_sec(&attrs, "duration") {
+            let power = zwo_attr_f64(&attrs, "power")
+                .or_else(|| zwo_attr_f64(&attrs, "powerlow"))
+                .unwrap_or(0.70);
+            let pct = zwo_ftp_pct(power);
+            let cadence = zwo_attr_cadence_rpm(&attrs, "cadence");
+            blocks.push(block(&format!("Palier {pct}% FTP"), dur, pct, cadence));
+        }
+    } else if tag.eq_ignore_ascii_case(b"intervalst") {
+        let repeat = zwo_attr_f64(&attrs, "repeat")
+            .filter(|&v| v >= 1.0)
+            .map(|v| (v.round() as usize).min(MAX_ZWO_INTERVAL_REPEATS))
+            .unwrap_or(0);
+        let on_dur = zwo_attr_duration_sec(&attrs, "onduration");
+        let off_dur = zwo_attr_duration_sec(&attrs, "offduration");
+        let on_pct = zwo_ftp_pct(zwo_attr_f64(&attrs, "onpower").unwrap_or(1.0));
+        let off_pct = zwo_ftp_pct(zwo_attr_f64(&attrs, "offpower").unwrap_or(0.55));
+        let cadence_on = zwo_attr_cadence_rpm(&attrs, "cadence");
+        let cadence_off = zwo_attr_cadence_rpm(&attrs, "cadenceresting");
+        for idx in 1..=repeat {
+            if let Some(dur) = on_dur {
+                blocks.push(block(
+                    &format!("Intervalle #{idx}"),
+                    dur,
+                    on_pct,
+                    cadence_on,
+                ));
+            }
+            if let Some(dur) = off_dur {
+                blocks.push(block(
+                    &format!("Récupération #{idx}"),
+                    dur,
+                    off_pct,
+                    cadence_off,
+                ));
+            }
+        }
+    } else if tag.eq_ignore_ascii_case(b"freeride") {
+        if let Some(dur) = zwo_attr_duration_sec(&attrs, "duration") {
+            let cadence = zwo_attr_cadence_rpm(&attrs, "cadence");
+            blocks.push(block("Roue libre", dur, 65, cadence));
+        }
+    }
+}
+
+pub fn parse_zwo_workout(id: &str, xml: &str) -> Result<WorkoutPreset> {
+    let mut reader = Reader::from_str(xml);
+    let mut name = String::new();
+    let mut description = String::new();
+    let mut category = String::new();
+    let mut in_workout = false;
+    let mut active_meta: Option<ZwoMetaField> = None;
+    let mut blocks = Vec::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let name_q = e.local_name();
+                let tag = name_q.as_ref();
+                if tag.eq_ignore_ascii_case(b"workout") {
+                    in_workout = true;
+                } else if in_workout {
+                    push_zwo_workout_element(tag, &e, &mut blocks);
+                } else if tag.eq_ignore_ascii_case(b"name") {
+                    active_meta = Some(ZwoMetaField::Name);
+                } else if tag.eq_ignore_ascii_case(b"description") {
+                    active_meta = Some(ZwoMetaField::Description);
+                } else if tag.eq_ignore_ascii_case(b"category") {
+                    active_meta = Some(ZwoMetaField::Category);
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                if in_workout {
+                    let name_q = e.local_name();
+                    push_zwo_workout_element(name_q.as_ref(), &e, &mut blocks);
+                }
+            }
+            Ok(Event::Text(e)) => {
+                if let Some(field) = active_meta {
+                    if let Ok(text) = e.unescape() {
+                        match field {
+                            ZwoMetaField::Name => name.push_str(&text),
+                            ZwoMetaField::Description => description.push_str(&text),
+                            ZwoMetaField::Category => category.push_str(&text),
+                        }
+                    }
+                }
+            }
+            Ok(Event::CData(e)) => {
+                if let Some(field) = active_meta {
+                    if let Ok(text) = std::str::from_utf8(e.as_ref()) {
+                        match field {
+                            ZwoMetaField::Name => name.push_str(text),
+                            ZwoMetaField::Description => description.push_str(text),
+                            ZwoMetaField::Category => category.push_str(text),
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let name_q = e.local_name();
+                let tag = name_q.as_ref();
+                if tag.eq_ignore_ascii_case(b"workout") {
+                    in_workout = false;
+                } else if tag.eq_ignore_ascii_case(b"name")
+                    || tag.eq_ignore_ascii_case(b"description")
+                    || tag.eq_ignore_ascii_case(b"category")
+                {
+                    active_meta = None;
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(err) => return Err(VelowayError::Xml(err.to_string())),
+            _ => {}
+        }
+    }
+
+    if blocks.is_empty() {
+        return Err(VelowayError::InvalidRoute(
+            "Le fichier .zwo ne contient aucun bloc d'entraînement valide".to_string(),
+        ));
+    }
+
+    let final_name = match name.trim() {
+        "" => match id.trim() {
+            "" => "Entraînement ZWO",
+            fallback => fallback,
+        },
+        val => val,
+    };
+    let final_desc = match description.trim() {
+        "" => "Séance structurée importée depuis un fichier Zwift (.zwo).",
+        val => val,
+    };
+    let final_cat = match category.trim() {
+        "" => "Personnalisé",
+        val => val,
+    };
+
+    Ok(preset(id, final_name, final_desc, final_cat, blocks))
 }
 
 #[derive(Debug, Clone)]
@@ -329,5 +599,74 @@ mod tests {
         let snap_done = runner.snapshot(200);
         assert!(snap_done.completed);
         assert_eq!(snap_done.block_remaining_sec, 0.0);
+    }
+
+    #[test]
+    fn parse_zwo_workout_handles_all_block_types_and_clamping() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<workout_file>
+  <name>Seuil Progressif ZWO</name>
+  <description>Séance mixte importée.</description>
+  <category>Seuil</category>
+  <workout>
+    <Warmup Duration="300" PowerLow="0.45" PowerHigh="0.75" Cadence="85"/>
+    <SteadyState Duration="240" Power="0.90" Cadence="88">
+      <textevent timeoffset="10" message="En rythme"/>
+    </SteadyState>
+    <IntervalsT Repeat="2" OnDuration="60" OffDuration="30" OnPower="1.80" OffPower="0.20" Cadence="95" CadenceResting="75"/>
+    <Ramp Duration="180" PowerLow="0.70" PowerHigh="1.00"/>
+    <FreeRide Duration="120"/>
+    <Cooldown Duration="300" PowerLow="0.70" PowerHigh="0.40"/>
+  </workout>
+</workout_file>"#;
+
+        let parsed = parse_zwo_workout("zwo-seuil", xml).expect("parse zwo");
+        assert_eq!(parsed.id, "zwo-seuil");
+        assert_eq!(parsed.name, "Seuil Progressif ZWO");
+        assert_eq!(parsed.description, "Séance mixte importée.");
+        assert_eq!(parsed.category, "Seuil");
+        assert_eq!(parsed.blocks.len(), 3 + 1 + 4 + 3 + 1 + 3);
+        assert_eq!(parsed.total_duration_sec, 300 + 240 + 180 + 180 + 120 + 300);
+
+        assert_eq!(parsed.blocks[0].target_ftp_pct, 45);
+        assert_eq!(parsed.blocks[1].target_ftp_pct, 60);
+        assert_eq!(parsed.blocks[2].target_ftp_pct, 75);
+        assert_eq!(parsed.blocks[0].cadence_hint_rpm, Some(85));
+
+        assert_eq!(parsed.blocks[3].target_ftp_pct, 90);
+        assert_eq!(parsed.blocks[3].cadence_hint_rpm, Some(88));
+
+        assert_eq!(parsed.blocks[4].target_ftp_pct, 150);
+        assert_eq!(parsed.blocks[4].cadence_hint_rpm, Some(95));
+        assert_eq!(parsed.blocks[5].target_ftp_pct, 40);
+        assert_eq!(parsed.blocks[5].cadence_hint_rpm, Some(75));
+
+        assert_eq!(parsed.blocks[8].target_ftp_pct, 70);
+        assert_eq!(parsed.blocks[9].target_ftp_pct, 85);
+        assert_eq!(parsed.blocks[10].target_ftp_pct, 100);
+
+        assert_eq!(parsed.blocks[11].label, "Roue libre");
+        assert_eq!(parsed.blocks[11].target_ftp_pct, 65);
+
+        assert_eq!(parsed.blocks[12].target_ftp_pct, 70);
+        assert_eq!(parsed.blocks[13].target_ftp_pct, 55);
+        assert_eq!(parsed.blocks[14].target_ftp_pct, 40);
+    }
+
+    #[test]
+    fn parse_zwo_workout_defaults_category_and_rejects_empty_workout() {
+        let minimal = r#"<workout_file><workout><SteadyState Duration="60" Power="0.80"/></workout></workout_file>"#;
+        let parsed = parse_zwo_workout("zwo-minimal", minimal).expect("minimal zwo");
+        assert_eq!(parsed.name, "zwo-minimal");
+        assert_eq!(parsed.category, "Personnalisé");
+        assert_eq!(parsed.total_duration_sec, 60);
+
+        let capped = r#"<workout_file><workout><IntervalsT Repeat="99" OnDuration="10" OffDuration="10" OnPower="1.1" OffPower="0.5"/></workout></workout_file>"#;
+        let capped_parsed = parse_zwo_workout("zwo-cap", capped).expect("capped zwo");
+        assert_eq!(capped_parsed.blocks.len(), 80);
+
+        let empty = r#"<workout_file><name>Vide</name><workout></workout></workout_file>"#;
+        let err = parse_zwo_workout("zwo-empty", empty).expect_err("empty must fail");
+        assert!(matches!(err, VelowayError::InvalidRoute(_)));
     }
 }

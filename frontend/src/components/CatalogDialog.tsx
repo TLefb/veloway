@@ -4,27 +4,44 @@ import {
   useMemo,
   useRef,
   useState,
+  type ChangeEvent,
+  type DragEvent,
   type KeyboardEvent,
 } from "react";
 import { velowayApi } from "../api/client";
 import { useModalDialog } from "../hooks/useModalDialog";
-import type { CatalogEntry, DownloadProgress, RouteSummary } from "../types";
+import type {
+  CatalogEntry,
+  DownloadProgress,
+  RouteSummary,
+  WorkoutPreset,
+} from "../types";
 import {
   formatDifficultyLabel,
   formatDistanceKm,
   formatElevation,
+  formatMinutesEstimate,
   formatRouteLocation,
 } from "../utils/format";
-import { CheckIcon, CloseIcon, CopyIcon, SearchIcon } from "./Icons";
+import {
+  CheckIcon,
+  CloseIcon,
+  CopyIcon,
+  SearchIcon,
+  UploadIcon,
+} from "./Icons";
 
 interface CatalogDialogProps {
   open: boolean;
   downloads: Record<string, DownloadProgress>;
   onClose: () => void;
   onRouteAdded: (route: RouteSummary) => void;
+  onWorkoutImported?: (workout: WorkoutPreset) => void;
 }
 
-type CatalogTab = "catalog" | "add-video";
+type CatalogTab = "catalog" | "add-video" | "workouts";
+
+const CATALOG_TABS: CatalogTab[] = ["catalog", "add-video", "workouts"];
 
 type CatalogFilter =
   | "tous"
@@ -33,12 +50,33 @@ type CatalogFilter =
   | "montagne"
   | "local";
 
+type MassifFilter =
+  | "all"
+  | "alpes"
+  | "pyrenees"
+  | "provence"
+  | "vercors"
+  | "alsace-jura"
+  | "corse-azur"
+  | "autres";
+
 const CATALOG_FILTERS: { id: CatalogFilter; label: string }[] = [
   { id: "tous", label: "Tous" },
   { id: "france", label: "France" },
   { id: "streaming", label: "Streaming HD" },
   { id: "montagne", label: "Montagne" },
   { id: "local", label: "Téléchargement local" },
+];
+
+const MASSIF_FILTERS: { id: MassifFilter; label: string }[] = [
+  { id: "all", label: "Tous massifs" },
+  { id: "alpes", label: "Alpes" },
+  { id: "pyrenees", label: "Pyrénées" },
+  { id: "provence", label: "Provence & Verdon" },
+  { id: "vercors", label: "Vercors & Drôme" },
+  { id: "alsace-jura", label: "Alsace & Jura" },
+  { id: "corse-azur", label: "Corse & Côte d'Azur" },
+  { id: "autres", label: "Autres" },
 ];
 
 interface GuideSnippet {
@@ -114,6 +152,59 @@ function isFranceEntry(entry: CatalogEntry): boolean {
   return country === "france" || country === "fr";
 }
 
+function classifyFranceMassif(
+  entry: CatalogEntry
+): Exclude<MassifFilter, "all"> {
+  const text = normalizeSearchText(`${entry.region} ${entry.name}`);
+  if (/\b(corse|cote d'azur|nice|menton)\b/.test(text)) {
+    return "corse-azur";
+  }
+  const withoutAhp = text.replace(/alpes-de-haute-provence/g, "");
+  if (
+    /\b(vaucluse|verdon|var|luberon|ventoux|nesque|sainte-croix)\b/.test(
+      text
+    ) ||
+    /\bprovence\b/.test(withoutAhp)
+  ) {
+    return "provence";
+  }
+  if (
+    /\b(vercors|drome|menglonnais|valdrome|pennes|rousset|menee|grimone|barnave|roanne)\b/.test(
+      text
+    )
+  ) {
+    return "vercors";
+  }
+  if (
+    /\b(pyrenees|haute-garonne|ariege|pays basque|ossau|bearn|aure|louron|comminges|neouvielle)\b/.test(
+      text
+    )
+  ) {
+    return "pyrenees";
+  }
+  if (/\b(alsace|haut-rhin|bas-rhin|jura|ain|bugey|colombier)\b/.test(text)) {
+    return "alsace-jura";
+  }
+  if (
+    /\b(isere|savoie|haute-savoie|hautes-alpes|alpes-de-haute-provence|alpes-maritimes|ubaye|oisans|maurienne|tarentaise|beaufortain|queyras|ecrins|aravis|mercantour|brianconnais)\b/.test(
+      text
+    )
+  ) {
+    return "alpes";
+  }
+  return "autres";
+}
+
+function matchesMassifFilter(
+  entry: CatalogEntry,
+  massif: MassifFilter
+): boolean {
+  if (massif === "all") {
+    return true;
+  }
+  return isFranceEntry(entry) && classifyFranceMassif(entry) === massif;
+}
+
 function matchesCatalogFilter(
   entry: CatalogEntry,
   filter: CatalogFilter
@@ -167,26 +258,36 @@ export function CatalogDialog({
   downloads,
   onClose,
   onRouteAdded,
+  onWorkoutImported,
 }: CatalogDialogProps) {
   const { dialogRef, dialogProps } = useModalDialog({ open, onClose });
   const titleId = useId();
   const catalogTabId = useId();
   const addVideoTabId = useId();
+  const workoutsTabId = useId();
   const searchInputId = useId();
+  const zwoInputId = useId();
 
   const catalogTabRef = useRef<HTMLButtonElement | null>(null);
   const addVideoTabRef = useRef<HTMLButtonElement | null>(null);
+  const workoutsTabRef = useRef<HTMLButtonElement | null>(null);
+  const zwoInputRef = useRef<HTMLInputElement | null>(null);
   const copyTimersRef = useRef<Record<string, number>>({});
   const lastAnnouncementRef = useRef<string>("");
 
   const [activeTab, setActiveTab] = useState<CatalogTab>("catalog");
   const [catalogFilter, setCatalogFilter] = useState<CatalogFilter>("tous");
+  const [massifFilter, setMassifFilter] = useState<MassifFilter>("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [entries, setEntries] = useState<CatalogEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [installingIds, setInstallingIds] = useState<Record<string, boolean>>({});
   const [copyStates, setCopyStates] = useState<Record<string, CopyState>>({});
+  const [zwoImporting, setZwoImporting] = useState(false);
+  const [zwoDragging, setZwoDragging] = useState(false);
+  const [zwoError, setZwoError] = useState<string | null>(null);
+  const [zwoImported, setZwoImported] = useState<WorkoutPreset | null>(null);
 
   useEffect(() => {
     const timers = copyTimersRef.current;
@@ -203,7 +304,11 @@ export function CatalogDialog({
     setLoading(true);
     setErrorMsg(null);
     setCatalogFilter("tous");
+    setMassifFilter("all");
     setSearchQuery("");
+    setZwoError(null);
+    setZwoImported(null);
+    setZwoDragging(false);
 
     velowayApi
       .fetchCatalog()
@@ -237,14 +342,41 @@ export function CatalogDialog({
     return normalized ? normalized.split(/\s+/).filter(Boolean) : [];
   }, [searchQuery]);
 
+  const filterMatchedEntries = useMemo(
+    () => entries.filter((entry) => matchesCatalogFilter(entry, catalogFilter)),
+    [entries, catalogFilter]
+  );
+
+  const showMassifRow = useMemo(
+    () =>
+      (catalogFilter === "france" ||
+        catalogFilter === "tous" ||
+        catalogFilter === "streaming" ||
+        catalogFilter === "montagne") &&
+      filterMatchedEntries.some(isFranceEntry),
+    [catalogFilter, filterMatchedEntries]
+  );
+
+  const massifOptions = useMemo(() => {
+    return MASSIF_FILTERS.map((item) => {
+      const count =
+        item.id === "all"
+          ? filterMatchedEntries.length
+          : filterMatchedEntries.filter((entry) =>
+              matchesMassifFilter(entry, item.id)
+            ).length;
+      return { ...item, count };
+    }).filter((item) => item.id === "all" || item.count > 0);
+  }, [filterMatchedEntries]);
+
   const filteredEntries = useMemo(
     () =>
-      entries.filter(
+      filterMatchedEntries.filter(
         (entry) =>
-          matchesCatalogFilter(entry, catalogFilter) &&
+          matchesMassifFilter(entry, massifFilter) &&
           matchesCatalogSearch(entry, searchTokens)
       ),
-    [entries, catalogFilter, searchTokens]
+    [filterMatchedEntries, massifFilter, searchTokens]
   );
 
   const handleTabKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -255,20 +387,81 @@ export function CatalogDialog({
       event.key === "End"
     ) {
       event.preventDefault();
-      const next: CatalogTab =
-        event.key === "Home"
-          ? "catalog"
-          : event.key === "End"
-            ? "add-video"
-            : activeTab === "catalog"
-              ? "add-video"
-              : "catalog";
+      const currentIdx = CATALOG_TABS.indexOf(activeTab);
+      let nextIdx = currentIdx;
+      if (event.key === "Home") {
+        nextIdx = 0;
+      } else if (event.key === "End") {
+        nextIdx = CATALOG_TABS.length - 1;
+      } else if (event.key === "ArrowRight") {
+        nextIdx = (currentIdx + 1) % CATALOG_TABS.length;
+      } else {
+        nextIdx = (currentIdx - 1 + CATALOG_TABS.length) % CATALOG_TABS.length;
+      }
+      const next = CATALOG_TABS[nextIdx] ?? "catalog";
       setActiveTab(next);
       if (next === "catalog") {
         catalogTabRef.current?.focus();
-      } else {
+      } else if (next === "add-video") {
         addVideoTabRef.current?.focus();
+      } else {
+        workoutsTabRef.current?.focus();
       }
+    }
+  };
+
+  const handleImportZwoFile = async (file: File) => {
+    setZwoError(null);
+    setZwoImported(null);
+    setZwoImporting(true);
+    try {
+      const content = await file.text();
+      if (!content.trim()) {
+        throw new Error("Le fichier sélectionné est vide.");
+      }
+      const imported = await velowayApi.importZwoWorkout(file.name, content);
+      setZwoImported(imported);
+      onWorkoutImported?.(imported);
+    } catch (err: unknown) {
+      setZwoError(
+        err instanceof Error
+          ? err.message
+          : "Impossible d'importer cette séance .zwo."
+      );
+    } finally {
+      setZwoImporting(false);
+    }
+  };
+
+  const handleZwoFileChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (file) {
+      void handleImportZwoFile(file);
+    }
+  };
+
+  const handleZwoDragOver = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    if (!zwoImporting) {
+      setZwoDragging(true);
+    }
+  };
+
+  const handleZwoDragLeave = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    setZwoDragging(false);
+  };
+
+  const handleZwoDrop = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    setZwoDragging(false);
+    if (zwoImporting) {
+      return;
+    }
+    const file = event.dataTransfer.files?.[0];
+    if (file) {
+      void handleImportZwoFile(file);
     }
   };
 
@@ -406,6 +599,18 @@ export function CatalogDialog({
           >
             Ajouter une vidéo
           </button>
+          <button
+            ref={workoutsTabRef}
+            id={workoutsTabId}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "workouts"}
+            tabIndex={activeTab === "workouts" ? 0 : -1}
+            className="modal-tab"
+            onClick={() => setActiveTab("workouts")}
+          >
+            Séances (.zwo)
+          </button>
         </div>
 
         <div className="modal-body modal-body--scroll">
@@ -482,7 +687,10 @@ export function CatalogDialog({
                                 : ""
                             }`}
                             aria-pressed={catalogFilter === item.id}
-                            onClick={() => setCatalogFilter(item.id)}
+                            onClick={() => {
+                              setCatalogFilter(item.id);
+                              setMassifFilter("all");
+                            }}
                           >
                             <span>{item.label}</span>
                             <span className="filter-pill-count tabular">
@@ -492,6 +700,33 @@ export function CatalogDialog({
                         );
                       })}
                     </div>
+
+                    {showMassifRow && (
+                      <div
+                        className="catalog-massif-bar"
+                        role="group"
+                        aria-label="Filtrer par massif ou région"
+                      >
+                        {massifOptions.map((item) => (
+                          <button
+                            key={item.id}
+                            type="button"
+                            className={`filter-pill filter-pill--massif ${
+                              massifFilter === item.id
+                                ? "filter-pill--active"
+                                : ""
+                            }`}
+                            aria-pressed={massifFilter === item.id}
+                            onClick={() => setMassifFilter(item.id)}
+                          >
+                            <span>{item.label}</span>
+                            <span className="filter-pill-count tabular">
+                              ({item.count})
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
 
                   {filteredEntries.length === 0 ? (
@@ -502,10 +737,11 @@ export function CatalogDialog({
                         className="btn btn--secondary btn--compact"
                         onClick={() => {
                           setCatalogFilter("tous");
+                          setMassifFilter("all");
                           setSearchQuery("");
                         }}
                       >
-                        Afficher tous les parcours
+                        Réinitialiser
                       </button>
                     </div>
                   ) : (
@@ -666,6 +902,95 @@ export function CatalogDialog({
                   l'écran d'accueil de Veloway sans redémarrage.
                 </p>
               </div>
+            </div>
+          </div>
+
+          <div
+            role="tabpanel"
+            aria-labelledby={workoutsTabId}
+            hidden={activeTab !== "workouts"}
+          >
+            <div className="tabpanel-inner">
+              {zwoError && (
+                <div role="alert" className="inline-alert">
+                  {zwoError}
+                </div>
+              )}
+
+              <div
+                className={`zwo-dropzone ${
+                  zwoDragging ? "zwo-dropzone--dragging" : ""
+                }`}
+                onDragOver={handleZwoDragOver}
+                onDragLeave={handleZwoDragLeave}
+                onDrop={handleZwoDrop}
+              >
+                <input
+                  ref={zwoInputRef}
+                  id={zwoInputId}
+                  type="file"
+                  accept=".zwo,.xml"
+                  className="visually-hidden"
+                  disabled={zwoImporting}
+                  onChange={handleZwoFileChange}
+                />
+                <div className="zwo-dropzone-icon" aria-hidden="true">
+                  <UploadIcon size={26} />
+                </div>
+                <h2 className="zwo-dropzone-title">
+                  Importer une séance Zwift (.zwo)
+                </h2>
+                <p className="zwo-dropzone-desc">
+                  Glissez un fichier <code>.zwo</code> ici ou sélectionnez-le
+                  depuis votre ordinateur. La séance est aussitôt disponible en
+                  mode <strong>Séance guidée (ERG)</strong> au démarrage de
+                  n'importe quel parcours.
+                </p>
+                <button
+                  type="button"
+                  className="btn btn--primary"
+                  disabled={zwoImporting}
+                  onClick={() => zwoInputRef.current?.click()}
+                >
+                  <UploadIcon size={17} />
+                  <span>
+                    {zwoImporting
+                      ? "Importation en cours…"
+                      : "Choisir un fichier .zwo"}
+                  </span>
+                </button>
+              </div>
+
+              {zwoImported && (
+                <div role="status" className="zwo-success-card">
+                  <div className="zwo-success-header">
+                    <span className="installed-pill">
+                      <CheckIcon size={15} />
+                      Séance importée
+                    </span>
+                    <span className="zwo-success-meta tabular">
+                      {formatMinutesEstimate(zwoImported.totalDurationSec / 60)}{" "}
+                      · {zwoImported.blocks.length}{" "}
+                      {zwoImported.blocks.length > 1 ? "blocs" : "bloc"}
+                    </span>
+                  </div>
+                  <h3 className="zwo-success-name">{zwoImported.name}</h3>
+                  {zwoImported.description && (
+                    <p className="zwo-success-desc">
+                      {zwoImported.description}
+                    </p>
+                  )}
+                  <p className="guide-footnote">
+                    Retrouvez cette séance dans « Mode de sortie → Séance guidée
+                    » avant de lancer votre prochain parcours.
+                  </p>
+                </div>
+              )}
+
+              <p className="guide-footnote">
+                Compatible avec les séances standard Zwift, What's on Zwift,
+                Intervals.icu et celles générées par Antigravity.
+              </p>
             </div>
           </div>
         </div>

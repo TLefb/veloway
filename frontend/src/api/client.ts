@@ -183,6 +183,22 @@ export const velowayApi = {
     return httpJson<WorkoutPreset[]>("/api/workouts");
   },
 
+  importZwoWorkout(
+    filename: string,
+    zwoContent: string
+  ): Promise<WorkoutPreset> {
+    if (isTauriRuntime()) {
+      return invoke<WorkoutPreset>("import_zwo_workout", {
+        filename,
+        zwoContent,
+      });
+    }
+    return httpJson<WorkoutPreset>("/api/workouts/import-zwo", {
+      method: "POST",
+      body: JSON.stringify({ filename, zwoContent }),
+    });
+  },
+
   startRide(
     routeId: string,
     ghost: GhostConfig,

@@ -9,6 +9,7 @@ import {
   RoadIcon,
   SearchIcon,
   SettingsIcon,
+  ShuffleIcon,
   StarIcon,
   TrophyIcon,
 } from "../components/Icons";
@@ -80,6 +81,12 @@ function normalizeSearchText(value: string): string {
     .trim();
 }
 
+function getDayOfYear(date: Date): number {
+  const start = new Date(date.getFullYear(), 0, 0);
+  const diff = date.getTime() - start.getTime();
+  return Math.floor(diff / 86_400_000);
+}
+
 function compareRoutes(a: RouteSummary, b: RouteSummary): number {
   if (a.favorite !== b.favorite) {
     return a.favorite ? -1 : 1;
@@ -117,7 +124,32 @@ export function HomeScreen({
     [routes]
   );
 
-  const featuredRoute = sortedRoutes[0] ?? null;
+  const heroSelection = useMemo(() => {
+    const activeResume = sortedRoutes.find(
+      (route) => route.resumeDistanceM !== null && route.resumeDistanceM >= 300
+    );
+    if (activeResume) {
+      return { route: activeResume, kind: "resume" as const };
+    }
+    if (sortedRoutes.length === 0) {
+      return null;
+    }
+    const frenchRoutes = sortedRoutes.filter(isFrenchRoute);
+    const favoriteRoutes = sortedRoutes.filter((route) => route.favorite);
+    const pool =
+      frenchRoutes.length > 0
+        ? frenchRoutes
+        : favoriteRoutes.length > 0
+          ? favoriteRoutes
+          : sortedRoutes;
+    const stablePool = [...pool].sort((a, b) => a.id.localeCompare(b.id));
+    const idx = getDayOfYear(new Date()) % stablePool.length;
+    const picked = stablePool[idx] ?? sortedRoutes[0] ?? null;
+    return picked ? { route: picked, kind: "daily" as const } : null;
+  }, [sortedRoutes]);
+
+  const featuredRoute = heroSelection?.route ?? null;
+  const heroIsResume = heroSelection?.kind === "resume";
 
   const territoryCounts = useMemo(() => {
     const france = sortedRoutes.filter(isFrenchRoute).length;
@@ -195,6 +227,17 @@ export function HomeScreen({
 
   const hasActiveSubfilter =
     territory !== "all" || searchQuery.trim().length > 0 || filter !== "tous";
+
+  const handleRandomRoute = () => {
+    const pool = filteredRoutes.length > 0 ? filteredRoutes : sortedRoutes;
+    if (pool.length === 0) {
+      return;
+    }
+    const chosen = pool[Math.floor(Math.random() * pool.length)];
+    if (chosen) {
+      onSelectRoute(chosen);
+    }
+  };
 
   return (
     <div className="home-layout">
@@ -290,12 +333,16 @@ export function HomeScreen({
                 </div>
 
                 <div className="hero-tags">
-                  {featuredRoute.resumeDistanceM !== null &&
-                    featuredRoute.resumeDistanceM >= 300 && (
-                      <span className="tag-chip tag-chip--gold tabular">
-                        Reprendre km {formatDistanceKm(featuredRoute.resumeDistanceM, 1)}
-                      </span>
-                    )}
+                  {heroIsResume && featuredRoute.resumeDistanceM !== null ? (
+                    <span className="tag-chip tag-chip--gold tabular">
+                      Sortie en cours · km{" "}
+                      {formatDistanceKm(featuredRoute.resumeDistanceM, 1)}
+                    </span>
+                  ) : (
+                    <span className="tag-chip tag-chip--gold">
+                      Parcours du jour
+                    </span>
+                  )}
                   <span className="tag-chip tag-chip--dark">
                     {formatDifficultyLabel(featuredRoute.difficulty)}
                   </span>
@@ -342,7 +389,11 @@ export function HomeScreen({
                       onClick={() => onSelectRoute(featuredRoute)}
                     >
                       <PlayIcon size={18} />
-                      <span>Démarrer la sortie</span>
+                      <span>
+                        {heroIsResume
+                          ? "Reprendre la sortie"
+                          : "Démarrer la sortie"}
+                      </span>
                     </button>
 
                     {featuredRoute.bestTimeSec !== null && (
@@ -431,30 +482,43 @@ export function HomeScreen({
                 })}
               </div>
 
-              <div className="search-field search-field--home">
-                <SearchIcon size={17} className="search-field-icon" />
-                <label htmlFor={searchInputId} className="visually-hidden">
-                  Rechercher parmi vos parcours
-                </label>
-                <input
-                  id={searchInputId}
-                  type="search"
-                  className="search-field-input"
-                  value={searchQuery}
-                  onChange={(event) => setSearchQuery(event.target.value)}
-                  placeholder="Rechercher un col, une région…"
-                  autoComplete="off"
-                />
-                {searchQuery && (
-                  <button
-                    type="button"
-                    className="search-field-clear"
-                    onClick={() => setSearchQuery("")}
-                    aria-label="Effacer la recherche"
-                  >
-                    <CloseIcon size={15} />
-                  </button>
-                )}
+              <div className="home-subfilters-right">
+                <div className="search-field search-field--home">
+                  <SearchIcon size={17} className="search-field-icon" />
+                  <label htmlFor={searchInputId} className="visually-hidden">
+                    Rechercher parmi vos parcours
+                  </label>
+                  <input
+                    id={searchInputId}
+                    type="search"
+                    className="search-field-input"
+                    value={searchQuery}
+                    onChange={(event) => setSearchQuery(event.target.value)}
+                    placeholder="Rechercher un col, une région…"
+                    autoComplete="off"
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      className="search-field-clear"
+                      onClick={() => setSearchQuery("")}
+                      aria-label="Effacer la recherche"
+                    >
+                      <CloseIcon size={15} />
+                    </button>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  className="btn btn--secondary btn--discover"
+                  disabled={sortedRoutes.length === 0}
+                  onClick={handleRandomRoute}
+                  title="Découvrir un parcours au hasard"
+                >
+                  <ShuffleIcon size={16} />
+                  <span>Au hasard</span>
+                </button>
               </div>
             </div>
           )}
