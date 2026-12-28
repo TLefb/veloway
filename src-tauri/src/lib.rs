@@ -287,7 +287,7 @@ fn list_history(state: State<'_, AppState>) -> Result<Vec<RideRecord>, String> {
 }
 
 #[tauri::command]
-async fn fetch_catalog(state: State<'_, AppState>) -> Vec<CatalogEntry> {
+async fn fetch_catalog(state: State<'_, AppState>) -> Result<Vec<CatalogEntry>, String> {
     let library = state.current_library();
     let entries = fetch_remote_catalog(&library, None).await;
     {
@@ -297,7 +297,7 @@ async fn fetch_catalog(state: State<'_, AppState>) -> Vec<CatalogEntry> {
             .unwrap_or_else(|e| e.into_inner());
         *cache = entries.clone();
     }
-    entries
+    Ok(entries)
 }
 
 #[tauri::command]
