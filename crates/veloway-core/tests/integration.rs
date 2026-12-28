@@ -1,10 +1,14 @@
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use tempfile::tempdir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use veloway_core::{
     curated_catalog_entries, ensure_demo_routes, install_catalog_entry, parse_epm_or_rlv_xml,
-    parse_gpx, sample_at_distance, DownloadStatus, GhostConfig, RideEngine, RideState,
-    RouteLibrary, SensorHub, SensorReading, SimulatorInput, Storage, StreetViewProvider,
+    parse_gpx, sample_at_distance, CatalogEntry, Difficulty, DownloadStatus, GhostConfig,
+    RideEngine, RideState, RouteLibrary, SensorHub, SensorReading, SimulatorInput, Storage,
+    StreetViewProvider, VisualMode,
 };
 
 #[test]
@@ -112,29 +116,123 @@ fn epm_video_sync_and_stopped_playback_rate() {
 }
 
 #[tokio::test]
-async fn catalog_preset_install_emits_progress_and_writes_manifest() {
+async fn catalog_vangestel_zip_install_saves_video_and_thumbnail_and_emits_progress() {
+    let mut zip_buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut zip_buf);
+        let options = zip::write::SimpleFileOptions::default();
+        writer.start_file("ride.mp4", options).expect("start mp4");
+        writer.write_all(b"fake-h264-mp4-data").expect("write mp4");
+        writer.start_file("ride.epm", options).expect("start epm");
+        writer
+            .write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<ergoplanet framerate="25">
+  <positions>
+    <position distance="0" frame="0" />
+    <position distance="500" frame="1250" />
+    <position distance="1000" frame="2500" />
+  </positions>
+  <altitudes>
+    <altitude distance="0" altitude="400" />
+    <altitude distance="500" altitude="430" />
+    <altitude distance="1000" altitude="475" />
+  </altitudes>
+</ergoplanet>"#,
+            )
+            .expect("write epm");
+        writer.finish().expect("finish zip");
+    }
+    let zip_bytes = zip_buf.into_inner();
+    let thumb_bytes = b"\xff\xd8\xff\xe0fake-jpeg-thumb".to_vec();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server_task = tokio::spawn(async move {
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut req_buf = [0u8; 2048];
+            let n = stream.read(&mut req_buf).await.unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&req_buf[..n]);
+            let path = req_text
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let (content_type, body): (&str, Vec<u8>) = if path.ends_with(".zip") {
+                ("application/zip", zip_bytes.clone())
+            } else if path.ends_with("_tn.jpg") {
+                ("image/jpeg", thumb_bytes.clone())
+            } else {
+                (
+                    "text/html",
+                    format!(
+                        r#"<html><body>
+                          <img src="http://{addr}/img/col_de_rousset_tn.jpg" />
+                          <a href="http://{addr}/rlv/col_de_rousset.zip">Download</a>
+                        </body></html>"#
+                    )
+                    .into_bytes(),
+                )
+            };
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes()).await;
+            let _ = stream.write_all(&body).await;
+        }
+    });
+
+    let curated = curated_catalog_entries();
+    assert_eq!(curated.len(), 13);
+    assert!(curated.iter().all(|e| e.codec == "H.264 Streaming"));
+
+    let entry = CatalogEntry {
+        id: "vg-col-de-rousset".to_string(),
+        name: "Rousset - 4 - Col de Rousset, Die".to_string(),
+        region: "Drôme · Vercors".to_string(),
+        country: "France".to_string(),
+        distance_m: 49_100.0,
+        elevation_gain_m: 889.0,
+        difficulty: Difficulty::Montagne,
+        codec: "AV1".to_string(),
+        size_label: "3.80 GB".to_string(),
+        source_name: "Van Gestel RLV".to_string(),
+        page_url: format!("http://{addr}/indoor/videos/france/col-de-rousset/"),
+        download_url: None,
+        installed: false,
+    };
+
     let dir = tempdir().expect("tempdir");
     let library = RouteLibrary::new(dir.path().join("routes"));
-    let ventoux = curated_catalog_entries()
-        .into_iter()
-        .find(|e| e.id == "preset-mont-ventoux")
-        .expect("ventoux preset");
-
     let statuses: Arc<Mutex<Vec<DownloadStatus>>> = Arc::new(Mutex::new(Vec::new()));
     let captured = statuses.clone();
-    let manifest = install_catalog_entry(&ventoux, &library, move |progress| {
+
+    let manifest = install_catalog_entry(&entry, &library, move |progress| {
         captured
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(progress.status);
     })
     .await
-    .expect("install ventoux");
+    .expect("install vangestel zip");
 
-    assert_eq!(manifest.id, "mont-ventoux-bedoin");
-    assert!(manifest.elevation_gain_m > 1500.0);
-    assert!(library.manifest_path(&manifest.id).exists());
-    assert!(library.route_dir(&manifest.id).join("thumb.svg").exists());
+    server_task.abort();
+
+    assert_eq!(manifest.id, "vg-col-de-rousset");
+    assert_eq!(manifest.visual_mode, VisualMode::Video);
+    assert_eq!(manifest.video_file.as_deref(), Some("video.mp4"));
+    assert_eq!(manifest.thumbnail_file.as_deref(), Some("thumb.jpg"));
+    assert_eq!(
+        manifest.thumbnail_url.as_deref(),
+        Some(format!("http://{addr}/img/col_de_rousset_tn.jpg").as_str())
+    );
+    assert!(library.route_dir(&manifest.id).join("video.mp4").exists());
+    assert!(library.route_dir(&manifest.id).join("thumb.jpg").exists());
+    assert!(manifest.points.iter().any(|p| p.video_sec.is_some()));
 
     let recorded = statuses.lock().unwrap_or_else(|e| e.into_inner());
     assert!(recorded.contains(&DownloadStatus::Downloading));

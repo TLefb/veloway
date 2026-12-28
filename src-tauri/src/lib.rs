@@ -504,7 +504,6 @@ pub fn run() {
             let _ = fs::create_dir_all(&routes_dir);
 
             let library = RouteLibrary::new(routes_dir.clone());
-            let _ = ensure_demo_routes(&library);
 
             let engine = Arc::new(Mutex::new(RideEngine::new(storage.clone(), library)?));
             let sensors = SensorHub::new(profile.use_simulator);
@@ -617,8 +616,20 @@ pub fn run() {
                     ensure_starter_routes(&seed_library),
                 )
                 .await;
-                if matches!(seeded, Ok(Ok(_))) {
-                    let _ = app_for_seed.emit(EVENT_ROUTES_CHANGED, ());
+                match seeded {
+                    Ok(Ok(manifests)) if !manifests.is_empty() => {
+                        let _ = app_for_seed.emit(EVENT_ROUTES_CHANGED, ());
+                    }
+                    _ => {
+                        if seed_library
+                            .list_manifests()
+                            .map(|m| m.is_empty())
+                            .unwrap_or(true)
+                        {
+                            let _ = ensure_demo_routes(&seed_library);
+                        }
+                        let _ = app_for_seed.emit(EVENT_ROUTES_CHANGED, ());
+                    }
                 }
             });
 

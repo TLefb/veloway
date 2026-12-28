@@ -2,22 +2,32 @@ use std::collections::HashSet;
 use std::fs;
 use std::time::Duration;
 
+use futures::stream::{self, StreamExt};
 use tracing::warn;
 
-use crate::catalog::{install_incyclist_api_route, INCYCLIST_PUBLIC_API, MEISTERLAMPE_API};
+use crate::catalog::{
+    fetch_playable_streaming_targets, infer_region_for_title,
+    install_incyclist_api_route_with_client, known_preview_url_for_id, map_country_code,
+    normalize_incyclist_title,
+};
 use crate::elevation::{
     compute_grades_and_gain, resample_track, smooth_elevation_savgol, RawTrackPoint,
 };
-use crate::route::{fetch_osrm_road_track, PanoramaxClient, RouteLibrary, RouteManifest};
+use crate::route::{RouteLibrary, RouteManifest};
 use crate::types::{RoutePoint, VisualMode};
 use crate::Result;
 
 const MIN_REAL_VIDEO_BYTES: u64 = 15_000_000;
 const STREETVIEW_RESAMPLE_STEP_M: f64 = 10.0;
-const MIN_STARTER_DISTINCT_PANOS_1500M: usize = 25;
 const MIN_LEGACY_VG_DISTINCT_PANOS: usize = 10;
+const STARTER_INSTALL_CONCURRENCY: usize = 6;
+const LEGACY_PHOTO_STARTER_IDS: [&str; 3] = [
+    "alpe-dhuez-21-virages",
+    "col-du-galibier-lautaret",
+    "corniche-dor-esterel",
+];
 
-pub(crate) const ALPE_WAYPOINTS: [(f64, f64, f64); 25] = [
+const ALPE_WAYPOINTS: [(f64, f64, f64); 25] = [
     (45.0558, 6.0308, 720.0),
     (45.0598, 6.0345, 775.0),
     (45.0630, 6.0398, 835.0),
@@ -45,7 +55,7 @@ pub(crate) const ALPE_WAYPOINTS: [(f64, f64, f64); 25] = [
     (45.0910, 6.0680, 1840.0),
 ];
 
-pub(crate) const CORNICHE_WAYPOINTS: [(f64, f64, f64); 19] = [
+const CORNICHE_WAYPOINTS: [(f64, f64, f64); 19] = [
     (43.4180, 6.8070, 12.0),
     (43.4152, 6.8195, 28.0),
     (43.4138, 6.8325, 42.0),
@@ -67,7 +77,7 @@ pub(crate) const CORNICHE_WAYPOINTS: [(f64, f64, f64); 19] = [
     (43.4925, 6.9485, 35.0),
 ];
 
-pub(crate) const GALIBIER_WAYPOINTS: [(f64, f64, f64); 15] = [
+const GALIBIER_WAYPOINTS: [(f64, f64, f64); 15] = [
     (45.0353, 6.4050, 2057.0),
     (45.0398, 6.4095, 2095.0),
     (45.0438, 6.4148, 2138.0),
@@ -85,7 +95,7 @@ pub(crate) const GALIBIER_WAYPOINTS: [(f64, f64, f64); 15] = [
     (45.0641, 6.4077, 2642.0),
 ];
 
-pub(crate) const VENTOUX_WAYPOINTS: [(f64, f64, f64); 18] = [
+const VENTOUX_WAYPOINTS: [(f64, f64, f64); 18] = [
     (44.1225, 5.1795, 300.0),
     (44.1295, 5.1950, 390.0),
     (44.1368, 5.2110, 485.0),
@@ -106,7 +116,7 @@ pub(crate) const VENTOUX_WAYPOINTS: [(f64, f64, f64); 18] = [
     (44.1736, 5.2786, 1910.0),
 ];
 
-pub(crate) const VERDON_WAYPOINTS: [(f64, f64, f64); 14] = [
+const VERDON_WAYPOINTS: [(f64, f64, f64); 14] = [
     (43.8465, 6.3220, 910.0),
     (43.8380, 6.3340, 955.0),
     (43.8295, 6.3455, 1020.0),
@@ -122,17 +132,6 @@ pub(crate) const VERDON_WAYPOINTS: [(f64, f64, f64); 14] = [
     (43.8255, 6.3190, 945.0),
     (43.8385, 6.3195, 920.0),
 ];
-
-pub(crate) fn preset_waypoints(route_id: &str) -> Option<&'static [(f64, f64, f64)]> {
-    match route_id {
-        "alpe-dhuez-21-virages" => Some(&ALPE_WAYPOINTS),
-        "corniche-dor-esterel" => Some(&CORNICHE_WAYPOINTS),
-        "col-du-galibier-lautaret" => Some(&GALIBIER_WAYPOINTS),
-        "mont-ventoux-bedoin" => Some(&VENTOUX_WAYPOINTS),
-        "gorges-du-verdon-cretes" => Some(&VERDON_WAYPOINTS),
-        _ => None,
-    }
-}
 
 fn build_manifest_from_raw(
     id: &str,
@@ -181,19 +180,6 @@ fn build_manifest_from_waypoints(
         .map(|&(lat, lon, alt_m)| RawTrackPoint { lat, lon, alt_m })
         .collect();
     build_manifest_from_raw(id, name, region, country, &raw)
-}
-
-pub(crate) async fn build_snapped_manifest(
-    id: &str,
-    name: &str,
-    region: &str,
-    country: &str,
-    waypoints: &[(f64, f64, f64)],
-) -> RouteManifest {
-    if let Some(snapped) = fetch_osrm_road_track(waypoints).await {
-        return build_manifest_from_raw(id, name, region, country, &snapped);
-    }
-    build_manifest_from_waypoints(id, name, region, country, waypoints)
 }
 
 pub fn build_alpe_dhuez_manifest() -> RouteManifest {
@@ -341,21 +327,6 @@ fn migrate_synthetic_alpe_video(library: &RouteLibrary) -> Result<()> {
     Ok(())
 }
 
-fn has_real_video_route(library: &RouteLibrary, manifests: &[RouteManifest]) -> bool {
-    manifests.iter().any(|m| {
-        m.video_url
-            .as_deref()
-            .is_some_and(|u| u.starts_with("http"))
-            || m.video_file.as_deref().is_some_and(|file| {
-                library
-                    .route_dir(&m.id)
-                    .join(file)
-                    .metadata()
-                    .is_ok_and(|meta| meta.len() >= MIN_REAL_VIDEO_BYTES)
-            })
-    })
-}
-
 fn count_distinct_panos(points: &[RoutePoint], max_dist_m: Option<f64>) -> usize {
     let mut urls = HashSet::new();
     for p in points {
@@ -369,6 +340,18 @@ fn count_distinct_panos(points: &[RoutePoint], max_dist_m: Option<f64>) -> usize
         }
     }
     urls.len()
+}
+
+fn cleanup_legacy_photo_starter_routes(library: &RouteLibrary) -> Result<()> {
+    for route_id in LEGACY_PHOTO_STARTER_IDS {
+        let Ok(manifest) = library.load_manifest(route_id) else {
+            continue;
+        };
+        if manifest.visual_mode == VisualMode::StreetView {
+            let _ = library.delete_route(route_id);
+        }
+    }
+    Ok(())
 }
 
 fn cleanup_broken_legacy_vg_routes(library: &RouteLibrary) -> Result<()> {
@@ -406,130 +389,98 @@ fn cleanup_broken_legacy_vg_routes(library: &RouteLibrary) -> Result<()> {
     Ok(())
 }
 
-async fn ensure_panoramax_climb(
-    library: &RouteLibrary,
-    panoramax: &PanoramaxClient,
-    id: &str,
-    name: &str,
-    region: &str,
-    country: &str,
-    waypoints: &[(f64, f64, f64)],
-) -> Result<()> {
-    let existing = library.load_manifest(id).ok();
-    let old_pano_count = existing
-        .as_ref()
-        .map(|m| count_distinct_panos(&m.points, Some(1500.0)))
-        .unwrap_or(0);
-    if existing.is_some() && old_pano_count >= MIN_STARTER_DISTINCT_PANOS_1500M {
-        return Ok(());
+fn refresh_starter_manifest_titles(library: &RouteLibrary) -> Result<()> {
+    let manifests = library.list_manifests()?;
+    for mut manifest in manifests {
+        if !manifest.id.starts_with("incyclist-") && !manifest.id.starts_with("meisterlampe-") {
+            continue;
+        }
+        let normalized_name = normalize_incyclist_title(&manifest.name);
+        let normalized_country = map_country_code(Some(&manifest.country), &manifest.name);
+        let normalized_region = infer_region_for_title(&normalized_name, &normalized_country);
+        let mut changed = false;
+
+        if manifest.name != normalized_name {
+            manifest.name = normalized_name;
+            changed = true;
+        }
+        if manifest.country != normalized_country {
+            manifest.country = normalized_country;
+            changed = true;
+        }
+        if manifest.region != normalized_region {
+            manifest.region = normalized_region;
+            changed = true;
+        }
+        if manifest.thumbnail_url.is_none() {
+            if let Some(preview) = known_preview_url_for_id(&manifest.id) {
+                manifest.thumbnail_url = Some(preview.to_string());
+                changed = true;
+            }
+        }
+        if changed {
+            library.save_manifest(&manifest)?;
+        }
     }
-
-    let mut manifest = build_snapped_manifest(id, name, region, country, waypoints).await;
-    let _ = tokio::time::timeout(
-        Duration::from_secs(12),
-        panoramax.populate_window(&mut manifest.points, 0.0, 2000.0, 10.0),
-    )
-    .await;
-    let new_pano_count = count_distinct_panos(&manifest.points, Some(1500.0));
-    if existing.is_some() && new_pano_count == 0 && old_pano_count > 0 {
-        return Ok(());
-    }
-    manifest.thumbnail_url = manifest.points.iter().find_map(|p| p.pano_url.clone());
-
-    let dir = library.route_dir(&manifest.id);
-    fs::create_dir_all(&dir)?;
-    let svg = generate_route_thumbnail_svg(&manifest);
-    fs::write(dir.join("thumb.svg"), svg)?;
-    library.save_manifest(&manifest)?;
-
     Ok(())
 }
 
 pub async fn ensure_starter_routes(library: &RouteLibrary) -> Result<Vec<RouteManifest>> {
     migrate_synthetic_alpe_video(library)?;
+    cleanup_legacy_photo_starter_routes(library)?;
     cleanup_broken_legacy_vg_routes(library)?;
+    refresh_starter_manifest_titles(library)?;
 
-    let existing = library.list_manifests()?;
-    if !has_real_video_route(library, &existing) {
-        let menglonnais_url =
-            format!("{INCYCLIST_PUBLIC_API}/e28066cd-5c00-462f-97a5-07ce2e8e1aae");
-        let landes_url = format!("{INCYCLIST_PUBLIC_API}/5c33bda2-ba11-4687-a903-a4c0b2050a30");
-        let deister_url = format!("{MEISTERLAMPE_API}/ff2a7a20-3b9b-4a55-be62-303b7e0b96ee");
+    let existing_video_ids: HashSet<String> = library
+        .list_manifests()?
+        .into_iter()
+        .filter(|m| {
+            m.visual_mode == VisualMode::Video && (m.video_url.is_some() || m.video_file.is_some())
+        })
+        .map(|m| m.id)
+        .collect();
 
-        let (r1, r2, r3) = tokio::join!(
-            install_incyclist_api_route(
-                &menglonnais_url,
-                "incyclist-e28066cd-5c00-462f-97a5-07ce2e8e1aae",
-                "Menglonnais — Drôme / Vercors",
-                "France",
-                Some("https://cycling.vangestel.online/incyclist/FR_Le_petit_Menglonnais.mp4"),
-                Some("https://cycling.vangestel.online/img/le_petit_menglonnais_preview.png"),
-                library,
-            ),
-            install_incyclist_api_route(
-                &landes_url,
-                "incyclist-5c33bda2-ba11-4687-a903-a4c0b2050a30",
-                "Landes de Gascogne",
-                "France",
-                Some("https://videos.incyclist-cdn.com/FR_Landes.mp4"),
-                Some("https://videos.incyclist.com/FR_Landes_preview.png"),
-                library,
-            ),
-            install_incyclist_api_route(
-                &deister_url,
-                "meisterlampe-ff2a7a20-3b9b-4a55-be62-303b7e0b96ee",
-                "Nienstedter Pass — Deister",
-                "Allemagne",
-                Some("https://meisterlampe0082.ebeling-hoppe.de/rlv/media/harkenbleck-deister-messenkamp/harkenbleck-deister-messenkamp.mp4"),
-                Some("https://meisterlampe0082.ebeling-hoppe.de/rlv/media/harkenbleck-deister-messenkamp/harkenbleck-deister-messenkamp.webp"),
-                library,
-            ),
-        );
+    let client = reqwest::Client::builder()
+        .user_agent("Veloway/0.1 (indoor cycling simulator)")
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
 
-        if let Err(err) = r1 {
-            warn!("Impossible d'installer Menglonnais au démarrage : {err}");
-        }
-        if let Err(err) = r2 {
-            warn!("Impossible d'installer Landes de Gascogne au démarrage : {err}");
-        }
-        if let Err(err) = r3 {
-            warn!("Impossible d'installer Nienstedter Pass au démarrage : {err}");
+    let targets = fetch_playable_streaming_targets(&client).await;
+    let missing: Vec<_> = targets
+        .into_iter()
+        .filter(|target| !existing_video_ids.contains(&target.id))
+        .collect();
+
+    let results: Vec<(String, Result<RouteManifest>)> = stream::iter(missing)
+        .map(|target| {
+            let client = client.clone();
+            let library = library.clone();
+            async move {
+                let title = target.title.clone();
+                let res = install_incyclist_api_route_with_client(
+                    &client,
+                    &target.detail_url,
+                    &target.id,
+                    &target.title,
+                    &target.country,
+                    target.video_url.as_deref(),
+                    target.preview_url.as_deref(),
+                    &library,
+                )
+                .await;
+                (title, res)
+            }
+        })
+        .buffer_unordered(STARTER_INSTALL_CONCURRENCY)
+        .collect()
+        .await;
+
+    for (title, res) in results {
+        if let Err(err) = res {
+            warn!("Impossible d'installer {title} au démarrage : {err}");
         }
     }
-
-    let panoramax = PanoramaxClient::new();
-    let (alpe_res, galibier_res, corniche_res) = tokio::join!(
-        ensure_panoramax_climb(
-            library,
-            &panoramax,
-            "alpe-dhuez-21-virages",
-            "L'Alpe d'Huez — 21 Virages",
-            "Isère · Alpes",
-            "France",
-            &ALPE_WAYPOINTS,
-        ),
-        ensure_panoramax_climb(
-            library,
-            &panoramax,
-            "col-du-galibier-lautaret",
-            "Col du Galibier par le Lautaret",
-            "Hautes-Alpes · Savoie",
-            "France",
-            &GALIBIER_WAYPOINTS,
-        ),
-        ensure_panoramax_climb(
-            library,
-            &panoramax,
-            "corniche-dor-esterel",
-            "Corniche d'Or — Massif de l'Estérel",
-            "Var · Côte d'Azur",
-            "France",
-            &CORNICHE_WAYPOINTS,
-        ),
-    );
-    alpe_res?;
-    galibier_res?;
-    corniche_res?;
 
     library.list_manifests()
 }
@@ -635,5 +586,87 @@ mod tests {
         assert!(!library.route_dir("vg-broken-legacy").exists());
         assert!(library.route_dir("vg-valid-video").exists());
         assert!(library.route_dir("vg-valid-panos").exists());
+    }
+
+    #[test]
+    fn removes_legacy_photo_starter_routes_and_keeps_custom_and_video_routes() {
+        let dir = tempdir().expect("tempdir");
+        let library = RouteLibrary::new(dir.path().join("routes"));
+        ensure_demo_routes(&library).expect("seed demos");
+
+        let mut custom = build_ventoux_manifest();
+        custom.id = "custom-user-route".to_string();
+        custom.visual_mode = VisualMode::StreetView;
+        library.save_manifest(&custom).expect("save custom");
+
+        let mut alpe_video = library
+            .load_manifest("alpe-dhuez-21-virages")
+            .expect("load alpe");
+        alpe_video.visual_mode = VisualMode::Video;
+        alpe_video.video_url = Some("https://example.com/alpe.mp4".to_string());
+        library.save_manifest(&alpe_video).expect("save alpe video");
+
+        cleanup_legacy_photo_starter_routes(&library).expect("cleanup photo starters");
+
+        assert!(library.route_dir("alpe-dhuez-21-virages").exists());
+        assert!(!library.route_dir("col-du-galibier-lautaret").exists());
+        assert!(!library.route_dir("corniche-dor-esterel").exists());
+        assert!(library.route_dir("custom-user-route").exists());
+    }
+
+    #[test]
+    fn refreshes_existing_starter_manifest_titles_regions_and_previews() {
+        let dir = tempdir().expect("tempdir");
+        let library = RouteLibrary::new(dir.path().join("routes"));
+
+        let mut arnbach = build_galibier_manifest();
+        arnbach.id = "incyclist-20ef79b5-6ce0-4140-9d3e-3aa9ad728f36".to_string();
+        arnbach.name = "DE_Arnbach".to_string();
+        arnbach.country = "Europe".to_string();
+        arnbach.region = "Europe".to_string();
+        arnbach.visual_mode = VisualMode::Video;
+        arnbach.video_url = Some("https://videos.incyclist-cdn.com/DE_Arnbach.mp4".to_string());
+        arnbach.thumbnail_url = None;
+        library.save_manifest(&arnbach).expect("save arnbach");
+
+        let mut benther = build_galibier_manifest();
+        benther.id = "meisterlampe-8c4fcb54-2196-4a5a-9f6b-2a2da5be6c3e".to_string();
+        benther.name = "RLV Gravel: Benther Berg".to_string();
+        benther.country = "Allemagne".to_string();
+        benther.region = "Allemagne".to_string();
+        benther.visual_mode = VisualMode::Video;
+        benther.video_url = Some("https://example.com/benther.mp4".to_string());
+        benther.thumbnail_url = None;
+        library.save_manifest(&benther).expect("save benther");
+
+        let mut menglonnais = build_galibier_manifest();
+        menglonnais.id = "incyclist-e28066cd-5c00-462f-97a5-07ce2e8e1aae".to_string();
+        menglonnais.name = "Menglonnais — Drôme / Vercors".to_string();
+        menglonnais.country = "France".to_string();
+        menglonnais.region = "France".to_string();
+        menglonnais.visual_mode = VisualMode::Video;
+        menglonnais.video_url = Some("https://example.com/menglonnais.mp4".to_string());
+        library
+            .save_manifest(&menglonnais)
+            .expect("save menglonnais");
+
+        refresh_starter_manifest_titles(&library).expect("refresh");
+
+        let updated_arnbach = library.load_manifest(&arnbach.id).expect("reload arnbach");
+        assert_eq!(updated_arnbach.name, "Arnbach — Bavière");
+        assert_eq!(updated_arnbach.country, "Allemagne");
+        assert_eq!(updated_arnbach.region, "Bavière");
+        assert!(updated_arnbach.thumbnail_url.is_some());
+
+        let updated_benther = library.load_manifest(&benther.id).expect("reload benther");
+        assert_eq!(updated_benther.name, "Colline du Benther Berg");
+        assert_eq!(updated_benther.region, "Basse-Saxe · Deister");
+        assert!(updated_benther.thumbnail_url.is_some());
+
+        let updated_meng = library
+            .load_manifest(&menglonnais.id)
+            .expect("reload menglonnais");
+        assert_eq!(updated_meng.name, "Le Petit Menglonnais — Vercors");
+        assert_eq!(updated_meng.region, "Drôme · Vercors");
     }
 }
