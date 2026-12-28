@@ -55,6 +55,7 @@ const DEFAULT_SENSORS: SensorState = {
   liveCadenceRpm: 0,
   liveHrBpm: null,
   lastTrainerCommand: null,
+  discoveredDevices: [],
 };
 
 const DEFAULT_TELEMETRY: RideTelemetry = {
