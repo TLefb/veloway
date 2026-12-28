@@ -18,8 +18,22 @@ const VIDEO_RAW_FILENAME: &str = "video_raw.mp4";
 const VIDEO_RAW_TMP_FILENAME: &str = "video_raw.mp4.tmp";
 const VIDEO_60FPS_TMP_FILENAME: &str = "video_60fps.tmp.mp4";
 
+fn resolve_ffmpeg_bin() -> PathBuf {
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            for candidate in ["ffmpeg.exe", "ffmpeg"] {
+                let path = exe_dir.join(candidate);
+                if path.is_file() {
+                    return path;
+                }
+            }
+        }
+    }
+    PathBuf::from("ffmpeg")
+}
+
 pub fn is_ffmpeg_available() -> bool {
-    StdCommand::new("ffmpeg")
+    StdCommand::new(resolve_ffmpeg_bin())
         .arg("-version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -144,7 +158,7 @@ where
         message: VIDEO_OPTIMIZE_MSG.to_string(),
     });
 
-    let mut child = Command::new("ffmpeg")
+    let mut child = Command::new(resolve_ffmpeg_bin())
         .args(["-y", "-v", "error", "-progress", "pipe:1", "-i"])
         .arg(src_path)
         .args([

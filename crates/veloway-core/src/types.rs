@@ -138,6 +138,31 @@ pub struct RouteSummary {
 #[serde(rename_all = "camelCase")]
 pub struct SystemCapabilities {
     pub ffmpeg_available: bool,
+    #[serde(default)]
+    pub app_version: String,
+    #[serde(default)]
+    pub updater_supported: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheckResult {
+    pub supported: bool,
+    pub available: bool,
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub notes: Option<String>,
+    pub pub_date: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProgress {
+    pub stage: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub progress_pct: f64,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -422,10 +447,57 @@ mod tests {
     fn system_capabilities_and_route_cache_flags_serialize_camel_case() {
         let caps = SystemCapabilities {
             ffmpeg_available: true,
+            app_version: "1.0.0".to_string(),
+            updater_supported: true,
         };
         assert_eq!(
             serde_json::to_string(&caps).expect("caps"),
-            r#"{"ffmpegAvailable":true}"#
+            r#"{"ffmpegAvailable":true,"appVersion":"1.0.0","updaterSupported":true}"#
+        );
+
+        let update = UpdateCheckResult {
+            supported: true,
+            available: true,
+            current_version: "1.0.0".to_string(),
+            latest_version: Some("1.1.0".to_string()),
+            notes: Some("Notes".to_string()),
+            pub_date: Some("2026-12-28T18:00:00Z".to_string()),
+        };
+        let update_val = serde_json::to_value(&update).expect("update value");
+        assert_eq!(update_val.get("supported"), Some(&serde_json::json!(true)));
+        assert_eq!(update_val.get("available"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            update_val.get("currentVersion"),
+            Some(&serde_json::json!("1.0.0"))
+        );
+        assert_eq!(
+            update_val.get("latestVersion"),
+            Some(&serde_json::json!("1.1.0"))
+        );
+        assert_eq!(
+            update_val.get("pubDate"),
+            Some(&serde_json::json!("2026-12-28T18:00:00Z"))
+        );
+
+        let progress = UpdateProgress {
+            stage: "downloading".to_string(),
+            downloaded_bytes: 512,
+            total_bytes: Some(1024),
+            progress_pct: 50.0,
+            message: "Téléchargement…".to_string(),
+        };
+        let progress_val = serde_json::to_value(&progress).expect("progress value");
+        assert_eq!(
+            progress_val.get("downloadedBytes"),
+            Some(&serde_json::json!(512))
+        );
+        assert_eq!(
+            progress_val.get("totalBytes"),
+            Some(&serde_json::json!(1024))
+        );
+        assert_eq!(
+            progress_val.get("progressPct"),
+            Some(&serde_json::json!(50.0))
         );
 
         let summary = RouteSummary {

@@ -26,7 +26,7 @@ use veloway_core::{
     CatalogEntry, DownloadProgress, ExportedRideFile, GhostConfig, PanoramaxClient, RideEngine,
     RideRecord, RideState, RideTelemetry, RouteDetail, RouteLibrary, RouteManifest, RoutePoint,
     RouteSummary, SensorHub, SensorState, SimulatorInput, Storage, SystemCapabilities,
-    TrainerCommand, UserProfile, VelowayError, VisualMode, WorkoutPreset,
+    TrainerCommand, UpdateCheckResult, UserProfile, VelowayError, VisualMode, WorkoutPreset,
 };
 
 use crate::media::{
@@ -510,6 +510,7 @@ fn build_router(state: SharedState, static_dir: Option<&PathBuf>) -> Router {
         )
         .route("/api/simulator/input", post(set_simulator_input))
         .route("/api/system/capabilities", get(get_system_capabilities))
+        .route("/api/system/update-check", get(get_update_check))
         .route("/api/routes", get(list_routes))
         .route("/api/routes/import-gpx", post(import_gpx))
         .route("/api/routes/{id}", get(get_route).delete(delete_route))
@@ -584,6 +585,19 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
 async fn get_system_capabilities() -> Json<SystemCapabilities> {
     Json(SystemCapabilities {
         ffmpeg_available: is_ffmpeg_available(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        updater_supported: false,
+    })
+}
+
+async fn get_update_check() -> Json<UpdateCheckResult> {
+    Json(UpdateCheckResult {
+        supported: false,
+        available: false,
+        current_version: env!("CARGO_PKG_VERSION").to_string(),
+        latest_version: None,
+        notes: None,
+        pub_date: None,
     })
 }
 

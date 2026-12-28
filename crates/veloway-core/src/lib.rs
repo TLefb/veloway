@@ -79,7 +79,8 @@ pub use types::{
     ActiveWorkoutState, CatalogEntry, Difficulty, DownloadProgress, DownloadStatus,
     ExportedRideFile, GhostConfig, ProfilePreviewPoint, RideRecord, RideSample, RideState,
     RideTelemetry, RouteDetail, RoutePoint, RouteSummary, SensorState, SimulatorInput,
-    StreetViewProvider, SystemCapabilities, UserProfile, VisualMode, WorkoutBlock, WorkoutPreset,
+    StreetViewProvider, SystemCapabilities, UpdateCheckResult, UpdateProgress, UserProfile,
+    VisualMode, WorkoutBlock, WorkoutPreset,
 };
 pub use video_cache::{
     cache_and_optimize_route_video, is_ffmpeg_available, optimize_local_video_file,
