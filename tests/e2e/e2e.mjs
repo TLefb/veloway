@@ -342,6 +342,16 @@ try {
       );
       const mapPolyCount = await page.locator(".minimap-overlay polyline").count();
       assert(mapPolyCount >= 1, "Maps minimap must render GPS route polyline");
+      assert.equal(
+        await page.locator(".elevation-zoom-btn").count(),
+        0,
+        `${routeLabel}: live ride HUD must not expose .elevation-zoom-btn`
+      );
+      assert.equal(
+        await page.locator(".minimap-controls").count(),
+        0,
+        `${routeLabel}: live ride HUD must not expose .minimap-controls`
+      );
 
       await page.getByRole("button", { name: /^Ouvrir$/i }).click();
       await page.waitForTimeout(100);
@@ -438,6 +448,16 @@ try {
       null,
       { timeout: 10000 }
     );
+    assert.equal(
+      await page.locator(".elevation-zoom-btn").count(),
+      0,
+      `${routeLabel}: live ride HUD must not expose .elevation-zoom-btn`
+    );
+    assert.equal(
+      await page.locator(".minimap-controls").count(),
+      0,
+      `${routeLabel}: live ride HUD must not expose .minimap-controls`
+    );
 
     const frameA = await page.screenshot({ clip: { x: 320, y: 240, width: 640, height: 320 } });
     const tStart = await page.evaluate(() =>
@@ -525,8 +545,16 @@ try {
   await page.waitForTimeout(250);
   await page.getByRole("button", { name: /Bloc suivant/i }).click();
   await page.waitForTimeout(300);
-  await page.keyboard.press("z");
-  await page.waitForTimeout(250);
+  assert.equal(
+    await page.locator(".elevation-zoom-btn").count(),
+    0,
+    "ERG ride HUD must not expose .elevation-zoom-btn"
+  );
+  assert.equal(
+    await page.locator(".minimap-controls").count(),
+    0,
+    "ERG ride HUD must not expose .minimap-controls"
+  );
   const ergTelAfter = await fetch(`${baseUrl}/api/ride/telemetry`).then((r) => r.json());
   assert.equal(ergTelAfter.workout.biasPct, 110, "Expected ERG bias +5% then ArrowUp to reach 110%");
   assert.equal(ergTelAfter.workout.blockIndex, 1, "Expected skip block to advance to block 1");
@@ -586,6 +614,104 @@ try {
     `Expected history count to decrement (${beforeDeleteCount} -> ${afterDeleteCount})`
   );
   console.log(`CHECKPOINT_AND_DASHBOARD_OK: resume=${(valdromeRoute.resumeDistanceM / 1000).toFixed(2)}km, history=${beforeDeleteCount}->${afterDeleteCount}`);
+
+  await page.getByRole("button", { name: /^Tous/i }).click();
+  await page.waitForSelector("li.route-card");
+  await fetch(`${baseUrl}/api/simulator/input`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ powerW: 240, cadenceRpm: 88, heartRateBpm: 145 }),
+  });
+  await page
+    .locator("li.route-card", { hasText: "Landes de Gascogne" })
+    .locator(".route-card-body")
+    .click();
+  await page.waitForSelector("dialog[open]");
+  await page
+    .locator("dialog[open]")
+    .getByRole("button", { name: /Démarrer la sortie/i })
+    .click();
+  await page.waitForSelector(".hud-primary-speed", { timeout: 15000 });
+  assert.equal(
+    await page.locator(".elevation-zoom-btn").count(),
+    0,
+    "Auto-pause ride HUD must not expose .elevation-zoom-btn"
+  );
+  assert.equal(
+    await page.locator(".minimap-controls").count(),
+    0,
+    "Auto-pause ride HUD must not expose .minimap-controls"
+  );
+  await fetch(`${baseUrl}/api/simulator/input`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ powerW: 240, cadenceRpm: 88, heartRateBpm: 145 }),
+  });
+  await page.waitForTimeout(1500);
+
+  await fetch(`${baseUrl}/api/simulator/input`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ powerW: 0, cadenceRpm: 0, heartRateBpm: 112 }),
+  });
+  const autoPauseBanner = page.locator(".autopause-banner");
+  await autoPauseBanner.waitFor({ state: "visible", timeout: 6500 });
+  await page.waitForTimeout(1700);
+  const pauseBannerText = await autoPauseBanner.textContent();
+  assert(
+    pauseBannerText && pauseBannerText.includes("Pause automatique ("),
+    `Expected live timer in auto-pause banner, got: ${pauseBannerText}`
+  );
+
+  await fetch(`${baseUrl}/api/simulator/input`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ powerW: 240, cadenceRpm: 88, heartRateBpm: 145 }),
+  });
+  await autoPauseBanner.waitFor({ state: "hidden", timeout: 5000 });
+  await page.waitForTimeout(1200);
+
+  await fetch(`${baseUrl}/api/simulator/input`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ powerW: 0, cadenceRpm: 0, heartRateBpm: 112 }),
+  });
+  await autoPauseBanner.waitFor({ state: "visible", timeout: 6500 });
+  await page.waitForTimeout(1700);
+
+  await page.mouse.move(640, 400);
+  await page.waitForTimeout(200);
+  await page.getByRole("button", { name: /Terminer/i }).first().click();
+  await page.waitForSelector("dialog[open]");
+  await page
+    .locator("dialog[open]")
+    .getByRole("button", { name: /Terminer la sortie/i })
+    .click();
+  await page.waitForSelector("text=Retour aux parcours", { timeout: 10000 });
+  await page.waitForTimeout(400);
+  await page.screenshot({ path: path.join(screenshotDir, "17-summary-autopause.png") });
+
+  const autoPauseSummaryText = await page.locator(".summary-card").textContent();
+  assert(
+    autoPauseSummaryText &&
+      autoPauseSummaryText.includes("1 pause") &&
+      autoPauseSummaryText.includes("Total"),
+    `Expected pause summary text with '1 pause' and 'Total', got: ${autoPauseSummaryText}`
+  );
+  const postPauseHistory = await fetch(`${baseUrl}/api/history`).then((r) => r.json());
+  const pauseRide = postPauseHistory[0];
+  assert.equal(
+    pauseRide.pauseCount,
+    1,
+    `Expected exactly 1 counted mid-ride pause (ignoring trailing pause), got ${pauseRide.pauseCount}`
+  );
+  assert(
+    pauseRide.pausedSec >= 1.0 && pauseRide.pausedSec < 4.5,
+    `Expected pausedSec in [1.0, 4.5), got ${pauseRide.pausedSec}`
+  );
+  console.log(
+    `AUTOPAUSE_SUMMARY_OK: pauseCount=${pauseRide.pauseCount}, pausedSec=${pauseRide.pausedSec.toFixed(2)}s, durationSec=${pauseRide.durationSec.toFixed(2)}s`
+  );
 
   assert.equal(pageErrors.length, 0, `Page errors: ${pageErrors.join("; ")}`);
   const realConsoleErrors = consoleErrors.filter(

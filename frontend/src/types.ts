@@ -149,6 +149,9 @@ export interface RideTelemetry {
   etaSec: number | null;
   kilojoules: number;
   autoPaused: boolean;
+  pausedSec?: number;
+  currentPauseSec?: number;
+  pauseCount?: number;
   altitudeM: number;
   elevationGainSoFarM: number;
   vamMph: number | null;
@@ -186,6 +189,8 @@ export interface RideRecord {
   routeName: string;
   startedAtIso: string;
   durationSec: number;
+  pausedSec?: number;
+  pauseCount?: number;
   distanceM: number;
   elevationGainM: number;
   avgSpeedKmh: number;

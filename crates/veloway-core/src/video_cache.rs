@@ -119,21 +119,29 @@ where
     Ok(())
 }
 
-async fn transcode_smooth_60fps<F>(
+const VIDEO_OPTIMIZE_VF: &str = "scale='if(lt(ih,1080),trunc(oh*a/2)*2,iw)':'if(lt(ih,1080),1080,ih)':flags=lanczos,unsharp=3:3:0.25:3:3:0.0,framerate=fps=60:interp_start=0:interp_end=255:scene=100";
+const VIDEO_OPTIMIZE_MSG: &str = "Upscale 1080p & fluidification 60 fps…";
+
+async fn optimize_video_1080p60<F>(
     src_path: &Path,
     tmp_out_path: &Path,
     estimated_duration_sec: f64,
     route_id: &str,
+    progress_start_pct: f64,
+    progress_end_pct: f64,
     on_progress: &mut F,
 ) -> Result<()>
 where
     F: FnMut(DownloadProgress),
 {
+    let start_pct = progress_start_pct.clamp(0.0, 99.0);
+    let span_pct = (progress_end_pct.clamp(start_pct, 99.5) - start_pct).max(0.0);
+
     on_progress(DownloadProgress {
         catalog_id: route_id.to_string(),
         status: DownloadStatus::Extracting,
-        progress_pct: 55.0,
-        message: "Fluidification 60 fps H.264…".to_string(),
+        progress_pct: start_pct,
+        message: VIDEO_OPTIMIZE_MSG.to_string(),
     });
 
     let mut child = Command::new("ffmpeg")
@@ -141,7 +149,7 @@ where
         .arg(src_path)
         .args([
             "-vf",
-            "framerate=fps=60:interp_start=0:interp_end=255:scene=100",
+            VIDEO_OPTIMIZE_VF,
             "-c:v",
             "libx264",
             "-preset",
@@ -173,21 +181,21 @@ where
 
     if let Some(stdout) = child.stdout.take() {
         let mut lines = BufReader::new(stdout).lines();
-        let mut last_pct = 55.0_f64;
+        let mut last_pct = start_pct;
         while let Ok(Some(line)) = lines.next_line().await {
             if let Some(raw_us) = line.strip_prefix("out_time_us=") {
                 if let Ok(micros) = raw_us.trim().parse::<f64>() {
                     if micros.is_finite() && micros >= 0.0 {
                         let elapsed_sec = micros / 1_000_000.0;
                         let ratio = (elapsed_sec / estimated_duration_sec.max(1.0)).clamp(0.0, 1.0);
-                        let pct = 55.0 + ratio * 43.0;
+                        let pct = start_pct + ratio * span_pct;
                         if pct - last_pct >= 0.5 {
                             last_pct = pct;
                             on_progress(DownloadProgress {
                                 catalog_id: route_id.to_string(),
                                 status: DownloadStatus::Extracting,
                                 progress_pct: pct,
-                                message: "Fluidification 60 fps H.264…".to_string(),
+                                message: VIDEO_OPTIMIZE_MSG.to_string(),
                             });
                         }
                     }
@@ -204,7 +212,7 @@ where
 
     if !status.success() {
         return Err(VelowayError::InvalidRoute(format!(
-            "Échec de l'optimisation 60 fps H.264 : {}",
+            "Échec de l'optimisation 1080p 60 fps : {}",
             stderr_text.trim()
         )));
     }
@@ -212,10 +220,48 @@ where
     Ok(())
 }
 
+pub async fn optimize_local_video_file<F>(
+    src_path: &Path,
+    route_dir: &Path,
+    estimated_duration_sec: f64,
+    route_id: &str,
+    progress_start_pct: f64,
+    progress_end_pct: f64,
+    on_progress: &mut F,
+) -> Result<String>
+where
+    F: FnMut(DownloadProgress),
+{
+    let tmp_60fps = route_dir.join(VIDEO_60FPS_TMP_FILENAME);
+    let final_60fps = route_dir.join(VIDEO_60FPS_FILENAME);
+
+    let transcode_res = optimize_video_1080p60(
+        src_path,
+        &tmp_60fps,
+        estimated_duration_sec,
+        route_id,
+        progress_start_pct,
+        progress_end_pct,
+        on_progress,
+    )
+    .await;
+
+    if let Err(err) = transcode_res {
+        let _ = tokio::fs::remove_file(&tmp_60fps).await;
+        return Err(err);
+    }
+
+    if let Err(err) = tokio::fs::rename(&tmp_60fps, &final_60fps).await {
+        let _ = tokio::fs::remove_file(&tmp_60fps).await;
+        return Err(err.into());
+    }
+
+    Ok(VIDEO_60FPS_FILENAME.to_string())
+}
+
 pub async fn cache_and_optimize_route_video<F>(
     library: &RouteLibrary,
     route_id: &str,
-    smooth_60fps: bool,
     mut on_progress: F,
 ) -> Result<RouteManifest>
 where
@@ -236,7 +282,7 @@ where
     let route_dir = library.route_dir(&manifest.id);
     std::fs::create_dir_all(&route_dir)?;
 
-    let will_optimize = smooth_60fps && is_ffmpeg_available();
+    let will_optimize = is_ffmpeg_available();
     let existing_local: Option<PathBuf> = manifest
         .video_file
         .as_deref()
@@ -316,8 +362,6 @@ where
     };
 
     if will_optimize {
-        let tmp_60fps = route_dir.join(VIDEO_60FPS_TMP_FILENAME);
-        let final_60fps = route_dir.join(VIDEO_60FPS_FILENAME);
         let estimated_duration_sec = manifest
             .points
             .iter()
@@ -325,35 +369,39 @@ where
             .find_map(|p| p.video_sec)
             .filter(|&d| d.is_finite() && d > 1.0)
             .unwrap_or(1800.0);
+        let progress_start = if downloaded_temp { 55.0 } else { 5.0 };
 
-        let transcode_res = transcode_smooth_60fps(
+        let optimized_res = optimize_local_video_file(
             &source_path,
-            &tmp_60fps,
+            &route_dir,
             estimated_duration_sec,
             &manifest.id,
+            progress_start,
+            98.0,
             &mut on_progress,
         )
         .await;
 
-        if let Err(err) = transcode_res {
-            let _ = tokio::fs::remove_file(&tmp_60fps).await;
-            if downloaded_temp {
-                let _ = tokio::fs::remove_file(&video_raw).await;
+        let optimized_filename = match optimized_res {
+            Ok(filename) => filename,
+            Err(err) => {
+                if downloaded_temp {
+                    let _ = tokio::fs::remove_file(&video_raw).await;
+                }
+                return Err(err);
             }
-            return Err(err);
-        }
+        };
 
-        tokio::fs::rename(&tmp_60fps, &final_60fps).await?;
         if downloaded_temp {
             let _ = tokio::fs::remove_file(&video_raw).await;
         }
-        manifest.video_file = Some(VIDEO_60FPS_FILENAME.to_string());
+        manifest.video_file = Some(optimized_filename);
         library.save_manifest(&manifest)?;
         on_progress(DownloadProgress {
             catalog_id: manifest.id.clone(),
             status: DownloadStatus::Ready,
             progress_pct: 100.0,
-            message: "Vidéo locale 60 fps H.264 prête".to_string(),
+            message: "Vidéo locale 1080p 60 fps prête".to_string(),
         });
         return Ok(manifest);
     }
@@ -433,68 +481,43 @@ mod tests {
         let manifest = sample_manifest("yt-route", "youtube://X9pjATWhGas?start=10".to_string());
         library.save_manifest(&manifest).expect("save manifest");
 
-        let err = cache_and_optimize_route_video(&library, "yt-route", false, |_| {})
+        let err = cache_and_optimize_route_video(&library, "yt-route", |_| {})
             .await
             .expect_err("youtube must be rejected");
         assert!(err.to_string().contains("YouTube HD"));
     }
 
     #[tokio::test]
-    async fn cache_route_video_downloads_mock_mp4_and_marks_local() {
-        let payload = b"FAKE_LOCAL_MP4_PAYLOAD_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ".to_vec();
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let server_bytes = payload.clone();
-        let server_task = tokio::spawn(async move {
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let mut buf = [0u8; 2048];
-                let _ = stream.read(&mut buf).await;
-                let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    server_bytes.len()
-                );
-                let _ = stream.write_all(header.as_bytes()).await;
-                let _ = stream.write_all(&server_bytes).await;
-            }
-        });
-
+    async fn cache_route_video_returns_ready_immediately_when_already_optimized() {
         let dir = tempdir().expect("tempdir");
         let library = RouteLibrary::new(dir.path().join("routes"));
-        let manifest = sample_manifest("mock-mp4", format!("http://{addr}/ride.mp4"));
+        let mut manifest =
+            sample_manifest("already-opt", "https://example.com/ride.mp4".to_string());
+        let route_dir = library.route_dir("already-opt");
+        std::fs::create_dir_all(&route_dir).expect("mkdir route");
+        std::fs::write(route_dir.join(VIDEO_60FPS_FILENAME), b"already-optimized").expect("write");
+        manifest.video_file = Some(VIDEO_60FPS_FILENAME.to_string());
         library.save_manifest(&manifest).expect("save manifest");
 
         let mut statuses = Vec::new();
-        let updated = cache_and_optimize_route_video(&library, "mock-mp4", false, |p| {
+        let updated = cache_and_optimize_route_video(&library, "already-opt", |p| {
             statuses.push(p.status);
         })
         .await
-        .expect("cache video");
-        server_task.abort();
+        .expect("cache already optimized");
 
-        assert_eq!(updated.video_file.as_deref(), Some("video.mp4"));
-        let saved_bytes = std::fs::read(library.route_dir("mock-mp4").join("video.mp4"))
-            .expect("read cached video");
-        assert_eq!(saved_bytes, payload);
-        assert!(statuses.contains(&DownloadStatus::Downloading));
-        assert_eq!(statuses.last(), Some(&DownloadStatus::Ready));
-
-        let favs = HashSet::new();
-        let summary = library.build_summary(&updated, &favs, &[], Some("/media"));
-        assert!(summary.video_cached_local);
-        assert!(!summary.video_optimized_60fps);
+        assert_eq!(updated.video_file.as_deref(), Some("video_60fps.mp4"));
+        assert_eq!(statuses, vec![DownloadStatus::Ready]);
     }
 
     #[tokio::test]
-    async fn cache_route_video_transcodes_to_60fps_when_ffmpeg_is_installed() {
+    async fn cache_route_video_upscales_to_1080p_and_smooths_to_60fps_automatically() {
         if !is_ffmpeg_available() {
             return;
         }
         let dir = tempdir().expect("tempdir");
         let library = RouteLibrary::new(dir.path().join("routes"));
-        let sample_mp4 = dir.path().join("sample_src.mp4");
+        let sample_mp4 = dir.path().join("sample_src_25fps.mp4");
 
         let gen = StdCommand::new("ffmpeg")
             .args([
@@ -504,7 +527,7 @@ mod tests {
                 "-f",
                 "lavfi",
                 "-i",
-                "testsrc=duration=1:size=160x90:rate=15",
+                "testsrc=duration=1:size=320x180:rate=25",
                 "-c:v",
                 "libx264",
                 "-pix_fmt",
@@ -537,32 +560,89 @@ mod tests {
             }
         });
 
-        let manifest = sample_manifest("mock-60fps", format!("http://{addr}/ride.mp4"));
+        let manifest = sample_manifest("mock-1080p60", format!("http://{addr}/ride.mp4"));
         library.save_manifest(&manifest).expect("save manifest");
 
-        let mut statuses = Vec::new();
-        let updated = cache_and_optimize_route_video(&library, "mock-60fps", true, |p| {
-            statuses.push(p.status);
+        let mut progress_events = Vec::new();
+        let updated = cache_and_optimize_route_video(&library, "mock-1080p60", |p| {
+            progress_events.push(p);
         })
         .await
-        .expect("transcode 60fps");
+        .expect("transcode 1080p 60fps");
         server_task.abort();
 
+        let output_path = library.route_dir("mock-1080p60").join("video_60fps.mp4");
         assert_eq!(updated.video_file.as_deref(), Some("video_60fps.mp4"));
-        assert!(library
-            .route_dir("mock-60fps")
-            .join("video_60fps.mp4")
-            .is_file());
+        assert!(output_path.is_file());
         assert!(!library
-            .route_dir("mock-60fps")
+            .route_dir("mock-1080p60")
             .join("video_raw.mp4")
             .exists());
-        assert!(statuses.contains(&DownloadStatus::Extracting));
-        assert_eq!(statuses.last(), Some(&DownloadStatus::Ready));
+        assert!(!library
+            .route_dir("mock-1080p60")
+            .join(VIDEO_60FPS_TMP_FILENAME)
+            .exists());
+        assert!(progress_events
+            .iter()
+            .any(|p| p.status == DownloadStatus::Extracting
+                && p.message == "Upscale 1080p & fluidification 60 fps…"));
+        assert_eq!(
+            progress_events.last().map(|p| p.status),
+            Some(DownloadStatus::Ready)
+        );
 
         let favs = HashSet::new();
         let summary = library.build_summary(&updated, &favs, &[], Some("/media"));
         assert!(summary.video_cached_local);
         assert!(summary.video_optimized_60fps);
+
+        if let Ok(probe) = StdCommand::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=height,r_frame_rate",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&output_path)
+            .output()
+        {
+            if probe.status.success() {
+                let text = String::from_utf8_lossy(&probe.stdout);
+                let parts: Vec<&str> = text.trim().split(',').collect();
+                assert_eq!(parts.len(), 2, "unexpected ffprobe output: {text}");
+                let height: u32 = parts[0].trim().parse().expect("parse height");
+                assert!(height >= 1080, "expected height >= 1080, got {height}");
+                assert_eq!(parts[1].trim(), "60/1");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn optimize_local_video_file_cleans_up_tmp_on_failure() {
+        if !is_ffmpeg_available() {
+            return;
+        }
+        let dir = tempdir().expect("tempdir");
+        let bad_src = dir.path().join("corrupt.mp4");
+        std::fs::write(&bad_src, b"not-a-valid-mp4").expect("write bad mp4");
+
+        let mut forward = |_p: DownloadProgress| {};
+        let res = optimize_local_video_file(
+            &bad_src,
+            dir.path(),
+            10.0,
+            "corrupt-route",
+            85.0,
+            99.0,
+            &mut forward,
+        )
+        .await;
+        assert!(res.is_err());
+        assert!(!dir.path().join(VIDEO_60FPS_TMP_FILENAME).exists());
+        assert!(!dir.path().join(VIDEO_60FPS_FILENAME).exists());
     }
 }

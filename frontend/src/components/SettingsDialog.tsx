@@ -240,7 +240,7 @@ export function SettingsDialog({
                   Pause automatique
                 </label>
                 <p className="toggle-row-hint">
-                  Met la sortie en pause automatiquement dès que vous arrêtez de pédaler 5 secondes.
+                  Met la sortie en pause automatiquement dès que vous arrêtez de pédaler 3 secondes. Les pauses en cours de route sont comptées dans le résumé, la pause finale avant l'arrêt est ignorée.
                 </p>
               </div>
               <input

@@ -117,12 +117,39 @@ fn epm_video_sync_and_stopped_playback_rate() {
 
 #[tokio::test]
 async fn catalog_vangestel_zip_install_saves_video_and_thumbnail_and_emits_progress() {
+    let dir = tempdir().expect("tempdir");
+    let has_ffmpeg = veloway_core::is_ffmpeg_available();
+    let video_bytes: Vec<u8> = if has_ffmpeg {
+        let sample_mp4 = dir.path().join("zip_sample.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1:size=320x180:rate=25",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&sample_mp4)
+            .status()
+            .expect("generate sample mp4");
+        assert!(status.success());
+        std::fs::read(&sample_mp4).expect("read generated mp4")
+    } else {
+        b"fake-h264-mp4-data".to_vec()
+    };
+
     let mut zip_buf = std::io::Cursor::new(Vec::new());
     {
         let mut writer = zip::ZipWriter::new(&mut zip_buf);
         let options = zip::write::SimpleFileOptions::default();
         writer.start_file("ride.mp4", options).expect("start mp4");
-        writer.write_all(b"fake-h264-mp4-data").expect("write mp4");
+        writer.write_all(&video_bytes).expect("write mp4");
         writer.start_file("ride.epm", options).expect("start epm");
         writer
             .write_all(
@@ -206,7 +233,6 @@ async fn catalog_vangestel_zip_install_saves_video_and_thumbnail_and_emits_progr
         installed: false,
     };
 
-    let dir = tempdir().expect("tempdir");
     let library = RouteLibrary::new(dir.path().join("routes"));
     let statuses: Arc<Mutex<Vec<DownloadStatus>>> = Arc::new(Mutex::new(Vec::new()));
     let captured = statuses.clone();
@@ -222,15 +248,26 @@ async fn catalog_vangestel_zip_install_saves_video_and_thumbnail_and_emits_progr
 
     server_task.abort();
 
+    let expected_video = if has_ffmpeg {
+        "video_60fps.mp4"
+    } else {
+        "video.mp4"
+    };
     assert_eq!(manifest.id, "vg-col-de-rousset");
     assert_eq!(manifest.visual_mode, VisualMode::Video);
-    assert_eq!(manifest.video_file.as_deref(), Some("video.mp4"));
+    assert_eq!(manifest.video_file.as_deref(), Some(expected_video));
     assert_eq!(manifest.thumbnail_file.as_deref(), Some("thumb.jpg"));
     assert_eq!(
         manifest.thumbnail_url.as_deref(),
         Some(format!("http://{addr}/img/col_de_rousset_tn.jpg").as_str())
     );
-    assert!(library.route_dir(&manifest.id).join("video.mp4").exists());
+    assert!(library
+        .route_dir(&manifest.id)
+        .join(expected_video)
+        .exists());
+    if has_ffmpeg {
+        assert!(!library.route_dir(&manifest.id).join("video.mp4").exists());
+    }
     assert!(library.route_dir(&manifest.id).join("thumb.jpg").exists());
     assert!(manifest.points.iter().any(|p| p.video_sec.is_some()));
 

@@ -829,6 +829,9 @@ export function HomeScreen({
                           </span>
                           <span className="history-date">
                             {formatDateFr(record.startedAtIso)}
+                            {(record.pausedSec ?? 0) >= 1
+                              ? ` · Pause ${formatDuration(record.pausedSec ?? 0)}`
+                              : ""}
                           </span>
                         </div>
 

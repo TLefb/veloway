@@ -145,13 +145,6 @@ struct ImportZwoRequest {
     zwo_content: String,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CacheVideoRequest {
-    #[serde(default, alias = "smooth60fps", alias = "smooth_60fps")]
-    smooth_60fps: bool,
-}
-
 fn build_route_summary(
     library: &RouteLibrary,
     manifest: &RouteManifest,
@@ -382,10 +375,10 @@ fn spawn_engine_loop(state: SharedState) -> JoinHandle<()> {
             let reading = state.sensor_hub.reading();
             let (telemetry, trainer_cmd, should_emit) = {
                 let mut engine = state.engine.lock().await;
-                let was_running = engine.state() == RideState::Running;
+                let was_active = matches!(engine.state(), RideState::Running | RideState::Paused);
                 let (tel, cmd) = engine.tick(dt, &reading);
-                let is_running = tel.state == RideState::Running;
-                (tel, cmd, was_running || is_running)
+                let is_active = matches!(tel.state, RideState::Running | RideState::Paused);
+                (tel, cmd, was_active || is_active)
             };
 
             if let Some(cmd) = trainer_cmd {
@@ -597,14 +590,12 @@ async fn get_system_capabilities() -> Json<SystemCapabilities> {
 async fn cache_route_video(
     State(state): State<SharedState>,
     AxumPath(id): AxumPath<String>,
-    Json(req): Json<CacheVideoRequest>,
 ) -> Result<Json<RouteSummary>, ApiError> {
     let event_tx = state.event_tx.clone();
-    let manifest =
-        cache_and_optimize_route_video(&state.library, &id, req.smooth_60fps, move |progress| {
-            let _ = event_tx.send(ServerEvent::DownloadProgress { data: progress });
-        })
-        .await?;
+    let manifest = cache_and_optimize_route_video(&state.library, &id, move |progress| {
+        let _ = event_tx.send(ServerEvent::DownloadProgress { data: progress });
+    })
+    .await?;
 
     let _ = state.event_tx.send(ServerEvent::RoutesChanged);
 

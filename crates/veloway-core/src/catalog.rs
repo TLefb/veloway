@@ -2017,6 +2017,31 @@ where
             assign_slope_weighted_video_times(&mut points, est_duration);
         }
 
+        if let Some(raw_video_name) = video_file.as_deref() {
+            if crate::video_cache::is_ffmpeg_available() {
+                let raw_video_path = dir.join(raw_video_name);
+                let estimated_duration_sec = points
+                    .iter()
+                    .rev()
+                    .find_map(|p| p.video_sec)
+                    .filter(|&d| d.is_finite() && d > 1.0)
+                    .unwrap_or(1800.0);
+                let mut forward_progress = |p: DownloadProgress| on_progress(p);
+                let optimized_name = crate::video_cache::optimize_local_video_file(
+                    &raw_video_path,
+                    &dir,
+                    estimated_duration_sec,
+                    &entry.id,
+                    85.0,
+                    99.0,
+                    &mut forward_progress,
+                )
+                .await?;
+                let _ = fs::remove_file(&raw_video_path);
+                video_file = Some(optimized_name);
+            }
+        }
+
         if thumbnail_file.is_none() {
             if let Some(ref thumb_url) = scraped_thumb_url {
                 let thumb_client = reqwest::Client::builder()

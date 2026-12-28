@@ -41,10 +41,7 @@ interface StartRideDialogProps {
     slopeIntensityPct: number,
     options: { startDistanceM: number; workoutId: string | null }
   ) => void;
-  onCacheRouteVideo?: (
-    route: RouteSummary,
-    smooth60fps: boolean
-  ) => Promise<void>;
+  onCacheRouteVideo?: (route: RouteSummary) => Promise<void>;
   onDeleteRoute?: (route: RouteSummary) => Promise<void>;
 }
 
@@ -174,14 +171,14 @@ export function StartRideDialog({
     cachingProgress?.status === "downloading" ||
     cachingProgress?.status === "extracting";
 
-  const handleCacheVideo = async (smooth60fps: boolean) => {
+  const handleCacheVideo = async () => {
     if (!route || !onCacheRouteVideo || isCachingBusy) {
       return;
     }
     setCachingLocal(true);
     setCacheError(null);
     try {
-      await onCacheRouteVideo(route, smooth60fps);
+      await onCacheRouteVideo(route);
     } catch (err: unknown) {
       setCacheError(
         err instanceof Error
@@ -350,7 +347,7 @@ export function StartRideDialog({
                   {route.videoOptimized60fps ? (
                     <span className="video-cache-tag video-cache-tag--optimal">
                       <CheckIcon size={14} />
-                      <span>Vidéo locale 60 fps ✓</span>
+                      <span>Vidéo locale 1080p · 60 fps ✓</span>
                     </span>
                   ) : route.videoCachedLocal ? (
                     <>
@@ -363,13 +360,13 @@ export function StartRideDialog({
                           type="button"
                           className="btn btn--secondary btn--compact"
                           disabled={isCachingBusy || starting || deleting}
-                          onClick={() => void handleCacheVideo(true)}
+                          onClick={() => void handleCacheVideo()}
                         >
                           <DownloadIcon size={14} />
                           <span>
                             {isCachingBusy
-                              ? "Optimisation…"
-                              : "Fluidifier en 60 fps"}
+                              ? "Optimisation en cours…"
+                              : "Optimiser en 1080p · 60 fps"}
                           </span>
                         </button>
                       )}
@@ -378,21 +375,21 @@ export function StartRideDialog({
                     onCacheRouteVideo && (
                       <>
                         <span className="start-video-cache-hint">
-                          Lecture hors-ligne fluide sans saccades
+                          {ffmpegAvailable
+                            ? "Téléchargement local avec upscale 1080p & 60 fps auto"
+                            : "Lecture hors-ligne locale (installez ffmpeg pour le 1080p 60 fps auto)"}
                         </span>
                         <button
                           type="button"
                           className="btn btn--secondary btn--compact"
                           disabled={isCachingBusy || starting || deleting}
-                          onClick={() => void handleCacheVideo(ffmpegAvailable)}
+                          onClick={() => void handleCacheVideo()}
                         >
                           <DownloadIcon size={14} />
                           <span>
                             {isCachingBusy
-                              ? "Traitement en cours…"
-                              : ffmpegAvailable
-                                ? "Enregistrer & fluidifier (60 fps)"
-                                : "Enregistrer en local"}
+                              ? "Optimisation en cours…"
+                              : "Télécharger en local"}
                           </span>
                         </button>
                       </>

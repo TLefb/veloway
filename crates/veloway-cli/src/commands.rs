@@ -410,15 +410,11 @@ pub async fn cmd_catalog_download(data_dir: &Path, catalog_id: &str) -> Result<R
     Ok(manifest)
 }
 
-pub async fn cmd_optimize_video(
-    data_dir: &Path,
-    route_id: &str,
-    smooth_60fps: bool,
-) -> Result<RouteManifest> {
+pub async fn cmd_optimize_video(data_dir: &Path, route_id: &str) -> Result<RouteManifest> {
     let storage = Storage::new(data_dir.to_path_buf());
     let library = RouteLibrary::new(storage.routes_dir());
 
-    let manifest = cache_and_optimize_route_video(&library, route_id, smooth_60fps, |progress| {
+    let manifest = cache_and_optimize_route_video(&library, route_id, |progress| {
         println!("[{:>3.0}%] {}", progress.progress_pct, progress.message);
     })
     .await?;

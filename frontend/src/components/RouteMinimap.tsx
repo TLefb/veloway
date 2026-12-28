@@ -1,6 +1,5 @@
 import { useMemo, useState } from "react";
 import type { RoutePoint } from "../types";
-import { MapIcon } from "./Icons";
 
 interface RouteMinimapProps {
   points: RoutePoint[];
@@ -12,8 +11,9 @@ interface RouteMinimapProps {
 }
 
 const TILE_SIZE = 256;
-const MIN_ZOOM = 12;
-const MAX_ZOOM = 16;
+const MAP_ZOOM = 14;
+const MAP_WIDTH = 244;
+const MAP_HEIGHT = 168;
 
 function projectWebMercator(lat: number, lon: number, zoom: number): [number, number] {
   const clampedLat = Math.max(-85.0511, Math.min(85.0511, lat));
@@ -68,10 +68,6 @@ export function RouteMinimap({
   distanceM,
   ghostDistanceM,
 }: RouteMinimapProps) {
-  const [visible, setVisible] = useState(true);
-  const [expanded, setExpanded] = useState(false);
-  const [zoom, setZoom] = useState(14);
-  const [mapStyle, setMapStyle] = useState<"street" | "satellite">("street");
   const [useOsmFallback, setUseOsmFallback] = useState(false);
 
   const hasValidCoords = useMemo(() => {
@@ -104,23 +100,9 @@ export function RouteMinimap({
     return null;
   }
 
-  if (!visible) {
-    return (
-      <div className="minimap-collapsed">
-        <button
-          type="button"
-          className="minimap-pill-btn"
-          onClick={() => setVisible(true)}
-        >
-          <MapIcon size={15} />
-          <span>Carte</span>
-        </button>
-      </div>
-    );
-  }
-
-  const width = expanded ? 344 : 244;
-  const height = expanded ? 236 : 168;
+  const zoom = MAP_ZOOM;
+  const width = MAP_WIDTH;
+  const height = MAP_HEIGHT;
   const centerLat =
     Math.abs(riderLat) > 0.001 || Math.abs(riderLon) > 0.001
       ? riderLat
@@ -149,11 +131,9 @@ export function RouteMinimap({
       const wrappedTx = ((tx % maxTile) + maxTile) % maxTile;
       const url = useOsmFallback
         ? `https://tile.openstreetmap.org/${zoom}/${wrappedTx}/${ty}.png`
-        : mapStyle === "satellite"
-          ? `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${zoom}/${ty}/${wrappedTx}`
-          : `https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/${zoom}/${ty}/${wrappedTx}`;
+        : `https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/${zoom}/${ty}/${wrappedTx}`;
       tiles.push({
-        key: `${zoom}-${wrappedTx}-${ty}-${useOsmFallback ? "osm" : mapStyle}`,
+        key: `${zoom}-${wrappedTx}-${ty}-${useOsmFallback ? "osm" : "street"}`,
         url,
         left: tx * TILE_SIZE - originX,
         top: ty * TILE_SIZE - originY,
@@ -200,10 +180,7 @@ export function RouteMinimap({
   const normalizedHeading = ((bearingDeg % 360) + 360) % 360;
 
   return (
-    <aside
-      className={`minimap-widget ${expanded ? "minimap-widget--expanded" : ""}`}
-      aria-label="Carte du parcours"
-    >
+    <aside className="minimap-widget" aria-label="Carte du parcours">
       <div className="minimap-viewport" style={{ width, height }}>
         <div className="minimap-tiles" aria-hidden="true">
           {tiles.map((tile) => (
@@ -308,51 +285,6 @@ export function RouteMinimap({
             <circle cx="0" cy="0" r="5" fill="#2563EB" />
           </g>
         </svg>
-
-        <div className="minimap-controls">
-          <button
-            type="button"
-            className="minimap-ctrl-btn"
-            aria-label="Zoomer sur la carte"
-            disabled={zoom >= MAX_ZOOM}
-            onClick={() => setZoom((z) => Math.min(MAX_ZOOM, z + 1))}
-          >
-            +
-          </button>
-          <button
-            type="button"
-            className="minimap-ctrl-btn"
-            aria-label="Dézoomer sur la carte"
-            disabled={zoom <= MIN_ZOOM}
-            onClick={() => setZoom((z) => Math.max(MIN_ZOOM, z - 1))}
-          >
-            −
-          </button>
-          <button
-            type="button"
-            className="minimap-ctrl-btn minimap-ctrl-btn--wide"
-            onClick={() =>
-              setMapStyle((prev) => (prev === "street" ? "satellite" : "street"))
-            }
-          >
-            {mapStyle === "street" ? "Satellite" : "Plan"}
-          </button>
-          <button
-            type="button"
-            className="minimap-ctrl-btn minimap-ctrl-btn--wide"
-            onClick={() => setExpanded((prev) => !prev)}
-          >
-            {expanded ? "Réduire" : "Agrandir"}
-          </button>
-          <button
-            type="button"
-            className="minimap-ctrl-btn"
-            aria-label="Masquer la carte"
-            onClick={() => setVisible(false)}
-          >
-            ×
-          </button>
-        </div>
 
         <span className="minimap-attribution">
           {useOsmFallback ? "© OpenStreetMap" : "© Esri · OpenStreetMap"}
