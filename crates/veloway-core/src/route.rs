@@ -81,6 +81,35 @@ fn interpolate_bearing(b0: f64, b1: f64, t: f64) -> f64 {
     (b0 + diff * t).rem_euclid(360.0)
 }
 
+fn interpolate_video_sec_at(points: &[RoutePoint], dist_m: f64) -> Option<f64> {
+    if points.is_empty() {
+        return None;
+    }
+    if points.len() == 1 {
+        return points[0].video_sec;
+    }
+    let min_d = points[0].dist_m;
+    let max_d = points[points.len() - 1].dist_m;
+    let clamped_d = dist_m.clamp(min_d, max_d);
+    let upper = points.partition_point(|p| p.dist_m <= clamped_d);
+    let i1 = upper.clamp(1, points.len() - 1);
+    let i0 = i1 - 1;
+    let p0 = &points[i0];
+    let p1 = &points[i1];
+    let span = p1.dist_m - p0.dist_m;
+    let t = if span > 1e-6 {
+        ((clamped_d - p0.dist_m) / span).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    match (p0.video_sec, p1.video_sec) {
+        (Some(v0), Some(v1)) => Some(v0 + (v1 - v0) * t),
+        (Some(v0), None) => Some(v0),
+        (None, Some(v1)) => Some(v1),
+        (None, None) => None,
+    }
+}
+
 pub fn sample_at_distance(points: &[RoutePoint], dist_m: f64) -> Option<SampledPoint> {
     if points.is_empty() {
         return None;
@@ -118,21 +147,46 @@ pub fn sample_at_distance(points: &[RoutePoint], dist_m: f64) -> Option<SampledP
         0.0
     };
 
-    let (video_sec, local_filmed_speed_mps) = match (p0.video_sec, p1.video_sec) {
+    let video_sec = match (p0.video_sec, p1.video_sec) {
+        (Some(v0), Some(v1)) => Some(v0 + (v1 - v0) * t),
+        (Some(v0), None) => Some(v0),
+        (None, Some(v1)) => Some(v1),
+        (None, None) => None,
+    };
+
+    let d_lo = (clamped_d - 60.0).max(min_d);
+    let d_hi = (clamped_d + 60.0).min(max_d);
+    let window_span = d_hi - d_lo;
+    let window_speed = if window_span > 1e-3 {
+        match (
+            interpolate_video_sec_at(points, d_lo),
+            interpolate_video_sec_at(points, d_hi),
+        ) {
+            (Some(v_lo), Some(v_hi)) => {
+                let dv = v_hi - v_lo;
+                if dv > 1e-3 {
+                    Some((window_span / dv).clamp(0.8, 25.0))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let local_filmed_speed_mps = window_speed.or_else(|| match (p0.video_sec, p1.video_sec) {
         (Some(v0), Some(v1)) => {
-            let v = v0 + (v1 - v0) * t;
             let dv = v1 - v0;
-            let speed = if dv > 1e-4 && span > 1e-4 {
-                Some((span / dv).clamp(0.5, 30.0))
+            if dv > 1e-4 && span > 1e-4 {
+                Some((span / dv).clamp(0.8, 25.0))
             } else {
                 None
-            };
-            (Some(v), speed)
+            }
         }
-        (Some(v0), None) => (Some(v0), None),
-        (None, Some(v1)) => (Some(v1), None),
-        (None, None) => (None, None),
-    };
+        _ => None,
+    });
 
     let mut best_near: Option<(f64, &str)> = None;
     let mut back_idx = i0;
@@ -1475,6 +1529,18 @@ impl RouteLibrary {
                 ));
             }
         }
+        if remote.starts_with("youtube://") {
+            return Some(remote.to_string());
+        }
+        if remote.starts_with("http://") || remote.starts_with("https://") {
+            if let Some(base) = media_base_url {
+                return Some(format!(
+                    "{}/remote-stream/{}",
+                    base.trim_end_matches('/'),
+                    manifest.id
+                ));
+            }
+        }
         Some(remote.to_string())
     }
 
@@ -1488,6 +1554,13 @@ impl RouteLibrary {
         let ride_count = history.iter().filter(|r| r.route_id == manifest.id).count() as u32;
         let best = select_best_ride(history, &manifest.id, manifest.distance_m);
         let thumbnail_url = self.resolve_thumbnail_url(manifest, media_base_url);
+        let route_dir = self.route_dir(&manifest.id);
+        let video_cached_local = manifest
+            .video_file
+            .as_deref()
+            .is_some_and(|file| route_dir.join(file).is_file());
+        let video_optimized_60fps =
+            video_cached_local && manifest.video_file.as_deref() == Some("video_60fps.mp4");
 
         RouteSummary {
             id: manifest.id.clone(),
@@ -1507,6 +1580,8 @@ impl RouteLibrary {
             ride_count,
             profile_preview: build_profile_preview(&manifest.points, 48),
             resume_distance_m: None,
+            video_cached_local,
+            video_optimized_60fps,
         }
     }
 
@@ -1668,8 +1743,10 @@ mod tests {
         );
         assert_eq!(
             detail.video_url.as_deref(),
-            Some("https://videos.incyclist-cdn.com/FR_Landes.mp4")
+            Some("/media/remote-stream/test-route")
         );
+        assert!(!detail.summary.video_cached_local);
+        assert!(!detail.summary.video_optimized_60fps);
 
         fs::write(route_dir.join("thumb.jpg"), b"jpg").expect("write jpg");
         fs::write(route_dir.join("video.mp4"), b"mp4").expect("write mp4");
@@ -1685,7 +1762,20 @@ mod tests {
             detail_local.video_url.as_deref(),
             Some("/media/test-route/video.mp4")
         );
+        assert!(detail_local.summary.video_cached_local);
+        assert!(!detail_local.summary.video_optimized_60fps);
 
+        fs::write(route_dir.join("video_60fps.mp4"), b"mp4").expect("write 60fps mp4");
+        manifest.video_file = Some("video_60fps.mp4".to_string());
+        let detail_60fps = library.build_detail(&manifest, &favs, &[], Some("/media"));
+        assert!(detail_60fps.summary.video_cached_local);
+        assert!(detail_60fps.summary.video_optimized_60fps);
+        assert_eq!(
+            detail_60fps.video_url.as_deref(),
+            Some("/media/test-route/video_60fps.mp4")
+        );
+
+        manifest.video_file = Some("video.mp4".to_string());
         let detail_no_base = library.build_detail(&manifest, &favs, &[], None);
         assert_eq!(
             detail_no_base.summary.thumbnail_url.as_deref(),
@@ -1952,5 +2042,45 @@ mod tests {
             .expect("import gpx");
         assert!(manifest.points.len() >= 40);
         assert!((manifest.points[1].dist_m - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sample_at_distance_120m_window_resists_single_point_timestamp_jitter() {
+        let mut points = Vec::new();
+        for i in 0..=40 {
+            let dist_m = (i as f64) * 10.0;
+            let mut video_sec = dist_m / 8.0;
+            if i == 20 {
+                video_sec += 0.9;
+            }
+            points.push(RoutePoint {
+                dist_m,
+                lat: 45.0,
+                lon: 6.0,
+                alt_m: 500.0,
+                grade_pct: 4.0,
+                bearing_deg: 0.0,
+                video_sec: Some(video_sec),
+                pano_url: None,
+            });
+        }
+
+        let sampled_at_jitter = sample_at_distance(&points, 200.0).expect("sample at 200m");
+        let speed = sampled_at_jitter
+            .local_filmed_speed_mps
+            .expect("filmed speed");
+        assert!(
+            (speed - 8.0).abs() < 0.05,
+            "expected smoothed speed near 8.0 m/s, got {speed}"
+        );
+
+        let sampled_neighbor = sample_at_distance(&points, 205.0).expect("sample at 205m");
+        let speed_neighbor = sampled_neighbor
+            .local_filmed_speed_mps
+            .expect("filmed speed neighbor");
+        assert!(
+            (speed_neighbor - 8.0).abs() < 0.05,
+            "expected smoothed neighbor speed near 8.0 m/s, got {speed_neighbor}"
+        );
     }
 }

@@ -19,7 +19,7 @@ use crate::{Result, VelowayError};
 const STOPPED_SPEED_KMH: f64 = 0.5;
 const MIN_VIDEO_RATE: f64 = 0.25;
 const MAX_VIDEO_RATE: f64 = 2.5;
-const PLAYBACK_RATE_EMA_ALPHA: f64 = 0.25;
+const PLAYBACK_RATE_EMA_ALPHA: f64 = 0.12;
 const FTMS_INTERVAL_SEC: f64 = 1.0;
 const SAMPLE_INTERVAL_SEC: f64 = 1.0;
 const LIVE_GAIN_HYSTERESIS_M: f64 = 1.5;

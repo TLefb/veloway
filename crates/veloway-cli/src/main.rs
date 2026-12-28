@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 use veloway_cli::commands::{
     cmd_catalog_download, cmd_catalog_list, cmd_from_youtube, cmd_import_gpx, cmd_import_rlv,
-    cmd_list, cmd_seed_demo,
+    cmd_list, cmd_optimize_video, cmd_seed_demo,
 };
 use veloway_cli::resolve_data_dir;
 use veloway_cli::server::{run_server, ServerConfig};
@@ -78,6 +78,13 @@ enum Commands {
     Catalog {
         #[command(subcommand)]
         action: CatalogCommands,
+    },
+    OptimizeVideo {
+        route_id: String,
+        #[arg(long)]
+        no_smooth: bool,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
     },
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
@@ -183,6 +190,13 @@ async fn main() -> Result<()> {
                 cmd_catalog_download(&resolve_data_dir(data_dir), &id).await?;
             }
         },
+        Commands::OptimizeVideo {
+            route_id,
+            no_smooth,
+            data_dir,
+        } => {
+            cmd_optimize_video(&resolve_data_dir(data_dir), &route_id, !no_smooth).await?;
+        }
         Commands::Serve {
             host,
             port,

@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use veloway_core::catalog::{curated_catalog_entries, fetch_catalog, install_catalog_entry};
 use veloway_core::{
-    assign_slope_weighted_video_times, compute_grades_and_gain, ensure_demo_routes,
-    ensure_starter_routes, french_youtube_catalog_entries, generate_route_thumbnail_svg,
-    parse_epm_or_rlv_xml, parse_gpx, slugify, PanoramaxClient, RouteLibrary, RouteManifest,
-    Storage, VisualMode,
+    assign_slope_weighted_video_times, cache_and_optimize_route_video, compute_grades_and_gain,
+    ensure_demo_routes, ensure_starter_routes, french_youtube_catalog_entries,
+    generate_route_thumbnail_svg, parse_epm_or_rlv_xml, parse_gpx, slugify, PanoramaxClient,
+    RouteLibrary, RouteManifest, Storage, VisualMode,
 };
 
 use crate::video::{
@@ -406,6 +406,27 @@ pub async fn cmd_catalog_download(data_dir: &Path, catalog_id: &str) -> Result<R
         manifest.id,
         manifest.distance_m / 1000.0,
         manifest.elevation_gain_m
+    );
+    Ok(manifest)
+}
+
+pub async fn cmd_optimize_video(
+    data_dir: &Path,
+    route_id: &str,
+    smooth_60fps: bool,
+) -> Result<RouteManifest> {
+    let storage = Storage::new(data_dir.to_path_buf());
+    let library = RouteLibrary::new(storage.routes_dir());
+
+    let manifest = cache_and_optimize_route_video(&library, route_id, smooth_60fps, |progress| {
+        println!("[{:>3.0}%] {}", progress.progress_pct, progress.message);
+    })
+    .await?;
+
+    println!(
+        "Vidéo locale optimisée pour {} : {}",
+        manifest.id,
+        manifest.video_file.as_deref().unwrap_or("video.mp4")
     );
     Ok(manifest)
 }

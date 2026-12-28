@@ -1,8 +1,9 @@
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use flate2::read::DeflateDecoder;
@@ -10,6 +11,7 @@ use futures::stream::{Stream, TryStreamExt};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use serde::{Deserialize, Serialize};
+use tokio::sync::{watch, Mutex};
 
 use crate::demo::generate_route_thumbnail_svg;
 use crate::elevation::{assign_slope_weighted_video_times, compute_grades_and_gain};
@@ -19,6 +21,9 @@ use crate::{Result, VelowayError};
 
 pub const ZIP_STREAM_CONFIG_FILE: &str = "zip_stream.json";
 pub const MAX_OPEN_RANGE_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+pub const CACHE_CHUNK_SIZE: u64 = 4 * 1024 * 1024;
+pub const MAX_SERVED_SLICE: u64 = 4 * 1024 * 1024;
+const MAX_CACHED_CHUNKS: usize = 6;
 const EOCD_SIGNATURE: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
 const ZIP64_LOCATOR_SIGNATURE: [u8; 4] = [0x50, 0x4b, 0x06, 0x07];
 const ZIP64_EOCD_SIGNATURE: [u8; 4] = [0x50, 0x4b, 0x06, 0x06];
@@ -203,6 +208,293 @@ fn shared_proxy_client() -> &'static reqwest::Client {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedRangeSlice {
+    pub start: u64,
+    pub end: u64,
+    pub total: u64,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ChunkKey {
+    url: String,
+    base_offset: u64,
+    chunk_idx: u64,
+}
+
+struct ChunkCacheInner {
+    chunks: VecDeque<(ChunkKey, Arc<Vec<u8>>)>,
+    in_flight: HashMap<ChunkKey, watch::Receiver<bool>>,
+    content_lengths: HashMap<String, u64>,
+}
+
+pub struct RemoteChunkCache {
+    inner: Mutex<ChunkCacheInner>,
+    chunk_size: u64,
+    max_chunks: usize,
+}
+
+impl Default for RemoteChunkCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RemoteChunkCache {
+    pub fn new() -> Self {
+        Self::with_config(CACHE_CHUNK_SIZE, MAX_CACHED_CHUNKS)
+    }
+
+    pub fn with_config(chunk_size: u64, max_chunks: usize) -> Self {
+        Self {
+            inner: Mutex::new(ChunkCacheInner {
+                chunks: VecDeque::new(),
+                in_flight: HashMap::new(),
+                content_lengths: HashMap::new(),
+            }),
+            chunk_size: chunk_size.max(1),
+            max_chunks: max_chunks.max(1),
+        }
+    }
+
+    pub async fn probe_content_length(&self, url: &str) -> Result<u64> {
+        {
+            let guard = self.inner.lock().await;
+            if let Some(&len) = guard.content_lengths.get(url) {
+                return Ok(len);
+            }
+        }
+        let len = fetch_remote_zip_total_size(shared_proxy_client(), url).await?;
+        let mut guard = self.inner.lock().await;
+        guard.content_lengths.insert(url.to_string(), len);
+        Ok(len)
+    }
+
+    async fn is_cached_or_in_flight(&self, key: &ChunkKey) -> bool {
+        let guard = self.inner.lock().await;
+        if guard.chunks.iter().any(|(k, _)| k == key) {
+            return true;
+        }
+        guard
+            .in_flight
+            .get(key)
+            .is_some_and(|rx| rx.has_changed().is_ok())
+    }
+
+    async fn get_or_fetch_chunk(
+        self: &Arc<Self>,
+        url: &str,
+        base_offset: u64,
+        total_len: u64,
+        chunk_idx: u64,
+    ) -> Result<Arc<Vec<u8>>> {
+        let chunk_start = chunk_idx.saturating_mul(self.chunk_size);
+        if chunk_start >= total_len {
+            return Err(VelowayError::InvalidRoute(
+                "Plage d'octets hors limites".to_string(),
+            ));
+        }
+        let chunk_end = chunk_start
+            .saturating_add(self.chunk_size.saturating_sub(1))
+            .min(total_len - 1);
+        let key = ChunkKey {
+            url: url.to_string(),
+            base_offset,
+            chunk_idx,
+        };
+
+        loop {
+            let tx = {
+                let mut guard = self.inner.lock().await;
+                if let Some(pos) = guard.chunks.iter().position(|(k, _)| k == &key) {
+                    if let Some((existing_key, data)) = guard.chunks.remove(pos) {
+                        guard.chunks.push_back((existing_key, data.clone()));
+                        return Ok(data);
+                    }
+                }
+                if let Some(existing_rx) = guard.in_flight.get(&key) {
+                    if existing_rx.has_changed().is_ok() {
+                        let mut wait_rx = existing_rx.clone();
+                        drop(guard);
+                        let _ = wait_rx.wait_for(|&done| done).await;
+                        continue;
+                    }
+                    guard.in_flight.remove(&key);
+                }
+                let (tx, rx) = watch::channel(false);
+                guard.in_flight.insert(key.clone(), rx);
+                tx
+            };
+
+            let abs_start = base_offset.saturating_add(chunk_start);
+            let abs_end = base_offset.saturating_add(chunk_end);
+            let fetched =
+                fetch_remote_chunk_bytes(shared_proxy_client(), url, abs_start, abs_end).await;
+
+            match fetched {
+                Ok(bytes) => {
+                    let arc = Arc::new(bytes);
+                    {
+                        let mut guard = self.inner.lock().await;
+                        guard.in_flight.remove(&key);
+                        if let Some(pos) = guard.chunks.iter().position(|(k, _)| k == &key) {
+                            guard.chunks.remove(pos);
+                        }
+                        while guard.chunks.len() >= self.max_chunks {
+                            guard.chunks.pop_front();
+                        }
+                        guard.chunks.push_back((key, arc.clone()));
+                    }
+                    let _ = tx.send(true);
+                    return Ok(arc);
+                }
+                Err(err) => {
+                    {
+                        let mut guard = self.inner.lock().await;
+                        guard.in_flight.remove(&key);
+                    }
+                    let _ = tx.send(true);
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    fn spawn_prefetch(self: &Arc<Self>, url: String, base_offset: u64, total_len: u64, idx: u64) {
+        if idx.saturating_mul(self.chunk_size) >= total_len {
+            return;
+        }
+        let cache = Arc::clone(self);
+        tokio::spawn(async move {
+            let key = ChunkKey {
+                url: url.clone(),
+                base_offset,
+                chunk_idx: idx,
+            };
+            if cache.is_cached_or_in_flight(&key).await {
+                return;
+            }
+            let _ = cache
+                .get_or_fetch_chunk(&url, base_offset, total_len, idx)
+                .await;
+        });
+    }
+
+    pub async fn read_cached_slice(
+        self: &Arc<Self>,
+        url: &str,
+        base_offset: u64,
+        total_len: u64,
+        start: u64,
+        end: u64,
+    ) -> Result<CachedRangeSlice> {
+        if total_len == 0 || start > end || end >= total_len {
+            return Err(VelowayError::InvalidRoute(
+                "Plage d'octets invalide pour le cache vidéo".to_string(),
+            ));
+        }
+
+        let capped_end = end
+            .min(start.saturating_add(MAX_SERVED_SLICE.saturating_sub(1)))
+            .min(total_len - 1);
+        let first_chunk = start / self.chunk_size;
+        let last_chunk = capped_end / self.chunk_size;
+        let expected_len = (capped_end - start + 1) as usize;
+        let mut out = Vec::with_capacity(expected_len);
+
+        for chunk_idx in first_chunk..=last_chunk {
+            let chunk = self
+                .get_or_fetch_chunk(url, base_offset, total_len, chunk_idx)
+                .await?;
+            let chunk_base = chunk_idx.saturating_mul(self.chunk_size);
+            let chunk_end_excl = chunk_base.saturating_add(chunk.len() as u64);
+            let slice_start = start.saturating_sub(chunk_base) as usize;
+            let slice_end_excl = (capped_end + 1)
+                .min(chunk_end_excl)
+                .saturating_sub(chunk_base) as usize;
+            if slice_start < slice_end_excl && slice_end_excl <= chunk.len() {
+                out.extend_from_slice(&chunk[slice_start..slice_end_excl]);
+            }
+        }
+
+        if out.is_empty() {
+            return Err(VelowayError::InvalidRoute(
+                "Flux vidéo distant vide pour la plage demandée".to_string(),
+            ));
+        }
+
+        let next_chunk = last_chunk.saturating_add(1);
+        self.spawn_prefetch(url.to_string(), base_offset, total_len, next_chunk);
+
+        let actual_end = start.saturating_add((out.len() as u64).saturating_sub(1));
+        Ok(CachedRangeSlice {
+            start,
+            end: actual_end,
+            total: total_len,
+            data: out,
+        })
+    }
+}
+
+fn shared_chunk_cache() -> &'static Arc<RemoteChunkCache> {
+    static CACHE: OnceLock<Arc<RemoteChunkCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Arc::new(RemoteChunkCache::new()))
+}
+
+pub async fn probe_remote_content_length(url: &str) -> Result<u64> {
+    shared_chunk_cache().probe_content_length(url).await
+}
+
+pub async fn read_zip_or_remote_slice(
+    url: &str,
+    base_offset: u64,
+    total_len: u64,
+    range_header: Option<&str>,
+) -> Result<CachedRangeSlice> {
+    match parse_zip_range_header(range_header, total_len, MAX_SERVED_SLICE) {
+        ZipRangeResult::Unsatisfiable { .. } => Err(VelowayError::InvalidRoute(
+            "Plage d'octets hors limites".to_string(),
+        )),
+        ZipRangeResult::Partial { start, end, .. } => {
+            shared_chunk_cache()
+                .read_cached_slice(url, base_offset, total_len, start, end)
+                .await
+        }
+    }
+}
+
+async fn fetch_remote_chunk_bytes(
+    client: &reqwest::Client,
+    url: &str,
+    abs_start: u64,
+    abs_end: u64,
+) -> Result<Vec<u8>> {
+    let resp = client
+        .get(url)
+        .header(
+            reqwest::header::RANGE,
+            format!("bytes={abs_start}-{abs_end}"),
+        )
+        .send()
+        .await?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        return Ok(resp.bytes().await?.to_vec());
+    }
+    if status == reqwest::StatusCode::OK {
+        let bytes = resp.bytes().await?;
+        let end_excl = abs_end.saturating_add(1) as usize;
+        let start_idx = abs_start as usize;
+        if start_idx < end_excl && end_excl <= bytes.len() {
+            return Ok(bytes[start_idx..end_excl].to_vec());
+        }
+    }
+    Err(VelowayError::InvalidRoute(format!(
+        "Le serveur vidéo distant ne supporte pas HTTP Range (HTTP {status})"
+    )))
 }
 
 pub async fn open_zip_range_stream(
@@ -530,16 +822,28 @@ async fn fetch_remote_zip_total_size(client: &reqwest::Client, url: &str) -> Res
         .get(reqwest::header::CONTENT_RANGE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    content_range
+    if let Some(total) = content_range
         .rsplit('/')
         .next()
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|&n| n > 0)
-        .ok_or_else(|| {
-            VelowayError::InvalidRoute(
-                "Impossible de déterminer la taille de l'archive ZIP distante".to_string(),
-            )
-        })
+    {
+        return Ok(total);
+    }
+    if resp.status() == reqwest::StatusCode::OK {
+        if let Some(len) = resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&n| n > 0)
+        {
+            return Ok(len);
+        }
+    }
+    Err(VelowayError::InvalidRoute(
+        "Impossible de déterminer la taille de l'archive ZIP distante".to_string(),
+    ))
 }
 
 async fn fetch_and_extract_small_entry(
@@ -965,5 +1269,91 @@ mod tests {
             load_zip_stream_config(&library.route_dir(&manifest.id)).expect("saved cfg");
         assert_eq!(saved_cfg.offset, expected_offset);
         assert_eq!(saved_cfg.length, mp4_payload.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn remote_chunk_cache_slices_and_prefetches_next_chunk() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let payload: Vec<u8> = (0..160_000usize).map(|i| ((i * 31) % 251) as u8).collect();
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let counter_for_server = Arc::clone(&request_count);
+        let server_bytes = payload.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&req_buf[..n]);
+                let is_head = req_text.starts_with("HEAD ");
+                let range_line = req_text
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                    .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()));
+
+                if is_head {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        server_bytes.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                } else if let Some(range) = range_line {
+                    counter_for_server.fetch_add(1, Ordering::SeqCst);
+                    let parsed = parse_zip_range_header(
+                        Some(&range),
+                        server_bytes.len() as u64,
+                        MAX_OPEN_RANGE_CHUNK_BYTES,
+                    );
+                    if let ZipRangeResult::Partial { start, end, total } = parsed {
+                        let slice = &server_bytes[start as usize..=end as usize];
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(slice).await;
+                    }
+                }
+            }
+        });
+
+        let url = format!("http://{addr}/video.mp4");
+        let cache = Arc::new(RemoteChunkCache::with_config(65_536, 4));
+        let total = cache.probe_content_length(&url).await.expect("probe len");
+        assert_eq!(total, payload.len() as u64);
+
+        let first = cache
+            .read_cached_slice(&url, 0, total, 1_000, 11_000)
+            .await
+            .expect("first slice");
+        assert_eq!(first.start, 1_000);
+        assert_eq!(first.end, 11_000);
+        assert_eq!(first.data, payload[1_000..=11_000]);
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let hits_after_prefetch = request_count.load(Ordering::SeqCst);
+        assert_eq!(hits_after_prefetch, 2);
+
+        let second = cache
+            .read_cached_slice(&url, 0, total, 70_000, 90_000)
+            .await
+            .expect("second slice served from prefetched chunk");
+        assert_eq!(second.data, payload[70_000..=90_000]);
+
+        let cross_boundary = cache
+            .read_cached_slice(&url, 0, total, 60_000, 72_000)
+            .await
+            .expect("cross boundary slice");
+        assert_eq!(cross_boundary.data, payload[60_000..=72_000]);
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(request_count.load(Ordering::SeqCst), 3);
+
+        server_task.abort();
     }
 }

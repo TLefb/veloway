@@ -16,7 +16,7 @@ use veloway_cli::server::{build_server, ServerConfig, ServerRuntime};
 use veloway_core::{
     Difficulty, ExportedRideFile, GhostConfig, RideRecord, RideState, RideTelemetry, RouteDetail,
     RouteLibrary, RouteManifest, RoutePoint, RouteSummary, SensorState, SimulatorInput, Storage,
-    UserProfile, VisualMode, WorkoutPreset,
+    SystemCapabilities, UserProfile, VisualMode, WorkoutPreset,
 };
 
 struct TestServer {
@@ -806,7 +806,12 @@ async fn remote_video_and_thumbnail_urls_are_preserved_in_api_responses() {
         .await
         .expect("detail json");
     assert_eq!(detail.summary.thumbnail_url.as_deref(), Some(remote_thumb));
-    assert_eq!(detail.video_url.as_deref(), Some(remote_video));
+    assert_eq!(
+        detail.video_url.as_deref(),
+        Some("/media/remote-stream/streaming-col-test")
+    );
+    assert!(!detail.summary.video_cached_local);
+    assert!(!detail.summary.video_optimized_60fps);
 
     server.shutdown();
 }
@@ -1319,5 +1324,169 @@ async fn resistance_test_weekly_goal_clamping_and_history_deletion_api() {
         .expect("history after json");
     assert!(persisted.is_empty());
 
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn system_capabilities_remote_stream_and_cache_video_api_work() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mp4_body: Vec<u8> = (0..12_288usize).map(|i| ((i * 17) % 251) as u8).collect();
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let upstream_addr = upstream_listener.local_addr().expect("addr");
+    let upstream_bytes = mp4_body.clone();
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = upstream_listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let is_head = req.starts_with("HEAD ");
+            let range = req
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()));
+
+            if is_head {
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    upstream_bytes.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+            } else if let Some(r) = range {
+                if let Some((s, e)) = r.strip_prefix("bytes=").and_then(|x| x.split_once('-')) {
+                    let start: usize = s.parse().unwrap_or(0);
+                    let end: usize = e
+                        .parse()
+                        .unwrap_or(upstream_bytes.len() - 1)
+                        .min(upstream_bytes.len() - 1);
+                    let slice = &upstream_bytes[start..=end];
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        upstream_bytes.len(),
+                        slice.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(slice).await;
+                }
+            } else {
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    upstream_bytes.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&upstream_bytes).await;
+            }
+        }
+    });
+
+    let dir = tempdir().expect("tempdir");
+    let storage = Storage::new(dir.path().to_path_buf());
+    let library = RouteLibrary::new(storage.routes_dir());
+    let route_id = "remote-cache-route";
+    let manifest = RouteManifest {
+        id: route_id.to_string(),
+        name: "Remote Cache Test".to_string(),
+        region: "Alpes".to_string(),
+        country: "France".to_string(),
+        visual_mode: VisualMode::Video,
+        distance_m: 1000.0,
+        elevation_gain_m: 50.0,
+        max_grade_pct: 5.0,
+        avg_grade_pct: 3.0,
+        difficulty: Difficulty::Plat,
+        video_file: None,
+        video_url: Some(format!("http://{upstream_addr}/remote.mp4")),
+        thumbnail_file: None,
+        thumbnail_url: None,
+        points: vec![],
+    };
+    library.save_manifest(&manifest).expect("save manifest");
+
+    let config = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        data_dir: dir.path().to_path_buf(),
+        simulator: true,
+        static_dir: None,
+        offline_seed: true,
+    };
+    let server = TestServer::start(config).await;
+    let client = reqwest::Client::new();
+    let base = server.base_url();
+
+    let caps: SystemCapabilities = client
+        .get(format!("{base}/api/system/capabilities"))
+        .send()
+        .await
+        .expect("capabilities")
+        .error_for_status()
+        .expect("capabilities ok")
+        .json()
+        .await
+        .expect("capabilities json");
+    let _ = caps.ffmpeg_available;
+
+    let head_resp = client
+        .head(format!("{base}/media/remote-stream/{route_id}"))
+        .send()
+        .await
+        .expect("remote head");
+    assert_eq!(head_resp.status(), StatusCode::OK);
+    assert_eq!(
+        head_resp
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+        Some(mp4_body.len().to_string().as_str())
+    );
+
+    let part_resp = client
+        .get(format!("{base}/media/remote-stream/{route_id}"))
+        .header(RANGE, "bytes=100-599")
+        .send()
+        .await
+        .expect("remote get range");
+    assert_eq!(part_resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        part_resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("bytes 100-599/{}", mp4_body.len()).as_str())
+    );
+    let body = part_resp.bytes().await.expect("remote body");
+    assert_eq!(&body[..], &mp4_body[100..=599]);
+
+    let cached: RouteSummary = client
+        .post(format!("{base}/api/routes/{route_id}/cache-video"))
+        .json(&json!({ "smooth60fps": false }))
+        .send()
+        .await
+        .expect("cache video")
+        .error_for_status()
+        .expect("cache ok")
+        .json()
+        .await
+        .expect("cache json");
+    assert!(cached.video_cached_local);
+    assert!(!cached.video_optimized_60fps);
+
+    let detail: RouteDetail = client
+        .get(format!("{base}/api/routes/{route_id}"))
+        .send()
+        .await
+        .expect("detail after cache")
+        .json()
+        .await
+        .expect("detail json");
+    assert_eq!(
+        detail.video_url.as_deref(),
+        Some("/media/remote-cache-route/video.mp4")
+    );
+
+    upstream_task.abort();
     server.shutdown();
 }
