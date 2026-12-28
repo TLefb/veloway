@@ -64,21 +64,23 @@ jobs:
         working-directory: frontend
         run: pnpm install --frozen-lockfile && pnpm exec tsc --noEmit && pnpm build
 
-  release-windows:
-    name: Windows — Signed Installer & GitHub Release
-    needs: verify
+  build-windows:
+    name: Windows — Signed Installer Build
     runs-on: windows-latest
-    permissions:
-      contents: write
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-tauri
+          workspaces: |
+            . -> target
+            src-tauri -> src-tauri/target
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -92,9 +94,9 @@ jobs:
           cache: pnpm
           cache-dependency-path: frontend/pnpm-lock.yaml
 
-      - name: Build frontend
+      - name: Install frontend dependencies
         working-directory: frontend
-        run: pnpm install --frozen-lockfile && pnpm build
+        run: pnpm install --frozen-lockfile
 
       - name: Build veloway-cli for Windows
         run: cargo build --release --package veloway-cli
@@ -103,10 +105,6 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: tauri-cli@2
-
-      - name: Clippy src-tauri
-        working-directory: src-tauri
-        run: cargo clippy --all-targets -- -D warnings
 
       - name: Build signed Tauri 2 Windows installers
         working-directory: src-tauri
@@ -136,11 +134,31 @@ jobs:
           node scripts/build-updater-json.mjs --version $version --repo "${{ github.repository }}" --nsis-dir "src-tauri/target/release/bundle/nsis" --msi-dir "src-tauri/target/release/bundle/msi" --changelog "CHANGELOG.md" --out "release-artifacts/latest.json"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Upload staged release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-artifacts
+          path: release-artifacts/
+          retention-days: 1
+
+  publish:
+    name: Publish GitHub Release
+    needs: [verify, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download staged release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-artifacts
+          path: release-artifacts
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ steps.meta.outputs.version }}
-          name: Veloway v${{ steps.meta.outputs.version }}
+          tag_name: v${{ needs.build-windows.outputs.version }}
+          name: Veloway v${{ needs.build-windows.outputs.version }}
           draft: false
           prerelease: false
           generate_release_notes: true
