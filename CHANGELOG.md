@@ -3,6 +3,13 @@
 Toutes les évolutions notables de **Veloway** sont documentées dans ce fichier.
 Ce projet suit la gestion de version sémantique ([SemVer](https://semver.org/lang/fr/)).
 
+## [1.0.1] - 2026-12-28
+
+### Correctifs Bluetooth Windows & lecture vidéo
+- Correction de la découverte Bluetooth sur Windows (y compris avec dongle USB) : scan ouvert sans filtre multi-services bloquant, adaptateur persistant sur tous les contrôleurs disponibles, pause de stabilisation de 150 ms après `stop_scan`, détection étendue par UUID (`FTMS`, `CPS`, `Tacx FE-C`, `HRS`), nom et identifiant constructeur (`Garmin/Tacx`, `Polar`) avec fallback puissance `Cycling Power`.
+- Affichage des périphériques Bluetooth détectés dans la fenêtre **Capteurs Bluetooth** et rappel en cas d'application concurrente ouverte (Incyclist / Zwift).
+- Verrouillage strict de la vidéo à `0 km/h` (YouTube HD et MP4) et maintien sur la ligne de départ jusqu'au premier coup de pédale, avec indication **« Pédalez pour démarrer »**.
+
 ## [1.0.0] - 2026-12-28
 
 ### Installateur Windows & mises à jour automatiques
