@@ -3,6 +3,13 @@
 Toutes les évolutions notables de **Veloway** sont documentées dans ce fichier.
 Ce projet suit la gestion de version sémantique ([SemVer](https://semver.org/lang/fr/)).
 
+## [1.0.3] - 2026-12-28
+
+### Fiabilité connexion Tacx Flux 2 sous Windows & diagnostic BLE complet
+- **Séquence d'abonnement FTMS sécurisée** : abonnement aux données (`2AD2` / `2A63`) et ouverture du flux de notifications avant l'initialisation du point de contrôle (`2AD9`), avec timeouts explicites (`10 s` connexion / découverte, `8 s` abonnement) et nouvelle tentative de découverte GATT après `350 ms` si le cache WinRT renvoie 0 service.
+- **Rafraîchissement automatique de l'adaptateur BLE** après 2 échecs consécutifs de connexion trainer (évite les handles WinRT périmés).
+- **Diagnostic BLE complet dans l'interface et Homy** : les erreurs de connexion trainer restent affichées dans **Capteurs Bluetooth** même quand la ceinture FC est connectée, et chaque étape (`BLE SCAN`, `BLE CONNECTING`, `BLE SERVICES`, `BLE SUBSCRIBE ERROR`, `BLE CONNECT ERROR`) est journalisée dans le flux de debug.
+
 ## [1.0.2] - 2026-12-28
 
 ### Stabilité home-trainer, physique en descente & diagnostic Homy
