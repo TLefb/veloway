@@ -193,21 +193,17 @@ export const velowayApi = {
     return httpJson<SystemCapabilities>("/api/system/capabilities");
   },
 
-  cacheRouteVideo(
-    routeId: string,
-    smooth60fps: boolean
-  ): Promise<RouteSummary> {
+  cacheRouteVideo(routeId: string): Promise<RouteSummary> {
     if (isTauriRuntime()) {
       return invoke<RouteSummary>("cache_route_video", {
         routeId,
-        smooth60fps,
       });
     }
     return httpJson<RouteSummary>(
       `/api/routes/${encodeURIComponent(routeId)}/cache-video`,
       {
         method: "POST",
-        body: JSON.stringify({ smooth60fps }),
+        body: JSON.stringify({}),
       }
     );
   },

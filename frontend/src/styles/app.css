@@ -1139,34 +1139,6 @@
   background-color: rgba(18, 22, 26, 0.86);
 }
 
-.elevation-zoom-btn {
-  min-block-size: 30px;
-  padding: 0 11px;
-  border-radius: var(--radius-pill);
-  border: 1px solid rgba(243, 245, 247, 0.11);
-  background-color: rgba(18, 22, 26, 0.86);
-  color: var(--ink-muted);
-  font-weight: 600;
-  font-size: 0.8rem;
-  opacity: 0.18;
-  transition: opacity 0.18s ease, border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
-}
-
-.cockpit-bottom-strip:hover .elevation-zoom-btn,
-.elevation-chart--cockpit:hover .elevation-zoom-btn,
-.elevation-zoom-btn:hover,
-.elevation-zoom-btn:focus-visible {
-  opacity: 1;
-  color: var(--ink-primary);
-  border-color: rgba(243, 245, 247, 0.24);
-}
-
-.elevation-zoom-btn--active {
-  border-color: rgba(243, 245, 247, 0.26);
-  background-color: rgba(34, 40, 47, 0.92);
-  color: var(--ink-primary);
-}
-
 .ghost-delta-pill--ahead {
   color: #7ee2b1;
   border-color: rgba(77, 163, 122, 0.7);
@@ -3358,31 +3330,6 @@
   }
 }
 
-.minimap-collapsed {
-  position: absolute;
-  left: 24px;
-  bottom: 136px;
-  z-index: 21;
-}
-
-.minimap-pill-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-block-size: 38px;
-  padding: 0 14px;
-  border-radius: var(--radius-pill);
-  border: 1px solid rgba(243, 245, 247, 0.11);
-  background-color: rgba(18, 22, 26, 0.86);
-  color: var(--ink-primary);
-  font-weight: 600;
-  font-size: 0.9rem;
-}
-
-.minimap-pill-btn:hover {
-  border-color: var(--accent-gold);
-}
-
 .minimap-widget {
   position: absolute;
   left: 24px;
@@ -3419,38 +3366,6 @@
   position: absolute;
   inset: 0;
   pointer-events: none;
-}
-
-.minimap-controls {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.minimap-ctrl-btn {
-  min-width: 26px;
-  height: 26px;
-  padding: 0 6px;
-  border-radius: 6px;
-  border: 1px solid rgba(20, 23, 26, 0.22);
-  background-color: rgba(255, 255, 255, 0.92);
-  color: #14171a;
-  font-weight: 700;
-  font-size: 0.8rem;
-  line-height: 1;
-}
-
-.minimap-ctrl-btn:hover:not(:disabled) {
-  background-color: #ffffff;
-  border-color: #14171a;
-}
-
-.minimap-ctrl-btn--wide {
-  padding: 0 8px;
-  font-weight: 600;
 }
 
 .minimap-attribution {

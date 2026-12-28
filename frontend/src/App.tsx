@@ -74,6 +74,9 @@ const DEFAULT_TELEMETRY: RideTelemetry = {
   etaSec: null,
   kilojoules: 0,
   autoPaused: false,
+  pausedSec: 0,
+  currentPauseSec: 0,
+  pauseCount: 0,
   altitudeM: 0,
   elevationGainSoFarM: 0,
   vamMph: null,
@@ -507,11 +510,8 @@ export function App() {
     });
   };
 
-  const handleCacheRouteVideo = async (
-    route: RouteSummary,
-    smooth60fps: boolean
-  ) => {
-    const updated = await velowayApi.cacheRouteVideo(route.id, smooth60fps);
+  const handleCacheRouteVideo = async (route: RouteSummary) => {
+    const updated = await velowayApi.cacheRouteVideo(route.id);
     setRoutes((prev) =>
       prev.map((item) => (item.id === updated.id ? updated : item))
     );

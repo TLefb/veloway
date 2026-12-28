@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useId } from "react";
 import type { ProfilePreviewPoint, RideSample } from "../types";
 import {
   formatDistanceKm,
@@ -16,8 +16,6 @@ interface ElevationProfileProps {
   ghostDeltaSec?: number | null;
   samples?: RideSample[];
   className?: string;
-  zoomed3km?: boolean;
-  onToggleZoom?: () => void;
 }
 
 interface ProjectedPoint {
@@ -85,19 +83,6 @@ function interpolateAltitude(
   return interpolatePoint(points, distM).altM;
 }
 
-function sliceWindowPoints(
-  points: ProfilePreviewPoint[],
-  startM: number,
-  endM: number
-): ProfilePreviewPoint[] {
-  const inside = points.filter((p) => p.distM > startM && p.distM < endM);
-  return [
-    interpolatePoint(points, startM),
-    ...inside,
-    interpolatePoint(points, endM),
-  ];
-}
-
 export function ElevationProfile({
   variant,
   points,
@@ -107,19 +92,8 @@ export function ElevationProfile({
   ghostDeltaSec = null,
   samples = [],
   className = "",
-  zoomed3km,
-  onToggleZoom,
 }: ElevationProfileProps) {
   const uid = useId().replace(/:/g, "");
-  const [internalZoomed, setInternalZoomed] = useState(false);
-  const zoomed = zoomed3km ?? internalZoomed;
-  const handleToggleZoom = () => {
-    if (onToggleZoom) {
-      onToggleZoom();
-    } else {
-      setInternalZoomed((prev) => !prev);
-    }
-  };
 
   const sourcePoints: ProfilePreviewPoint[] =
     points.length >= 2
@@ -141,26 +115,8 @@ export function ElevationProfile({
     sourcePoints[sourcePoints.length - 1]?.distM ?? 1
   );
 
-  const canZoom = variant === "cockpit" && maxDist > 4000;
-  const activeZoom = canZoom && zoomed;
-
-  let viewStart = 0;
-  let viewEnd = maxDist;
-  if (activeZoom) {
-    viewStart = Math.max(0, currentDistanceM - 250);
-    viewEnd = Math.min(maxDist, currentDistanceM + 2750);
-    if (viewEnd - viewStart < 1500) {
-      viewStart = Math.max(0, viewEnd - 3000);
-    }
-  }
-  const viewSpan = Math.max(1, viewEnd - viewStart);
-
-  const windowedSource = activeZoom
-    ? sliceWindowPoints(sourcePoints, viewStart, viewEnd)
-    : sourcePoints;
-
   const sampled = downsample(
-    windowedSource,
+    sourcePoints,
     variant === "card" ? 72 : variant === "cockpit" ? 160 : 180
   );
 
@@ -188,9 +144,7 @@ export function ElevationProfile({
   const altRange = altSpan * 1.2;
 
   const toX = (distM: number) =>
-    padLeft +
-    ((Math.min(Math.max(distM, viewStart), viewEnd) - viewStart) / viewSpan) *
-      plotW;
+    padLeft + (Math.min(Math.max(distM, 0), maxDist) / maxDist) * plotW;
   const toY = (altM: number) =>
     padTop + plotH - ((altM - altFloor) / altRange) * plotH;
 
@@ -219,11 +173,7 @@ export function ElevationProfile({
   const riderAlt = interpolateAltitude(sourcePoints, currentDistanceM);
   const riderY = toY(riderAlt);
 
-  const hasGhost =
-    ghostDistanceM !== null &&
-    variant === "cockpit" &&
-    ghostDistanceM >= viewStart &&
-    ghostDistanceM <= viewEnd;
+  const hasGhost = ghostDistanceM !== null && variant === "cockpit";
   const hasCardStartPin = variant === "card" && currentDistanceM > 0;
   const ghostX = hasGhost ? toX(ghostDistanceM) : 0;
   const ghostAlt = hasGhost
@@ -283,31 +233,17 @@ export function ElevationProfile({
 
   return (
     <div className={`elevation-chart elevation-chart--${variant} ${className}`}>
-      {variant === "cockpit" && (ghostDeltaSec !== null || canZoom) && (
+      {variant === "cockpit" && ghostDeltaSec !== null && (
         <div className="elevation-cockpit-badges">
-          {ghostDeltaSec !== null && (
-            <div
-              className={`ghost-delta-pill ${
-                ghostDeltaSec <= 0
-                  ? "ghost-delta-pill--ahead"
-                  : "ghost-delta-pill--behind"
-              }`}
-            >
-              <span>Fantôme : {formatGhostDelta(ghostDeltaSec)}</span>
-            </div>
-          )}
-          {canZoom && (
-            <button
-              type="button"
-              className={`elevation-zoom-btn ${
-                zoomed ? "elevation-zoom-btn--active" : ""
-              }`}
-              aria-pressed={zoomed}
-              onClick={handleToggleZoom}
-            >
-              {zoomed ? "Parcours complet" : "Zoom 3 km"}
-            </button>
-          )}
+          <div
+            className={`ghost-delta-pill ${
+              ghostDeltaSec <= 0
+                ? "ghost-delta-pill--ahead"
+                : "ghost-delta-pill--behind"
+            }`}
+          >
+            <span>Fantôme : {formatGhostDelta(ghostDeltaSec)}</span>
+          </div>
         </div>
       )}
 

@@ -63,13 +63,13 @@ export function RideScreen({
 }: RideScreenProps) {
   const [controlsVisible, setControlsVisible] = useState(true);
   const [confirmFinishOpen, setConfirmFinishOpen] = useState(false);
-  const [zoomed3km, setZoomed3km] = useState(false);
   const hideTimerRef = useRef<number | null>(null);
   const prevWorkoutBlockRef = useRef<number | null>(null);
   const confirmTitleId = useId();
 
   const isPaused = telemetry.state === "paused";
   const stagePaused = isPaused || telemetry.autoPaused;
+  const currentPauseSec = telemetry.currentPauseSec ?? 0;
 
   useEffect(() => {
     const idx = telemetry.workout?.blockIndex ?? null;
@@ -165,9 +165,6 @@ export function RideScreen({
         } else {
           onChangeSlopeIntensity(Math.max(25, slopeIntensityPct - 5));
         }
-      } else if (event.key === "z" || event.key === "Z") {
-        event.preventDefault();
-        setZoomed3km((prev) => !prev);
       } else if (event.key === "f" || event.key === "F") {
         event.preventDefault();
         if (document.fullscreenElement) {
@@ -398,8 +395,10 @@ export function RideScreen({
           {telemetry.autoPaused && !isPaused && (
             <div role="status" className="autopause-banner">
               <span className="autopause-dot" aria-hidden="true" />
-              <span>
-                Pause automatique — reprenez le pédalage pour continuer
+              <span className="tabular">
+                {currentPauseSec >= 1
+                  ? `Pause automatique (${formatClock(currentPauseSec)}) — reprenez le pédalage pour continuer`
+                  : "Pause automatique — reprenez le pédalage pour continuer"}
               </span>
             </div>
           )}
@@ -566,6 +565,9 @@ export function RideScreen({
               {formatDistanceKm(telemetry.distanceM)} km parcourus en{" "}
               {formatClock(telemetry.elapsedSec)} — Moyenne{" "}
               {formatSpeed(telemetry.avgSpeedKmh)} km/h ({Math.round(telemetry.avgPowerW)} W)
+              {currentPauseSec >= 1
+                ? ` · En pause depuis ${formatClock(currentPauseSec)}`
+                : ""}
             </p>
             <div className="pause-actions">
               <button
@@ -591,9 +593,6 @@ export function RideScreen({
               </span>
               <span className="pause-shortcut-item">
                 <kbd>↑</kbd>/<kbd>↓</kbd> Intensité
-              </span>
-              <span className="pause-shortcut-item">
-                <kbd>Z</kbd> Zoom 3 km
               </span>
               <span className="pause-shortcut-item">
                 <kbd>F</kbd> Plein écran
@@ -629,8 +628,6 @@ export function RideScreen({
           currentDistanceM={telemetry.distanceM}
           ghostDistanceM={telemetry.ghostDistanceM}
           ghostDeltaSec={telemetry.ghostDeltaSec}
-          zoomed3km={zoomed3km}
-          onToggleZoom={() => setZoomed3km((prev) => !prev)}
         />
       </div>
 

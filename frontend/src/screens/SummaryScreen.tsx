@@ -49,6 +49,8 @@ export function SummaryScreen({
   );
   const kilojoules = Math.round(record.kilojoules ?? 0);
   const avgCadenceRpm = Math.round(record.avgCadenceRpm ?? 0);
+  const pausedSec = record.pausedSec ?? 0;
+  const pauseCount = record.pauseCount ?? 0;
   const avgVamMph =
     record.elevationGainM >= 50 && record.durationSec >= 60
       ? Math.round(record.elevationGainM / (record.durationSec / 3600))
@@ -105,8 +107,15 @@ export function SummaryScreen({
 
         <dl className="summary-stats-grid">
           <div className="summary-stat">
-            <dt>Durée</dt>
-            <dd className="tabular">{formatDuration(record.durationSec)}</dd>
+            <dt>{pausedSec >= 1 ? "Durée active" : "Durée"}</dt>
+            <dd className="tabular">
+              {formatDuration(record.durationSec)}
+              <span className="summary-stat-sub">
+                {pausedSec >= 1
+                  ? `${pauseCount > 1 ? `${pauseCount} pauses` : "1 pause"} : ${formatDuration(pausedSec)} · Total ${formatDuration(record.durationSec + pausedSec)}`
+                  : "Aucune pause"}
+              </span>
+            </dd>
           </div>
           <div className="summary-stat">
             <dt>Vitesse moyenne</dt>
