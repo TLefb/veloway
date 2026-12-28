@@ -8,6 +8,14 @@ pub enum StreetViewProvider {
     Google,
 }
 
+fn default_ftp_watts() -> u16 {
+    200
+}
+
+fn default_auto_pause() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserProfile {
@@ -21,6 +29,10 @@ pub struct UserProfile {
     pub street_view_provider: StreetViewProvider,
     pub use_simulator: bool,
     pub routes_dir: String,
+    #[serde(default = "default_ftp_watts")]
+    pub ftp_watts: u16,
+    #[serde(default = "default_auto_pause")]
+    pub auto_pause: bool,
 }
 
 impl Default for UserProfile {
@@ -36,6 +48,8 @@ impl Default for UserProfile {
             street_view_provider: StreetViewProvider::Panoramax,
             use_simulator: false,
             routes_dir: String::new(),
+            ftp_watts: default_ftp_watts(),
+            auto_pause: default_auto_pause(),
         }
     }
 }
@@ -97,6 +111,8 @@ pub struct RouteSummary {
     pub best_time_sec: Option<f64>,
     pub ride_count: u32,
     pub profile_preview: Vec<ProfilePreviewPoint>,
+    #[serde(default)]
+    pub resume_distance_m: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -144,6 +160,56 @@ pub enum RideState {
     Finished,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkoutBlock {
+    pub label: String,
+    pub duration_sec: u32,
+    pub target_ftp_pct: u16,
+    pub cadence_hint_rpm: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkoutPreset {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub category: String,
+    pub total_duration_sec: u32,
+    pub blocks: Vec<WorkoutBlock>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveWorkoutState {
+    pub workout_id: String,
+    pub workout_name: String,
+    pub block_index: usize,
+    pub total_blocks: usize,
+    pub block_label: String,
+    pub block_elapsed_sec: f64,
+    pub block_remaining_sec: f64,
+    pub block_duration_sec: u32,
+    pub target_watts: u16,
+    pub cadence_hint_rpm: Option<u16>,
+    pub next_block_label: Option<String>,
+    pub next_target_watts: Option<u16>,
+    pub bias_pct: f64,
+    pub total_elapsed_sec: f64,
+    pub total_duration_sec: u32,
+    pub completed: bool,
+    pub blocks: Vec<WorkoutBlock>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportedRideFile {
+    pub filename: String,
+    pub mime_type: String,
+    pub content: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RideTelemetry {
@@ -175,6 +241,20 @@ pub struct RideTelemetry {
     pub avg_power_w: f64,
     pub avg_hr_bpm: Option<f64>,
     pub max_hr_bpm: Option<u16>,
+    #[serde(default)]
+    pub power_3s_w: f64,
+    #[serde(default)]
+    pub watts_per_kg: f64,
+    #[serde(default)]
+    pub upcoming_grade_pct: f64,
+    #[serde(default)]
+    pub eta_sec: Option<f64>,
+    #[serde(default)]
+    pub kilojoules: f64,
+    #[serde(default)]
+    pub auto_paused: bool,
+    #[serde(default)]
+    pub workout: Option<ActiveWorkoutState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -208,6 +288,16 @@ pub struct RideRecord {
     pub is_personal_best: bool,
     pub previous_best_sec: Option<f64>,
     pub samples: Vec<RideSample>,
+    #[serde(default)]
+    pub normalized_power_w: f64,
+    #[serde(default)]
+    pub kilojoules: f64,
+    #[serde(default)]
+    pub avg_cadence_rpm: f64,
+    #[serde(default)]
+    pub hr_zone_sec: [f64; 5],
+    #[serde(default)]
+    pub workout_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

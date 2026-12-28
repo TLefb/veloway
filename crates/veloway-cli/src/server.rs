@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -21,10 +21,11 @@ use tower_http::services::{ServeDir, ServeFile};
 use tracing::{info, warn};
 use veloway_core::catalog::{curated_catalog_entries, fetch_catalog, install_catalog_entry};
 use veloway_core::{
-    ensure_demo_routes, ensure_starter_routes, french_youtube_catalog_entries, CatalogEntry,
-    DownloadProgress, GhostConfig, PanoramaxClient, RideEngine, RideRecord, RideState,
-    RideTelemetry, RouteDetail, RouteLibrary, RouteManifest, RoutePoint, RouteSummary, SensorHub,
-    SensorState, SimulatorInput, Storage, UserProfile, VelowayError, VisualMode,
+    builtin_workouts, ensure_demo_routes, ensure_starter_routes, export_ride_gpx, export_ride_tcx,
+    french_youtube_catalog_entries, CatalogEntry, DownloadProgress, ExportedRideFile, GhostConfig,
+    PanoramaxClient, RideEngine, RideRecord, RideState, RideTelemetry, RouteDetail, RouteLibrary,
+    RouteManifest, RoutePoint, RouteSummary, SensorHub, SensorState, SimulatorInput, Storage,
+    TrainerCommand, UserProfile, VelowayError, VisualMode, WorkoutPreset,
 };
 
 use crate::media::{serve_media, serve_zip_stream, serve_zip_stream_head};
@@ -92,6 +93,23 @@ struct StartRideRequest {
     route_id: String,
     #[serde(default)]
     ghost: GhostConfig,
+    #[serde(default)]
+    start_distance_m: Option<f64>,
+    #[serde(default)]
+    workout_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkoutBiasRequest {
+    bias_pct: f64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportQuery {
+    #[serde(default)]
+    format: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -121,8 +139,11 @@ fn build_route_summary(
     manifest: &RouteManifest,
     favorites: &HashSet<String>,
     history: &[RideRecord],
+    checkpoints: &HashMap<String, f64>,
 ) -> RouteSummary {
-    library.build_summary(manifest, favorites, history, Some("/media"))
+    let mut summary = library.build_summary(manifest, favorites, history, Some("/media"));
+    RouteLibrary::apply_checkpoint(&mut summary, checkpoints);
+    summary
 }
 
 fn build_route_detail(
@@ -130,8 +151,11 @@ fn build_route_detail(
     manifest: &RouteManifest,
     favorites: &HashSet<String>,
     history: &[RideRecord],
+    checkpoints: &HashMap<String, f64>,
 ) -> RouteDetail {
-    library.build_detail(manifest, favorites, history, Some("/media"))
+    let mut detail = library.build_detail(manifest, favorites, history, Some("/media"));
+    RouteLibrary::apply_checkpoint(&mut detail.summary, checkpoints);
+    detail
 }
 
 fn needs_initial_panoramas(points: &[RoutePoint], start_dist_m: f64, end_dist_m: f64) -> bool {
@@ -318,16 +342,23 @@ fn spawn_engine_loop(state: SharedState) -> JoinHandle<()> {
             last_tick = now;
 
             let reading = state.sensor_hub.reading();
-            let (telemetry, ftms_grade, should_emit) = {
+            let (telemetry, trainer_cmd, should_emit) = {
                 let mut engine = state.engine.lock().await;
                 let was_running = engine.state() == RideState::Running;
-                let (tel, grade) = engine.tick(dt, &reading);
+                let (tel, cmd) = engine.tick(dt, &reading);
                 let is_running = tel.state == RideState::Running;
-                (tel, grade, was_running || is_running)
+                (tel, cmd, was_running || is_running)
             };
 
-            if let Some(grade_pct) = ftms_grade {
-                state.sensor_hub.send_simulation_grade(grade_pct);
+            if let Some(cmd) = trainer_cmd {
+                match cmd {
+                    TrainerCommand::SimGrade(grade_pct) => {
+                        state.sensor_hub.send_simulation_grade(grade_pct);
+                    }
+                    TrainerCommand::ErgWatts(watts) => {
+                        state.sensor_hub.send_target_power(watts);
+                    }
+                }
             }
 
             if should_emit {
@@ -447,13 +478,17 @@ fn build_router(state: SharedState, static_dir: Option<&PathBuf>) -> Router {
         .route("/api/routes/import-gpx", post(import_gpx))
         .route("/api/routes/{id}", get(get_route).delete(delete_route))
         .route("/api/routes/{id}/favorite", post(toggle_favorite))
+        .route("/api/workouts", get(list_workouts))
         .route("/api/ride/start", post(start_ride))
         .route("/api/ride/pause", post(pause_ride))
         .route("/api/ride/resume", post(resume_ride))
         .route("/api/ride/slope-intensity", post(set_slope_intensity))
+        .route("/api/ride/workout-bias", post(set_workout_bias))
+        .route("/api/ride/workout-skip", post(skip_workout_block))
         .route("/api/ride/finish", post(finish_ride))
         .route("/api/ride/telemetry", get(get_telemetry))
         .route("/api/history", get(list_history))
+        .route("/api/history/{id}/export", get(export_ride))
         .route("/api/catalog", get(get_catalog))
         .route("/api/catalog/install", post(install_catalog))
         .route(
@@ -546,9 +581,10 @@ async fn list_routes(
     let manifests = state.library.list_manifests()?;
     let favorites = state.storage.load_favorites()?;
     let history = state.storage.load_history()?;
+    let checkpoints = state.storage.load_checkpoints()?;
     let summaries = manifests
         .iter()
-        .map(|m| build_route_summary(&state.library, m, &favorites, &history))
+        .map(|m| build_route_summary(&state.library, m, &favorites, &history, &checkpoints))
         .collect();
     Ok(Json(summaries))
 }
@@ -560,7 +596,14 @@ async fn get_route(
     let manifest = state.library.load_manifest(&id)?;
     let favorites = state.storage.load_favorites()?;
     let history = state.storage.load_history()?;
-    let detail = build_route_detail(&state.library, &manifest, &favorites, &history);
+    let checkpoints = state.storage.load_checkpoints()?;
+    let detail = build_route_detail(
+        &state.library,
+        &manifest,
+        &favorites,
+        &history,
+        &checkpoints,
+    );
     Ok(Json(detail))
 }
 
@@ -572,8 +615,19 @@ async fn toggle_favorite(
     let _ = state.storage.toggle_favorite(&id)?;
     let favorites = state.storage.load_favorites()?;
     let history = state.storage.load_history()?;
-    let summary = build_route_summary(&state.library, &manifest, &favorites, &history);
+    let checkpoints = state.storage.load_checkpoints()?;
+    let summary = build_route_summary(
+        &state.library,
+        &manifest,
+        &favorites,
+        &history,
+        &checkpoints,
+    );
     Ok(Json(summary))
+}
+
+async fn list_workouts() -> Json<Vec<WorkoutPreset>> {
+    Json(builtin_workouts())
 }
 
 async fn delete_route(
@@ -591,18 +645,23 @@ async fn start_ride(
 ) -> Result<Json<RideTelemetry>, ApiError> {
     let (mut telemetry, context) = {
         let mut engine = state.engine.lock().await;
-        let tel = engine.start_ride(&req.route_id, req.ghost)?;
+        let tel = engine.start_ride_with_options(
+            &req.route_id,
+            req.ghost,
+            req.start_distance_m.unwrap_or(0.0),
+            req.workout_id.as_deref(),
+        )?;
         let ctx = engine.active_route_context();
         (tel, ctx)
     };
 
     if !state.offline_seed {
-        if let Some((active_id, VisualMode::StreetView, _, mut points)) = context {
-            if needs_initial_panoramas(&points, 0.0, 1200.0) {
+        if let Some((active_id, VisualMode::StreetView, dist_m, mut points)) = context {
+            if needs_initial_panoramas(&points, dist_m, dist_m + 1200.0) {
                 let panoramax = PanoramaxClient::new();
                 if let Ok(updates) = tokio::time::timeout(
                     Duration::from_secs(4),
-                    panoramax.populate_window(&mut points, 0.0, 1200.0, 10.0),
+                    panoramax.populate_window(&mut points, dist_m, dist_m + 1200.0, 10.0),
                 )
                 .await
                 {
@@ -628,6 +687,7 @@ async fn pause_ride(State(state): State<SharedState>) -> Result<Json<RideTelemet
         let mut engine = state.engine.lock().await;
         engine.pause_ride()?
     };
+    state.sensor_hub.send_simulation_grade(0.0);
     let _ = state.event_tx.send(ServerEvent::Telemetry {
         data: Box::new(telemetry.clone()),
     });
@@ -638,6 +698,33 @@ async fn resume_ride(State(state): State<SharedState>) -> Result<Json<RideTeleme
     let telemetry = {
         let mut engine = state.engine.lock().await;
         engine.resume_ride()?
+    };
+    let _ = state.event_tx.send(ServerEvent::Telemetry {
+        data: Box::new(telemetry.clone()),
+    });
+    Ok(Json(telemetry))
+}
+
+async fn set_workout_bias(
+    State(state): State<SharedState>,
+    Json(req): Json<WorkoutBiasRequest>,
+) -> Result<Json<RideTelemetry>, ApiError> {
+    let telemetry = {
+        let mut engine = state.engine.lock().await;
+        engine.set_workout_bias(req.bias_pct)?
+    };
+    let _ = state.event_tx.send(ServerEvent::Telemetry {
+        data: Box::new(telemetry.clone()),
+    });
+    Ok(Json(telemetry))
+}
+
+async fn skip_workout_block(
+    State(state): State<SharedState>,
+) -> Result<Json<RideTelemetry>, ApiError> {
+    let telemetry = {
+        let mut engine = state.engine.lock().await;
+        engine.skip_workout_block()?
     };
     let _ = state.event_tx.send(ServerEvent::Telemetry {
         data: Box::new(telemetry.clone()),
@@ -668,9 +755,11 @@ async fn finish_ride(State(state): State<SharedState>) -> Result<Json<RideRecord
         let tel = engine.telemetry();
         (rec, tel)
     };
+    state.sensor_hub.send_simulation_grade(0.0);
     let _ = state.event_tx.send(ServerEvent::Telemetry {
         data: Box::new(telemetry),
     });
+    let _ = state.event_tx.send(ServerEvent::RoutesChanged);
     Ok(Json(record))
 }
 
@@ -685,6 +774,35 @@ async fn get_telemetry(State(state): State<SharedState>) -> Json<RideTelemetry> 
 async fn list_history(State(state): State<SharedState>) -> Result<Json<Vec<RideRecord>>, ApiError> {
     let records = state.storage.load_history()?;
     Ok(Json(records))
+}
+
+async fn export_ride(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<ExportQuery>,
+) -> Result<Json<ExportedRideFile>, ApiError> {
+    let records = state.storage.load_history()?;
+    let record = records
+        .into_iter()
+        .find(|r| r.id == id)
+        .ok_or_else(|| VelowayError::RouteNotFound(id))?;
+    let route = state.library.load_manifest(&record.route_id).ok();
+    let fmt = query
+        .format
+        .as_deref()
+        .unwrap_or("gpx")
+        .trim()
+        .to_ascii_lowercase();
+    let exported = match fmt.as_str() {
+        "gpx" => export_ride_gpx(&record, route.as_ref()),
+        "tcx" => export_ride_tcx(&record, route.as_ref()),
+        _ => {
+            return Err(ApiError(VelowayError::InvalidState(format!(
+                "Format d'export non pris en charge : {fmt}"
+            ))));
+        }
+    };
+    Ok(Json(exported))
 }
 
 async fn get_catalog(State(state): State<SharedState>) -> Json<Vec<CatalogEntry>> {
@@ -720,7 +838,14 @@ async fn install_catalog(
 
     let favorites = state.storage.load_favorites()?;
     let history = state.storage.load_history()?;
-    let summary = build_route_summary(&state.library, &manifest, &favorites, &history);
+    let checkpoints = state.storage.load_checkpoints()?;
+    let summary = build_route_summary(
+        &state.library,
+        &manifest,
+        &favorites,
+        &history,
+        &checkpoints,
+    );
     Ok(Json(summary))
 }
 
@@ -737,7 +862,14 @@ async fn import_gpx(
 
     let favorites = state.storage.load_favorites()?;
     let history = state.storage.load_history()?;
-    let summary = build_route_summary(&state.library, &manifest, &favorites, &history);
+    let checkpoints = state.storage.load_checkpoints()?;
+    let summary = build_route_summary(
+        &state.library,
+        &manifest,
+        &favorites,
+        &history,
+        &checkpoints,
+    );
     Ok(Json(summary))
 }
 

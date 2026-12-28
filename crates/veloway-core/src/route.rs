@@ -1506,7 +1506,15 @@ impl RouteLibrary {
             best_time_sec: best.map(|b| b.duration_sec),
             ride_count,
             profile_preview: build_profile_preview(&manifest.points, 48),
+            resume_distance_m: None,
         }
+    }
+
+    pub fn apply_checkpoint(summary: &mut RouteSummary, checkpoints: &HashMap<String, f64>) {
+        summary.resume_distance_m = checkpoints
+            .get(&summary.id)
+            .copied()
+            .filter(|&d| d > 0.0 && d < summary.distance_m);
     }
 
     pub fn build_detail(

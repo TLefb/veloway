@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   CatalogEntry,
   DownloadProgress,
+  ExportedRideFile,
   GhostConfig,
   LiveEvent,
   RideRecord,
@@ -12,6 +13,7 @@ import type {
   SensorState,
   SimulatorInput,
   UserProfile,
+  WorkoutPreset,
 } from "../types";
 
 export function isTauriRuntime(): boolean {
@@ -65,6 +67,32 @@ async function httpJson<T>(
     return undefined as T;
   }
   return JSON.parse(text) as T;
+}
+
+function extractFilenameFromHeader(
+  disposition: string | null,
+  fallback: string
+): string {
+  if (!disposition) {
+    return fallback;
+  }
+  const utf8Match = disposition.match(/filename\*=UTF-8''([^;\s]+)/i);
+  if (utf8Match?.[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1]);
+    } catch {
+      return utf8Match[1];
+    }
+  }
+  const quotedMatch = disposition.match(/filename="([^"]+)"/i);
+  if (quotedMatch?.[1]) {
+    return quotedMatch[1];
+  }
+  const bareMatch = disposition.match(/filename=([^;\s]+)/i);
+  if (bareMatch?.[1]) {
+    return bareMatch[1];
+  }
+  return fallback;
 }
 
 export const velowayApi = {
@@ -148,13 +176,50 @@ export const velowayApi = {
     });
   },
 
-  startRide(routeId: string, ghost: GhostConfig): Promise<RideTelemetry> {
+  listWorkouts(): Promise<WorkoutPreset[]> {
     if (isTauriRuntime()) {
-      return invoke<RideTelemetry>("start_ride", { routeId, ghost });
+      return invoke<WorkoutPreset[]>("list_workouts");
+    }
+    return httpJson<WorkoutPreset[]>("/api/workouts");
+  },
+
+  startRide(
+    routeId: string,
+    ghost: GhostConfig,
+    options?: { startDistanceM?: number; workoutId?: string | null }
+  ): Promise<RideTelemetry> {
+    const startDistanceM = options?.startDistanceM ?? 0;
+    const workoutId = options?.workoutId ?? null;
+    if (isTauriRuntime()) {
+      return invoke<RideTelemetry>("start_ride", {
+        routeId,
+        ghost,
+        startDistanceM,
+        workoutId,
+      });
     }
     return httpJson<RideTelemetry>("/api/ride/start", {
       method: "POST",
-      body: JSON.stringify({ routeId, ghost }),
+      body: JSON.stringify({ routeId, ghost, startDistanceM, workoutId }),
+    });
+  },
+
+  setWorkoutBias(biasPct: number): Promise<RideTelemetry> {
+    if (isTauriRuntime()) {
+      return invoke<RideTelemetry>("set_workout_bias", { biasPct });
+    }
+    return httpJson<RideTelemetry>("/api/ride/workout-bias", {
+      method: "POST",
+      body: JSON.stringify({ biasPct }),
+    });
+  },
+
+  skipWorkoutBlock(): Promise<RideTelemetry> {
+    if (isTauriRuntime()) {
+      return invoke<RideTelemetry>("skip_workout_block");
+    }
+    return httpJson<RideTelemetry>("/api/ride/workout-skip", {
+      method: "POST",
     });
   },
 
@@ -207,6 +272,38 @@ export const velowayApi = {
       return invoke<RideRecord[]>("list_history");
     }
     return httpJson<RideRecord[]>("/api/history");
+  },
+
+  async exportRide(
+    rideId: string,
+    format: "gpx" | "tcx"
+  ): Promise<ExportedRideFile> {
+    if (isTauriRuntime()) {
+      return invoke<ExportedRideFile>("export_ride", { rideId, format });
+    }
+    const response = await fetch(
+      `/api/history/${encodeURIComponent(rideId)}/export?format=${encodeURIComponent(format)}`
+    );
+    if (!response.ok) {
+      const detail = await response.text().catch(() => "");
+      throw new Error(detail || `Erreur export (${response.status})`);
+    }
+    const contentType = response.headers.get("Content-Type") ?? "";
+    if (contentType.includes("application/json")) {
+      return (await response.json()) as ExportedRideFile;
+    }
+    const fallbackName = `veloway-${rideId}.${format}`;
+    const filename = extractFilenameFromHeader(
+      response.headers.get("Content-Disposition"),
+      fallbackName
+    );
+    const content = await response.text();
+    const mimeType =
+      contentType ||
+      (format === "gpx"
+        ? "application/gpx+xml;charset=utf-8"
+        : "application/vnd.garmin.tcx+xml;charset=utf-8");
+    return { filename, mimeType, content };
   },
 
   fetchCatalog(): Promise<CatalogEntry[]> {

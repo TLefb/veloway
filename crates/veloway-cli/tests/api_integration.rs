@@ -14,9 +14,9 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use veloway_cli::commands::{cmd_import_gpx, cmd_import_rlv, cmd_list, cmd_seed_demo};
 use veloway_cli::server::{build_server, ServerConfig, ServerRuntime};
 use veloway_core::{
-    Difficulty, GhostConfig, RideRecord, RideState, RideTelemetry, RouteDetail, RouteLibrary,
-    RouteManifest, RoutePoint, RouteSummary, SensorState, SimulatorInput, Storage, UserProfile,
-    VisualMode,
+    Difficulty, ExportedRideFile, GhostConfig, RideRecord, RideState, RideTelemetry, RouteDetail,
+    RouteLibrary, RouteManifest, RoutePoint, RouteSummary, SensorState, SimulatorInput, Storage,
+    UserProfile, VisualMode, WorkoutPreset,
 };
 
 struct TestServer {
@@ -953,5 +953,145 @@ async fn zip_stream_proxy_serves_head_and_partial_mp4_ranges() {
     assert_eq!(&body[..], &mp4_body[4..=15]);
 
     upstream_task.abort();
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn workouts_start_distance_checkpoints_and_gpx_tcx_export_api() {
+    let dir = tempdir().expect("tempdir");
+    let config = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        data_dir: dir.path().to_path_buf(),
+        simulator: true,
+        static_dir: None,
+        offline_seed: true,
+    };
+    let server = TestServer::start(config).await;
+    let client = reqwest::Client::new();
+    let base = server.base_url();
+
+    let workouts: Vec<WorkoutPreset> = client
+        .get(format!("{base}/api/workouts"))
+        .send()
+        .await
+        .expect("list workouts")
+        .error_for_status()
+        .expect("workouts ok")
+        .json()
+        .await
+        .expect("workouts json");
+    assert_eq!(workouts.len(), 6);
+    assert!(workouts.iter().any(|w| w.id == "seuil-3x8"));
+
+    let started: RideTelemetry = client
+        .post(format!("{base}/api/ride/start"))
+        .json(&json!({
+            "routeId": "alpe-dhuez-21-virages",
+            "ghost": { "mode": "none" },
+            "startDistanceM": 2000.0,
+            "workoutId": "endurance-30"
+        }))
+        .send()
+        .await
+        .expect("start workout ride")
+        .error_for_status()
+        .expect("start ok")
+        .json()
+        .await
+        .expect("start json");
+    assert!((started.distance_m - 2000.0).abs() < 1e-6);
+    assert_eq!(
+        started.workout.as_ref().map(|w| w.workout_id.as_str()),
+        Some("endurance-30")
+    );
+
+    let biased: RideTelemetry = client
+        .post(format!("{base}/api/ride/workout-bias"))
+        .json(&json!({ "biasPct": 110.0 }))
+        .send()
+        .await
+        .expect("workout bias")
+        .error_for_status()
+        .expect("bias ok")
+        .json()
+        .await
+        .expect("bias json");
+    assert_eq!(biased.workout.as_ref().map(|w| w.bias_pct), Some(110.0));
+
+    let skipped: RideTelemetry = client
+        .post(format!("{base}/api/ride/workout-skip"))
+        .send()
+        .await
+        .expect("workout skip")
+        .error_for_status()
+        .expect("skip ok")
+        .json()
+        .await
+        .expect("skip json");
+    assert_eq!(skipped.workout.as_ref().map(|w| w.block_index), Some(1));
+
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    let record: RideRecord = client
+        .post(format!("{base}/api/ride/finish"))
+        .send()
+        .await
+        .expect("finish")
+        .error_for_status()
+        .expect("finish ok")
+        .json()
+        .await
+        .expect("finish json");
+    assert_eq!(record.workout_name.as_deref(), Some("Endurance douce"));
+    assert!(!record.is_personal_best);
+
+    let detail: RouteDetail = client
+        .get(format!("{base}/api/routes/alpe-dhuez-21-virages"))
+        .send()
+        .await
+        .expect("detail")
+        .error_for_status()
+        .expect("detail ok")
+        .json()
+        .await
+        .expect("detail json");
+    assert!(detail
+        .summary
+        .resume_distance_m
+        .is_some_and(|d| d >= 2000.0));
+
+    let gpx: ExportedRideFile = client
+        .get(format!(
+            "{base}/api/history/{}/export?format=gpx",
+            record.id
+        ))
+        .send()
+        .await
+        .expect("export gpx")
+        .error_for_status()
+        .expect("gpx ok")
+        .json()
+        .await
+        .expect("gpx json");
+    assert!(gpx.filename.ends_with(".gpx"));
+    assert!(gpx.content.contains("<gpx"));
+
+    let tcx: ExportedRideFile = client
+        .get(format!(
+            "{base}/api/history/{}/export?format=tcx",
+            record.id
+        ))
+        .send()
+        .await
+        .expect("export tcx")
+        .error_for_status()
+        .expect("tcx ok")
+        .json()
+        .await
+        .expect("tcx json");
+    assert!(tcx.filename.ends_with(".tcx"));
+    assert!(tcx.content.contains("<TrainingCenterDatabase"));
+
     server.shutdown();
 }

@@ -12,11 +12,12 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Notify;
 use tokio::time::MissedTickBehavior;
 use veloway_core::{
-    curated_catalog_entries, ensure_demo_routes, ensure_starter_routes,
-    fetch_catalog as fetch_remote_catalog, french_youtube_catalog_entries, install_catalog_entry,
-    CatalogEntry, GhostConfig, PanoramaxClient, RideEngine, RideRecord, RideState, RideTelemetry,
-    RouteDetail, RouteLibrary, RoutePoint, RouteSummary, SensorHub, SensorState, SimulatorInput,
-    Storage, UserProfile, VelowayError, VisualMode,
+    builtin_workouts, curated_catalog_entries, ensure_demo_routes, ensure_starter_routes,
+    export_ride_gpx, export_ride_tcx, fetch_catalog as fetch_remote_catalog,
+    french_youtube_catalog_entries, install_catalog_entry, CatalogEntry, ExportedRideFile,
+    GhostConfig, PanoramaxClient, RideEngine, RideRecord, RideState, RideTelemetry, RouteDetail,
+    RouteLibrary, RoutePoint, RouteSummary, SensorHub, SensorState, SimulatorInput, Storage,
+    TrainerCommand, UserProfile, VelowayError, VisualMode, WorkoutPreset,
 };
 
 const EVENT_TELEMETRY: &str = "veloway:telemetry";
@@ -158,11 +159,20 @@ fn list_routes(state: State<'_, AppState>) -> Result<Vec<RouteSummary>, String> 
     let manifests = library.list_manifests().map_err(|e| e.to_string())?;
     let favorites = state.storage.load_favorites().map_err(|e| e.to_string())?;
     let history = state.storage.load_history().map_err(|e| e.to_string())?;
+    let checkpoints = state
+        .storage
+        .load_checkpoints()
+        .map_err(|e| e.to_string())?;
     let media_base = state.media_base_url.as_str();
 
     Ok(manifests
         .iter()
-        .map(|manifest| library.build_summary(manifest, &favorites, &history, Some(media_base)))
+        .map(|manifest| {
+            let mut summary =
+                library.build_summary(manifest, &favorites, &history, Some(media_base));
+            RouteLibrary::apply_checkpoint(&mut summary, &checkpoints);
+            summary
+        })
         .collect())
 }
 
@@ -172,13 +182,19 @@ fn get_route(state: State<'_, AppState>, id: String) -> Result<RouteDetail, Stri
     let manifest = library.load_manifest(&id).map_err(|e| e.to_string())?;
     let favorites = state.storage.load_favorites().map_err(|e| e.to_string())?;
     let history = state.storage.load_history().map_err(|e| e.to_string())?;
+    let checkpoints = state
+        .storage
+        .load_checkpoints()
+        .map_err(|e| e.to_string())?;
 
-    Ok(library.build_detail(
+    let mut detail = library.build_detail(
         &manifest,
         &favorites,
         &history,
         Some(state.media_base_url.as_str()),
-    ))
+    );
+    RouteLibrary::apply_checkpoint(&mut detail.summary, &checkpoints);
+    Ok(detail)
 }
 
 #[tauri::command]
@@ -195,14 +211,24 @@ fn toggle_favorite(
         .map_err(|e| e.to_string())?;
     let favorites = state.storage.load_favorites().map_err(|e| e.to_string())?;
     let history = state.storage.load_history().map_err(|e| e.to_string())?;
-    let summary = library.build_summary(
+    let checkpoints = state
+        .storage
+        .load_checkpoints()
+        .map_err(|e| e.to_string())?;
+    let mut summary = library.build_summary(
         &manifest,
         &favorites,
         &history,
         Some(state.media_base_url.as_str()),
     );
+    RouteLibrary::apply_checkpoint(&mut summary, &checkpoints);
     let _ = app.emit(EVENT_ROUTES_CHANGED, ());
     Ok(summary)
+}
+
+#[tauri::command]
+fn list_workouts() -> Vec<WorkoutPreset> {
+    builtin_workouts()
 }
 
 #[tauri::command]
@@ -282,22 +308,25 @@ async fn start_ride(
     state: State<'_, AppState>,
     route_id: String,
     ghost: GhostConfig,
+    start_distance_m: Option<f64>,
+    workout_id: Option<String>,
 ) -> Result<RideTelemetry, String> {
+    let start_dist = start_distance_m.unwrap_or(0.0);
     let (mut telemetry, context) = {
         let mut engine = state.engine.lock().unwrap_or_else(|e| e.into_inner());
         let tel = engine
-            .start_ride(&route_id, ghost)
+            .start_ride_with_options(&route_id, ghost, start_dist, workout_id.as_deref())
             .map_err(|e| e.to_string())?;
         let ctx = engine.active_route_context();
         (tel, ctx)
     };
 
-    if let Some((active_id, VisualMode::StreetView, _, mut points)) = context {
-        if needs_initial_panoramas(&points, 0.0, 1200.0) {
+    if let Some((active_id, VisualMode::StreetView, dist_m, mut points)) = context {
+        if needs_initial_panoramas(&points, dist_m, dist_m + 1200.0) {
             let panoramax = PanoramaxClient::new();
             if let Ok(updates) = tokio::time::timeout(
                 Duration::from_secs(4),
-                panoramax.populate_window(&mut points, 0.0, 1200.0, 10.0),
+                panoramax.populate_window(&mut points, dist_m, dist_m + 1200.0, 10.0),
             )
             .await
             {
@@ -322,6 +351,7 @@ fn pause_ride(app: AppHandle, state: State<'_, AppState>) -> Result<RideTelemetr
         let mut engine = state.engine.lock().unwrap_or_else(|e| e.into_inner());
         engine.pause_ride().map_err(|e| e.to_string())?
     };
+    state.sensors.send_simulation_grade(0.0);
     let _ = app.emit(EVENT_TELEMETRY, telemetry.clone());
     Ok(telemetry)
 }
@@ -331,6 +361,32 @@ fn resume_ride(app: AppHandle, state: State<'_, AppState>) -> Result<RideTelemet
     let telemetry = {
         let mut engine = state.engine.lock().unwrap_or_else(|e| e.into_inner());
         engine.resume_ride().map_err(|e| e.to_string())?
+    };
+    let _ = app.emit(EVENT_TELEMETRY, telemetry.clone());
+    Ok(telemetry)
+}
+
+#[tauri::command]
+fn set_workout_bias(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    bias_pct: f64,
+) -> Result<RideTelemetry, String> {
+    let telemetry = {
+        let mut engine = state.engine.lock().unwrap_or_else(|e| e.into_inner());
+        engine
+            .set_workout_bias(bias_pct)
+            .map_err(|e| e.to_string())?
+    };
+    let _ = app.emit(EVENT_TELEMETRY, telemetry.clone());
+    Ok(telemetry)
+}
+
+#[tauri::command]
+fn skip_workout_block(app: AppHandle, state: State<'_, AppState>) -> Result<RideTelemetry, String> {
+    let telemetry = {
+        let mut engine = state.engine.lock().unwrap_or_else(|e| e.into_inner());
+        engine.skip_workout_block().map_err(|e| e.to_string())?
     };
     let _ = app.emit(EVENT_TELEMETRY, telemetry.clone());
     Ok(telemetry)
@@ -357,6 +413,7 @@ fn finish_ride(app: AppHandle, state: State<'_, AppState>) -> Result<RideRecord,
         let telemetry = engine.telemetry();
         (record, telemetry)
     };
+    state.sensors.send_simulation_grade(0.0);
     let _ = app.emit(EVENT_TELEMETRY, telemetry);
     let _ = app.emit(EVENT_ROUTES_CHANGED, ());
     Ok(record)
@@ -371,6 +428,26 @@ fn get_telemetry(state: State<'_, AppState>) -> RideTelemetry {
 #[tauri::command]
 fn list_history(state: State<'_, AppState>) -> Result<Vec<RideRecord>, String> {
     state.storage.load_history().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn export_ride(
+    state: State<'_, AppState>,
+    ride_id: String,
+    format: String,
+) -> Result<ExportedRideFile, String> {
+    let records = state.storage.load_history().map_err(|e| e.to_string())?;
+    let record = records
+        .into_iter()
+        .find(|r| r.id == ride_id)
+        .ok_or_else(|| format!("Sortie introuvable : {ride_id}"))?;
+    let library = state.current_library();
+    let route = library.load_manifest(&record.route_id).ok();
+    match format.trim().to_ascii_lowercase().as_str() {
+        "gpx" => Ok(export_ride_gpx(&record, route.as_ref())),
+        "tcx" => Ok(export_ride_tcx(&record, route.as_ref())),
+        other => Err(format!("Format d'export non pris en charge : {other}")),
+    }
 }
 
 #[tauri::command]
@@ -574,13 +651,20 @@ pub fn run() {
                     match current_state {
                         RideState::Running => {
                             let reading = sensors_for_tick.reading();
-                            let (telemetry, ftms_grade) = {
+                            let (telemetry, trainer_cmd) = {
                                 let mut guard =
                                     engine_for_tick.lock().unwrap_or_else(|e| e.into_inner());
                                 guard.tick(dt_sec, &reading)
                             };
-                            if let Some(grade_pct) = ftms_grade {
-                                sensors_for_tick.send_simulation_grade(grade_pct);
+                            if let Some(cmd) = trainer_cmd {
+                                match cmd {
+                                    TrainerCommand::SimGrade(grade_pct) => {
+                                        sensors_for_tick.send_simulation_grade(grade_pct);
+                                    }
+                                    TrainerCommand::ErgWatts(watts) => {
+                                        sensors_for_tick.send_target_power(watts);
+                                    }
+                                }
                             }
                             let _ = app_for_tick.emit(EVENT_TELEMETRY, telemetry);
                         }
@@ -730,13 +814,17 @@ pub fn run() {
             get_route,
             toggle_favorite,
             delete_route,
+            list_workouts,
             start_ride,
             pause_ride,
             resume_ride,
+            set_workout_bias,
+            skip_workout_block,
             set_slope_intensity,
             finish_ride,
             get_telemetry,
             list_history,
+            export_ride,
             fetch_catalog,
             install_catalog_route,
             import_gpx_streetview,

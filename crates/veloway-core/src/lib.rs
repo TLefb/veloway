@@ -3,6 +3,7 @@ pub mod catalog;
 pub mod demo;
 pub mod elevation;
 pub mod engine;
+pub mod export;
 pub mod french_catalog;
 pub mod ftms;
 pub mod ghost;
@@ -10,6 +11,7 @@ pub mod physics;
 pub mod route;
 pub mod storage;
 pub mod types;
+pub mod workout;
 pub mod zip_stream;
 
 use thiserror::Error;
@@ -42,7 +44,7 @@ pub enum VelowayError {
 
 pub type Result<T> = std::result::Result<T, VelowayError>;
 
-pub use ble::{SensorHub, SensorReading};
+pub use ble::{SensorHub, SensorReading, TrainerCommand};
 pub use catalog::{
     curated_catalog_entries, fetch_catalog, install_catalog_entry, install_incyclist_api_route,
     INCYCLIST_PUBLIC_API, MEISTERLAMPE_API, VANGESTEL_CATALOG_URL,
@@ -53,14 +55,16 @@ pub use elevation::{
     resample_track, smooth_elevation_savgol, ElevationStats, RawTrackPoint, SlopeRateLimiter,
 };
 pub use engine::RideEngine;
+pub use export::{export_ride_gpx, export_ride_tcx};
 pub use french_catalog::{
     find_french_youtube_spec, french_youtube_catalog_entries, french_youtube_starter_specs,
     install_youtube_hd_route, FrenchYouTubeSpec, FRENCH_YOUTUBE_HD_SPECS,
 };
 pub use ftms::{
-    encode_indoor_bike_simulation, encode_request_control, encode_reset, encode_start_resume,
-    encode_stop_pause, parse_heart_rate_measurement, parse_indoor_bike_data, IndoorBikeSample,
-    FTMS_CONTROL_POINT, FTMS_SERVICE, HEART_RATE_MEASUREMENT, HRS_SERVICE, INDOOR_BIKE_DATA,
+    encode_indoor_bike_simulation, encode_request_control, encode_reset, encode_set_target_power,
+    encode_start_resume, encode_stop_pause, parse_heart_rate_measurement, parse_indoor_bike_data,
+    IndoorBikeSample, FTMS_CONTROL_POINT, FTMS_SERVICE, HEART_RATE_MEASUREMENT, HRS_SERVICE,
+    INDOOR_BIKE_DATA,
 };
 pub use ghost::{GhostStatus, GhostTracker};
 pub use physics::{heart_rate_zone, CyclingPhysics};
@@ -71,10 +75,12 @@ pub use route::{
 };
 pub use storage::Storage;
 pub use types::{
-    CatalogEntry, Difficulty, DownloadProgress, DownloadStatus, GhostConfig, ProfilePreviewPoint,
-    RideRecord, RideSample, RideState, RideTelemetry, RouteDetail, RoutePoint, RouteSummary,
-    SensorState, SimulatorInput, StreetViewProvider, UserProfile, VisualMode,
+    ActiveWorkoutState, CatalogEntry, Difficulty, DownloadProgress, DownloadStatus,
+    ExportedRideFile, GhostConfig, ProfilePreviewPoint, RideRecord, RideSample, RideState,
+    RideTelemetry, RouteDetail, RoutePoint, RouteSummary, SensorState, SimulatorInput,
+    StreetViewProvider, UserProfile, VisualMode, WorkoutBlock, WorkoutPreset,
 };
+pub use workout::{builtin_workouts, find_workout, WorkoutRunner};
 pub use zip_stream::{
     find_zip_stream_spec, install_remote_zip_stream_route, load_zip_stream_config,
     open_zip_range_stream, parse_zip_range_header, save_zip_stream_config,

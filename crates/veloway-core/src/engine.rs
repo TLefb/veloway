@@ -1,7 +1,9 @@
+use std::collections::VecDeque;
+
 use chrono::Utc;
 use uuid::Uuid;
 
-use crate::ble::SensorReading;
+use crate::ble::{SensorReading, TrainerCommand};
 use crate::elevation::SlopeRateLimiter;
 use crate::ghost::GhostTracker;
 use crate::physics::{heart_rate_zone, CyclingPhysics};
@@ -11,6 +13,7 @@ use crate::types::{
     GhostConfig, RideRecord, RideSample, RideState, RideTelemetry, RoutePoint, StreetViewProvider,
     UserProfile, VisualMode,
 };
+use crate::workout::{find_workout, WorkoutRunner};
 use crate::{Result, VelowayError};
 
 const STOPPED_SPEED_KMH: f64 = 0.5;
@@ -20,6 +23,29 @@ const PLAYBACK_RATE_EMA_ALPHA: f64 = 0.25;
 const FTMS_INTERVAL_SEC: f64 = 1.0;
 const SAMPLE_INTERVAL_SEC: f64 = 1.0;
 const LIVE_GAIN_HYSTERESIS_M: f64 = 1.5;
+const AUTO_PAUSE_DELAY_SEC: f64 = 5.0;
+const POWER_WINDOW_SEC: f64 = 3.0;
+const NP_WINDOW_SAMPLES: usize = 30;
+const CHECKPOINT_MIN_DIST_M: f64 = 300.0;
+const FULL_RIDE_PB_START_LIMIT_M: f64 = 100.0;
+
+fn compute_upcoming_grade_pct(route: &RouteManifest, distance_m: f64) -> f64 {
+    let near_d = (distance_m + 40.0).min(route.distance_m);
+    let far_d = (distance_m + 340.0).min(route.distance_m);
+    let span = far_d - near_d;
+    if span < 5.0 {
+        return sample_at_distance(&route.points, distance_m)
+            .map(|s| s.grade_pct)
+            .unwrap_or(0.0);
+    }
+    let alt_near = sample_at_distance(&route.points, near_d)
+        .map(|s| s.alt_m)
+        .unwrap_or(0.0);
+    let alt_far = sample_at_distance(&route.points, far_d)
+        .map(|s| s.alt_m)
+        .unwrap_or(alt_near);
+    (((alt_far - alt_near) / span) * 100.0).clamp(-25.0, 25.0)
+}
 
 pub struct RideEngine {
     storage: Storage,
@@ -31,8 +57,11 @@ pub struct RideEngine {
     active_route: Option<RouteManifest>,
     ghost: GhostTracker,
     previous_best: Option<RideRecord>,
+    workout: Option<WorkoutRunner>,
+    workout_force_erg_send: bool,
     started_at_iso: String,
     elapsed_sec: f64,
+    start_distance_m: f64,
     distance_m: f64,
     speed_mps: f64,
     elevation_gain_so_far_m: f64,
@@ -47,6 +76,17 @@ pub struct RideEngine {
     speed_sum_mps_s: f64,
     hr_sum_bpm_s: f64,
     hr_duration_s: f64,
+    hr_zone_sec: [f64; 5],
+    cadence_sum_rpm_s: f64,
+    cadence_duration_s: f64,
+    kilojoules: f64,
+    power_window_3s: VecDeque<(f64, f64)>,
+    np_window_30s: VecDeque<f64>,
+    np_pow4_sum: f64,
+    np_pow4_count: u64,
+    idle_zero_sec: f64,
+    has_pedaled: bool,
+    auto_paused: bool,
     max_power_w: f64,
     max_hr_bpm: Option<u16>,
     last_telemetry: RideTelemetry,
@@ -68,8 +108,11 @@ impl RideEngine {
             active_route: None,
             ghost: GhostTracker::default(),
             previous_best: None,
+            workout: None,
+            workout_force_erg_send: false,
             started_at_iso: String::new(),
             elapsed_sec: 0.0,
+            start_distance_m: 0.0,
             distance_m: 0.0,
             speed_mps: 0.0,
             elevation_gain_so_far_m: 0.0,
@@ -84,6 +127,17 @@ impl RideEngine {
             speed_sum_mps_s: 0.0,
             hr_sum_bpm_s: 0.0,
             hr_duration_s: 0.0,
+            hr_zone_sec: [0.0; 5],
+            cadence_sum_rpm_s: 0.0,
+            cadence_duration_s: 0.0,
+            kilojoules: 0.0,
+            power_window_3s: VecDeque::new(),
+            np_window_30s: VecDeque::new(),
+            np_pow4_sum: 0.0,
+            np_pow4_count: 0,
+            idle_zero_sec: 0.0,
+            has_pedaled: false,
+            auto_paused: false,
             max_power_w: 0.0,
             max_hr_bpm: None,
             last_telemetry: RideTelemetry::default(),
@@ -91,10 +145,17 @@ impl RideEngine {
     }
 
     pub fn reload_profile(&mut self, profile: UserProfile) {
+        let ftp_changed = self.profile.ftp_watts != profile.ftp_watts;
         self.physics = CyclingPhysics::from_profile(&profile);
         self.slope_limiter
             .set_intensity_pct(profile.slope_intensity_pct);
         self.profile = profile;
+        if let Some(ref runner) = self.workout {
+            self.last_telemetry.workout = Some(runner.snapshot(self.profile.ftp_watts));
+            if ftp_changed && !runner.is_completed() {
+                self.workout_force_erg_send = true;
+            }
+        }
     }
 
     pub fn state(&self) -> RideState {
@@ -156,13 +217,30 @@ impl RideEngine {
         route_id: &str,
         ghost_config: GhostConfig,
     ) -> Result<RideTelemetry> {
+        self.start_ride_with_options(route_id, ghost_config, 0.0, None)
+    }
+
+    pub fn start_ride_with_options(
+        &mut self,
+        route_id: &str,
+        ghost_config: GhostConfig,
+        start_distance_m: f64,
+        workout_id: Option<&str>,
+    ) -> Result<RideTelemetry> {
         let route = self.library.load_manifest(route_id)?;
         let previous_best = self
             .storage
             .best_ride_for_route(route_id, route.distance_m)?;
         let ghost = GhostTracker::new(ghost_config, previous_best.as_ref());
 
-        let start_sample = sample_at_distance(&route.points, 0.0);
+        let max_start = (route.distance_m - 200.0).max(0.0);
+        let start_dist = if start_distance_m.is_finite() {
+            start_distance_m.clamp(0.0, max_start)
+        } else {
+            0.0
+        };
+
+        let start_sample = sample_at_distance(&route.points, start_dist);
         let initial_alt = start_sample.as_ref().map(|s| s.alt_m).unwrap_or(0.0);
         let initial_grade = start_sample.as_ref().map(|s| s.grade_pct).unwrap_or(0.0);
         let initial_lat = start_sample.as_ref().map(|s| s.lat).unwrap_or(0.0);
@@ -170,15 +248,28 @@ impl RideEngine {
         let initial_bearing = start_sample.as_ref().map(|s| s.bearing_deg).unwrap_or(0.0);
         let initial_video = start_sample.as_ref().and_then(|s| s.video_sec);
         let (initial_pano, initial_next_panos) =
-            self.resolve_panoramas(&route, 0.0, start_sample.as_ref());
+            self.resolve_panoramas(&route, start_dist, start_sample.as_ref());
+        let upcoming_grade_pct = compute_upcoming_grade_pct(&route, start_dist);
+
+        let workout = workout_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .and_then(find_workout)
+            .map(WorkoutRunner::new);
+        let workout_snapshot = workout
+            .as_ref()
+            .map(|runner| runner.snapshot(self.profile.ftp_watts));
 
         self.slope_limiter.reset();
         self.state = RideState::Running;
         self.previous_best = previous_best;
         self.ghost = ghost;
+        self.workout_force_erg_send = workout.is_some();
+        self.workout = workout;
         self.started_at_iso = Utc::now().to_rfc3339();
         self.elapsed_sec = 0.0;
-        self.distance_m = 0.0;
+        self.start_distance_m = start_dist;
+        self.distance_m = start_dist;
         self.speed_mps = 0.0;
         self.elevation_gain_so_far_m = 0.0;
         self.last_gain_ref_alt_m = Some(initial_alt);
@@ -192,16 +283,34 @@ impl RideEngine {
         self.speed_sum_mps_s = 0.0;
         self.hr_sum_bpm_s = 0.0;
         self.hr_duration_s = 0.0;
+        self.hr_zone_sec = [0.0; 5];
+        self.cadence_sum_rpm_s = 0.0;
+        self.cadence_duration_s = 0.0;
+        self.kilojoules = 0.0;
+        self.power_window_3s.clear();
+        self.np_window_30s.clear();
+        self.np_pow4_sum = 0.0;
+        self.np_pow4_count = 0;
+        self.idle_zero_sec = 0.0;
+        self.has_pedaled = false;
+        self.auto_paused = false;
         self.max_power_w = 0.0;
         self.max_hr_bpm = None;
+
+        let remaining_m = (route.distance_m - start_dist).max(0.0);
+        let progress_pct = if route.distance_m > 0.0 {
+            ((start_dist / route.distance_m) * 100.0).clamp(0.0, 100.0)
+        } else {
+            100.0
+        };
 
         let telemetry = RideTelemetry {
             state: RideState::Running,
             route_id: Some(route.id.clone()),
             elapsed_sec: 0.0,
-            distance_m: 0.0,
-            remaining_m: route.distance_m,
-            progress_pct: 0.0,
+            distance_m: start_dist,
+            remaining_m,
+            progress_pct,
             speed_kmh: 0.0,
             power_w: 0.0,
             cadence_rpm: 0.0,
@@ -224,11 +333,42 @@ impl RideEngine {
             avg_power_w: 0.0,
             avg_hr_bpm: None,
             max_hr_bpm: None,
+            power_3s_w: 0.0,
+            watts_per_kg: 0.0,
+            upcoming_grade_pct,
+            eta_sec: None,
+            kilojoules: 0.0,
+            auto_paused: false,
+            workout: workout_snapshot,
         };
 
         self.active_route = Some(route);
         self.last_telemetry = telemetry.clone();
         Ok(telemetry)
+    }
+
+    pub fn set_workout_bias(&mut self, pct: f64) -> Result<RideTelemetry> {
+        let Some(ref mut runner) = self.workout else {
+            return Err(VelowayError::InvalidState(
+                "Aucun entraînement structuré actif".to_string(),
+            ));
+        };
+        runner.set_bias_pct(pct);
+        self.workout_force_erg_send = true;
+        self.last_telemetry.workout = Some(runner.snapshot(self.profile.ftp_watts));
+        Ok(self.last_telemetry.clone())
+    }
+
+    pub fn skip_workout_block(&mut self) -> Result<RideTelemetry> {
+        let Some(ref mut runner) = self.workout else {
+            return Err(VelowayError::InvalidState(
+                "Aucun entraînement structuré actif".to_string(),
+            ));
+        };
+        runner.skip_block();
+        self.workout_force_erg_send = true;
+        self.last_telemetry.workout = Some(runner.snapshot(self.profile.ftp_watts));
+        Ok(self.last_telemetry.clone())
     }
 
     pub fn pause_ride(&mut self) -> Result<RideTelemetry> {
@@ -237,9 +377,18 @@ impl RideEngine {
                 "Impossible de mettre en pause : aucune sortie en cours".to_string(),
             ));
         }
+        if let Some(ref route) = self.active_route {
+            if self.distance_m >= CHECKPOINT_MIN_DIST_M && self.distance_m < route.distance_m * 0.98
+            {
+                let _ = self.storage.set_checkpoint(&route.id, self.distance_m);
+            }
+        }
         self.state = RideState::Paused;
+        self.auto_paused = false;
+        self.idle_zero_sec = 0.0;
         self.video_playback_rate = 0.0;
         self.last_telemetry.state = RideState::Paused;
+        self.last_telemetry.auto_paused = false;
         self.last_telemetry.video_playback_rate = 0.0;
         Ok(self.last_telemetry.clone())
     }
@@ -251,11 +400,22 @@ impl RideEngine {
             ));
         }
         self.state = RideState::Running;
+        self.auto_paused = false;
+        self.idle_zero_sec = 0.0;
+        self.ftms_initialized = false;
+        if self.workout.as_ref().is_some_and(|w| !w.is_completed()) {
+            self.workout_force_erg_send = true;
+        }
         self.last_telemetry.state = RideState::Running;
+        self.last_telemetry.auto_paused = false;
         Ok(self.last_telemetry.clone())
     }
 
-    pub fn tick(&mut self, dt_sec: f64, reading: &SensorReading) -> (RideTelemetry, Option<f64>) {
+    pub fn tick(
+        &mut self,
+        dt_sec: f64,
+        reading: &SensorReading,
+    ) -> (RideTelemetry, Option<TrainerCommand>) {
         if self.state != RideState::Running || dt_sec <= 0.0 {
             self.last_telemetry.state = self.state;
             if self.state != RideState::Running {
@@ -268,6 +428,50 @@ impl RideEngine {
             return (self.last_telemetry.clone(), None);
         };
 
+        if self.profile.auto_pause {
+            if reading.power_w >= 5.0 || reading.cadence_rpm >= 5.0 {
+                self.has_pedaled = true;
+                self.idle_zero_sec = 0.0;
+                if self.auto_paused {
+                    self.auto_paused = false;
+                    self.ftms_initialized = false;
+                    if self.workout.as_ref().is_some_and(|w| !w.is_completed()) {
+                        self.workout_force_erg_send = true;
+                    }
+                }
+            } else if self.has_pedaled {
+                let was_auto_paused = self.auto_paused;
+                self.idle_zero_sec += dt_sec;
+                if self.idle_zero_sec >= AUTO_PAUSE_DELAY_SEC {
+                    self.auto_paused = true;
+                    self.speed_mps = 0.0;
+                    self.video_playback_rate = 0.0;
+                    self.last_telemetry.speed_kmh = 0.0;
+                    self.last_telemetry.power_w = reading.power_w.max(0.0);
+                    self.last_telemetry.cadence_rpm = reading.cadence_rpm.max(0.0);
+                    self.last_telemetry.heart_rate_bpm = reading.heart_rate_bpm;
+                    self.last_telemetry.hr_zone = reading.heart_rate_bpm.map(|bpm| {
+                        heart_rate_zone(bpm, self.profile.max_hr, self.profile.resting_hr)
+                    });
+                    self.last_telemetry.video_playback_rate = 0.0;
+                    self.last_telemetry.auto_paused = true;
+                    self.last_telemetry.eta_sec = None;
+                    if !was_auto_paused {
+                        self.sent_grade_pct = 0.0;
+                        self.last_telemetry.sent_grade_pct = 0.0;
+                        return (
+                            self.last_telemetry.clone(),
+                            Some(TrainerCommand::SimGrade(0.0)),
+                        );
+                    }
+                    return (self.last_telemetry.clone(), None);
+                }
+            }
+        } else {
+            self.auto_paused = false;
+            self.idle_zero_sec = 0.0;
+        }
+
         let before = sample_at_distance(&route.points, self.distance_m);
         let grade_before = before.as_ref().map(|s| s.grade_pct).unwrap_or(0.0);
 
@@ -276,6 +480,13 @@ impl RideEngine {
                 .step_speed_mps(self.speed_mps, reading.power_w, grade_before, dt_sec);
         self.elapsed_sec += dt_sec;
         self.distance_m = (self.distance_m + self.speed_mps * dt_sec).min(route.distance_m);
+
+        let mut workout_changed = false;
+        if let Some(ref mut runner) = self.workout {
+            if runner.tick(dt_sec) {
+                workout_changed = true;
+            }
+        }
 
         let sampled = sample_at_distance(&route.points, self.distance_m);
         let grade_pct = sampled.as_ref().map(|s| s.grade_pct).unwrap_or(0.0);
@@ -288,6 +499,7 @@ impl RideEngine {
             .as_ref()
             .and_then(|s| s.local_filmed_speed_mps)
             .unwrap_or(8.0);
+        let upcoming_grade_pct = compute_upcoming_grade_pct(&route, self.distance_m);
 
         if let Some(ref_alt) = self.last_gain_ref_alt_m {
             if altitude_m >= ref_alt + LIVE_GAIN_HYSTERESIS_M {
@@ -315,16 +527,36 @@ impl RideEngine {
         }
 
         self.ftms_accum_sec += dt_sec;
-        let ftms_grade_to_send = if !self.ftms_initialized {
+        let active_erg_watts = self
+            .workout
+            .as_ref()
+            .filter(|w| !w.is_completed())
+            .map(|w| w.target_watts_for(self.profile.ftp_watts));
+
+        let trainer_cmd = if let Some(watts) = active_erg_watts {
+            if !self.ftms_initialized
+                || self.workout_force_erg_send
+                || workout_changed
+                || self.ftms_accum_sec >= FTMS_INTERVAL_SEC
+            {
+                self.ftms_initialized = true;
+                self.workout_force_erg_send = false;
+                self.ftms_accum_sec = 0.0;
+                Some(TrainerCommand::ErgWatts(watts))
+            } else {
+                None
+            }
+        } else if !self.ftms_initialized {
             self.ftms_initialized = true;
+            self.workout_force_erg_send = false;
             self.ftms_accum_sec = 0.0;
             self.sent_grade_pct = self.slope_limiter.update(grade_pct, 1.0);
-            Some(self.sent_grade_pct)
-        } else if self.ftms_accum_sec >= FTMS_INTERVAL_SEC {
-            let step_dt = self.ftms_accum_sec;
+            Some(TrainerCommand::SimGrade(self.sent_grade_pct))
+        } else if self.ftms_accum_sec >= FTMS_INTERVAL_SEC || workout_changed {
+            let step_dt = self.ftms_accum_sec.max(0.1);
             self.ftms_accum_sec = 0.0;
             self.sent_grade_pct = self.slope_limiter.update(grade_pct, step_dt);
-            Some(self.sent_grade_pct)
+            Some(TrainerCommand::SimGrade(self.sent_grade_pct))
         } else {
             None
         };
@@ -333,15 +565,39 @@ impl RideEngine {
         let cadence_rpm = reading.cadence_rpm.max(0.0);
         self.power_sum_w_s += power_w * dt_sec;
         self.speed_sum_mps_s += self.speed_mps * dt_sec;
+        self.kilojoules += (power_w * dt_sec) / 1000.0;
         if power_w > self.max_power_w {
             self.max_power_w = power_w;
         }
+        if cadence_rpm > 0.0 {
+            self.cadence_sum_rpm_s += cadence_rpm * dt_sec;
+            self.cadence_duration_s += dt_sec;
+        }
+
+        self.power_window_3s.push_back((self.elapsed_sec, power_w));
+        while let Some(&(ts, _)) = self.power_window_3s.front() {
+            if self.elapsed_sec - ts > POWER_WINDOW_SEC {
+                self.power_window_3s.pop_front();
+            } else {
+                break;
+            }
+        }
+        let power_3s_w = if self.power_window_3s.is_empty() {
+            power_w
+        } else {
+            let sum: f64 = self.power_window_3s.iter().map(|&(_, p)| p).sum();
+            sum / (self.power_window_3s.len() as f64)
+        };
+        let watts_per_kg = power_3s_w / self.profile.weight_kg.max(30.0);
 
         let hr_zone = reading.heart_rate_bpm.map(|bpm| {
             self.hr_sum_bpm_s += f64::from(bpm) * dt_sec;
             self.hr_duration_s += dt_sec;
             self.max_hr_bpm = Some(self.max_hr_bpm.map_or(bpm, |prev| prev.max(bpm)));
-            heart_rate_zone(bpm, self.profile.max_hr, self.profile.resting_hr)
+            let zone = heart_rate_zone(bpm, self.profile.max_hr, self.profile.resting_hr);
+            let idx = usize::from(zone.saturating_sub(1)).min(4);
+            self.hr_zone_sec[idx] += dt_sec;
+            zone
         });
 
         self.sample_accum_sec += dt_sec;
@@ -357,6 +613,15 @@ impl RideEngine {
                 grade_pct,
                 altitude_m,
             });
+            self.np_window_30s.push_back(power_w);
+            if self.np_window_30s.len() > NP_WINDOW_SAMPLES {
+                self.np_window_30s.pop_front();
+            }
+            if self.np_window_30s.len() == NP_WINDOW_SAMPLES {
+                let avg_30s = self.np_window_30s.iter().sum::<f64>() / (NP_WINDOW_SAMPLES as f64);
+                self.np_pow4_sum += avg_30s.powi(4);
+                self.np_pow4_count += 1;
+            }
         }
 
         let ghost_status = self.ghost.step(
@@ -382,11 +647,12 @@ impl RideEngine {
             self.video_playback_rate = 0.0;
         }
 
-        let avg_speed_kmh = if self.elapsed_sec > 0.0 {
-            (self.speed_sum_mps_s / self.elapsed_sec) * 3.6
+        let avg_speed_mps = if self.elapsed_sec > 0.0 {
+            self.speed_sum_mps_s / self.elapsed_sec
         } else {
             0.0
         };
+        let avg_speed_kmh = avg_speed_mps * 3.6;
         let avg_power_w = if self.elapsed_sec > 0.0 {
             self.power_sum_w_s / self.elapsed_sec
         } else {
@@ -397,6 +663,22 @@ impl RideEngine {
         } else {
             None
         };
+        let eta_speed_mps = if self.speed_mps > 1.0 {
+            self.speed_mps
+        } else {
+            avg_speed_mps
+        };
+        let eta_sec = if remaining_m <= 0.0 {
+            Some(0.0)
+        } else if eta_speed_mps > 1.0 {
+            Some(remaining_m / eta_speed_mps)
+        } else {
+            None
+        };
+        let workout_snapshot = self
+            .workout
+            .as_ref()
+            .map(|runner| runner.snapshot(self.profile.ftp_watts));
 
         let telemetry = RideTelemetry {
             state: self.state,
@@ -427,10 +709,17 @@ impl RideEngine {
             avg_power_w,
             avg_hr_bpm,
             max_hr_bpm: self.max_hr_bpm,
+            power_3s_w,
+            watts_per_kg,
+            upcoming_grade_pct,
+            eta_sec,
+            kilojoules: self.kilojoules,
+            auto_paused: self.auto_paused,
+            workout: workout_snapshot,
         };
 
         self.last_telemetry = telemetry.clone();
-        (telemetry, ftms_grade_to_send)
+        (telemetry, trainer_cmd)
     }
 
     pub fn finish_ride(&mut self) -> Result<RideRecord> {
@@ -448,17 +737,29 @@ impl RideEngine {
         } else {
             0.0
         };
+        let normalized_power_w = if self.np_pow4_count > 0 {
+            (self.np_pow4_sum / (self.np_pow4_count as f64)).powf(0.25)
+        } else {
+            avg_power_w
+        };
+        let avg_cadence_rpm = if self.cadence_duration_s > 0.0 {
+            self.cadence_sum_rpm_s / self.cadence_duration_s
+        } else {
+            0.0
+        };
         let avg_hr_bpm = if self.hr_duration_s > 0.0 {
             Some(self.hr_sum_bpm_s / self.hr_duration_s)
         } else {
             None
         };
 
+        let ridden_m = (self.distance_m - self.start_distance_m).max(0.0);
         let completion_threshold = (route.distance_m * 0.98).max(1.0);
-        let current_completed = self.distance_m >= completion_threshold;
+        let full_ride_eligible = self.start_distance_m < FULL_RIDE_PB_START_LIMIT_M;
+        let current_completed = full_ride_eligible && self.distance_m >= completion_threshold;
         let previous_best_sec = self.previous_best.as_ref().map(|b| b.duration_sec);
 
-        let is_personal_best = if self.elapsed_sec <= 0.0 {
+        let is_personal_best = if self.elapsed_sec <= 0.0 || !full_ride_eligible {
             false
         } else if let Some(ref prev) = self.previous_best {
             let prev_completed = prev.distance_m >= completion_threshold;
@@ -467,8 +768,8 @@ impl RideEngine {
             } else if current_completed && prev_completed {
                 self.elapsed_sec < prev.duration_sec
             } else if !current_completed && !prev_completed {
-                self.distance_m > prev.distance_m
-                    || ((self.distance_m - prev.distance_m).abs() < 1.0
+                ridden_m > prev.distance_m
+                    || ((ridden_m - prev.distance_m).abs() < 1.0
                         && self.elapsed_sec < prev.duration_sec)
             } else {
                 false
@@ -476,6 +777,12 @@ impl RideEngine {
         } else {
             true
         };
+
+        if self.distance_m >= completion_threshold {
+            let _ = self.storage.clear_checkpoint(&route.id);
+        } else if self.distance_m >= CHECKPOINT_MIN_DIST_M {
+            let _ = self.storage.set_checkpoint(&route.id, self.distance_m);
+        }
 
         if self.samples.is_empty() && self.elapsed_sec > 0.0 {
             self.samples.push(RideSample {
@@ -490,13 +797,15 @@ impl RideEngine {
             });
         }
 
+        let workout_name = self.workout.take().map(|w| w.workout_name().to_string());
+
         let record = RideRecord {
             id: Uuid::new_v4().to_string(),
             route_id: route.id,
             route_name: route.name,
             started_at_iso: self.started_at_iso.clone(),
             duration_sec: self.elapsed_sec,
-            distance_m: self.distance_m,
+            distance_m: ridden_m,
             elevation_gain_m: self.elevation_gain_so_far_m,
             avg_speed_kmh,
             avg_power_w,
@@ -506,13 +815,22 @@ impl RideEngine {
             is_personal_best,
             previous_best_sec,
             samples: std::mem::take(&mut self.samples),
+            normalized_power_w,
+            kilojoules: self.kilojoules,
+            avg_cadence_rpm,
+            hr_zone_sec: self.hr_zone_sec,
+            workout_name,
         };
 
         self.storage.append_ride(record.clone())?;
         self.state = RideState::Idle;
+        self.auto_paused = false;
+        self.idle_zero_sec = 0.0;
         self.video_playback_rate = 0.0;
         self.last_telemetry.state = RideState::Finished;
+        self.last_telemetry.auto_paused = false;
         self.last_telemetry.video_playback_rate = 0.0;
+        self.last_telemetry.workout = None;
 
         Ok(record)
     }
@@ -687,5 +1005,92 @@ mod tests {
             updated.next_pano_urls,
             vec!["https://panoramax.ign.fr/p3.jpg".to_string()]
         );
+    }
+
+    #[test]
+    fn workout_erg_mode_auto_pause_checkpoints_and_metrics() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Storage::new(dir.path().to_path_buf());
+        let library = RouteLibrary::new(storage.routes_dir());
+        ensure_demo_routes(&library).expect("seed demos");
+
+        let mut engine = RideEngine::new(storage.clone(), library).expect("engine");
+        let started = engine
+            .start_ride_with_options(
+                "alpe-dhuez-21-virages",
+                GhostConfig::None,
+                1500.0,
+                Some("endurance-30"),
+            )
+            .expect("start with options");
+        assert!((started.distance_m - 1500.0).abs() < 1e-6);
+        assert!(started.workout.is_some());
+        assert_eq!(started.workout.as_ref().map(|w| w.target_watts), Some(110));
+
+        let pedaling = SensorReading {
+            power_w: 225.0,
+            cadence_rpm: 85.0,
+            heart_rate_bpm: Some(150),
+            trainer_speed_kmh: 0.0,
+        };
+        let (first_tel, first_cmd) = engine.tick(0.5, &pedaling);
+        assert_eq!(first_cmd, Some(TrainerCommand::ErgWatts(110)));
+        assert!(first_tel.power_3s_w > 200.0);
+        assert!(first_tel.watts_per_kg > 2.5);
+        assert!(first_tel.kilojoules > 0.0);
+
+        let biased = engine.set_workout_bias(110.0).expect("bias");
+        assert_eq!(biased.workout.as_ref().map(|w| w.target_watts), Some(121));
+        let (_tel_b, cmd_b) = engine.tick(0.5, &pedaling);
+        assert_eq!(cmd_b, Some(TrainerCommand::ErgWatts(121)));
+
+        let skipped = engine.skip_workout_block().expect("skip");
+        assert_eq!(skipped.workout.as_ref().map(|w| w.block_index), Some(1));
+        let (_tel_s, cmd_s) = engine.tick(0.5, &pedaling);
+        assert_eq!(cmd_s, Some(TrainerCommand::ErgWatts(150)));
+
+        for _ in 0..35 {
+            let _ = engine.tick(1.0, &pedaling);
+        }
+        let elapsed_before_idle = engine.telemetry().elapsed_sec;
+        let dist_before_idle = engine.telemetry().distance_m;
+
+        let idle = SensorReading::default();
+        let mut saw_zero_grade = false;
+        for _ in 0..6 {
+            let (_tel, cmd) = engine.tick(1.0, &idle);
+            if cmd == Some(TrainerCommand::SimGrade(0.0)) {
+                saw_zero_grade = true;
+            }
+        }
+        assert!(saw_zero_grade);
+        assert!(engine.telemetry().auto_paused);
+        let elapsed_at_autopause = engine.telemetry().elapsed_sec;
+        let dist_at_autopause = engine.telemetry().distance_m;
+        assert!(elapsed_at_autopause >= elapsed_before_idle);
+        assert!(dist_at_autopause >= dist_before_idle);
+
+        let (still_idle, cmd_idle) = engine.tick(1.0, &idle);
+        assert!(still_idle.auto_paused);
+        assert!(cmd_idle.is_none());
+        assert!((still_idle.elapsed_sec - elapsed_at_autopause).abs() < 1e-6);
+
+        let (resumed_tel, resumed_cmd) = engine.tick(0.5, &pedaling);
+        assert!(!resumed_tel.auto_paused);
+        assert_eq!(resumed_cmd, Some(TrainerCommand::ErgWatts(150)));
+
+        let record = engine.finish_ride().expect("finish");
+        assert!(!record.is_personal_best);
+        assert!(record.distance_m < dist_at_autopause);
+        assert!(record.normalized_power_w > 200.0);
+        assert!(record.kilojoules > 5.0);
+        assert!((record.avg_cadence_rpm - 85.0).abs() < 1.0);
+        assert_eq!(record.workout_name.as_deref(), Some("Endurance douce"));
+        assert!(record.hr_zone_sec.iter().sum::<f64>() > 30.0);
+
+        let checkpoints = storage.load_checkpoints().expect("checkpoints");
+        assert!(checkpoints
+            .get("alpe-dhuez-21-virages")
+            .is_some_and(|&d| d > 1500.0));
     }
 }

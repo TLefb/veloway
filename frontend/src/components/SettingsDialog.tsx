@@ -24,15 +24,23 @@ export function SettingsDialog({
   const weightId = useId();
   const bikeWeightId = useId();
   const maxHrId = useId();
+  const ftpId = useId();
   const slopeId = useId();
+  const autoPauseId = useId();
   const simToggleId = useId();
 
-  const [draft, setDraft] = useState<UserProfile>(profile);
+  const normalizeDraft = (source: UserProfile): UserProfile => ({
+    ...source,
+    ftpWatts: source.ftpWatts ?? 200,
+    autoPause: source.autoPause ?? true,
+  });
+
+  const [draft, setDraft] = useState<UserProfile>(() => normalizeDraft(profile));
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) {
-      setDraft(profile);
+      setDraft(normalizeDraft(profile));
       setErrorMsg(null);
     }
   }, [open, profile]);
@@ -157,6 +165,25 @@ export function SettingsDialog({
               </div>
 
               <div className="form-field">
+                <label htmlFor={ftpId}>FTP (W)</label>
+                <input
+                  id={ftpId}
+                  type="number"
+                  min={80}
+                  max={500}
+                  step={5}
+                  value={draft.ftpWatts}
+                  onChange={(e) =>
+                    setDraft({ ...draft, ftpWatts: Number(e.target.value) })
+                  }
+                  required
+                />
+                <span className="form-field-hint">
+                  Puissance seuil pour calibrer les séances ERG.
+                </span>
+              </div>
+
+              <div className="form-field form-field--full">
                 <div className="slider-field-header">
                   <label htmlFor={slopeId}>Intensité des côtes</label>
                   <span className="slider-field-value tabular">
@@ -183,6 +210,26 @@ export function SettingsDialog({
 
           <section className="settings-section">
             <h2 className="settings-section-title">Capteurs et tests</h2>
+            <div className="toggle-row">
+              <div>
+                <label htmlFor={autoPauseId} className="toggle-row-title">
+                  Pause automatique
+                </label>
+                <p className="toggle-row-hint">
+                  Met la sortie en pause automatiquement dès que vous arrêtez de pédaler 5 secondes.
+                </p>
+              </div>
+              <input
+                id={autoPauseId}
+                type="checkbox"
+                className="switch-input"
+                checked={draft.autoPause}
+                onChange={(e) =>
+                  setDraft({ ...draft, autoPause: e.target.checked })
+                }
+              />
+            </div>
+
             <div className="toggle-row">
               <div>
                 <label htmlFor={simToggleId} className="toggle-row-title">

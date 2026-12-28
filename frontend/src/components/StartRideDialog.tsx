@@ -1,6 +1,6 @@
 import { useEffect, useId, useState } from "react";
 import { useModalDialog } from "../hooks/useModalDialog";
-import type { GhostConfig, RouteSummary } from "../types";
+import type { GhostConfig, RouteSummary, WorkoutPreset } from "../types";
 import {
   formatDifficultyLabel,
   formatDistanceKm,
@@ -17,22 +17,59 @@ import { CloseIcon, PlayIcon, RoadIcon, TrophyIcon } from "./Icons";
 interface StartRideDialogProps {
   route: RouteSummary | null;
   defaultSlopeIntensityPct: number;
+  workouts: WorkoutPreset[];
+  ftpWatts: number;
   starting: boolean;
   onClose: () => void;
   onStart: (
     route: RouteSummary,
     ghost: GhostConfig,
-    slopeIntensityPct: number
+    slopeIntensityPct: number,
+    options: { startDistanceM: number; workoutId: string | null }
   ) => void;
 }
 
 type GhostMode = "none" | "personalBest" | "pacer";
+type RideMode = "free" | "erg";
 
 const SLOPE_PRESETS = [50, 75, 100] as const;
+
+function getWorkoutZoneColor(ftpPct: number): string {
+  if (ftpPct >= 105) {
+    return "#D9423E";
+  }
+  if (ftpPct >= 90) {
+    return "#E57A2E";
+  }
+  if (ftpPct >= 76) {
+    return "#E8B923";
+  }
+  if (ftpPct >= 60) {
+    return "#4DA37A";
+  }
+  return "#7A8B99";
+}
+
+function getWorkoutWattRangeLabel(
+  workout: WorkoutPreset,
+  ftpWatts: number
+): string {
+  if (workout.blocks.length === 0) {
+    return `${Math.round(ftpWatts)} W`;
+  }
+  const watts = workout.blocks.map((block) =>
+    Math.max(50, Math.round((block.targetFtpPct / 100) * ftpWatts))
+  );
+  const minW = Math.min(...watts);
+  const maxW = Math.max(...watts);
+  return minW === maxW ? `${minW} W` : `${minW}–${maxW} W`;
+}
 
 export function StartRideDialog({
   route,
   defaultSlopeIntensityPct,
+  workouts,
+  ftpWatts,
   starting,
   onClose,
   onStart,
@@ -41,11 +78,17 @@ export function StartRideDialog({
   const { dialogRef, dialogProps } = useModalDialog({ open, onClose });
   const titleId = useId();
   const wattsId = useId();
+  const startKmId = useId();
 
   const [ghostMode, setGhostMode] = useState<GhostMode>("none");
   const [pacerWatts, setPacerWatts] = useState<number>(190);
   const [slopeIntensityPct, setSlopeIntensityPct] = useState<number>(
     defaultSlopeIntensityPct
+  );
+  const [startDistanceM, setStartDistanceM] = useState<number>(0);
+  const [rideMode, setRideMode] = useState<RideMode>("free");
+  const [selectedWorkoutId, setSelectedWorkoutId] = useState<string | null>(
+    null
   );
 
   useEffect(() => {
@@ -54,7 +97,21 @@ export function StartRideDialog({
     }
     setGhostMode(route.bestTimeSec !== null ? "personalBest" : "none");
     setSlopeIntensityPct(defaultSlopeIntensityPct);
-  }, [route, defaultSlopeIntensityPct]);
+    setStartDistanceM(0);
+    setRideMode("free");
+    setSelectedWorkoutId(workouts[0]?.id ?? null);
+  }, [route, defaultSlopeIntensityPct, workouts]);
+
+  const safeFtp = ftpWatts > 0 ? ftpWatts : 200;
+  const maxStartM = route
+    ? Math.max(0, Math.floor((route.distanceM - 500) / 100) * 100)
+    : 0;
+  const resumeDistanceM = route?.resumeDistanceM ?? null;
+  const hasResume =
+    resumeDistanceM !== null && resumeDistanceM >= 300 && maxStartM > 0;
+  const resumeTargetM = hasResume
+    ? Math.min(maxStartM, Math.round(resumeDistanceM / 100) * 100)
+    : 0;
 
   const handleConfirm = () => {
     if (!route) {
@@ -68,7 +125,12 @@ export function StartRideDialog({
     } else {
       ghost = { mode: "none" };
     }
-    onStart(route, ghost, slopeIntensityPct);
+    const workoutId =
+      rideMode === "erg" ? selectedWorkoutId ?? workouts[0]?.id ?? null : null;
+    onStart(route, ghost, slopeIntensityPct, {
+      startDistanceM,
+      workoutId,
+    });
   };
 
   return (
@@ -99,14 +161,64 @@ export function StartRideDialog({
             </button>
           </div>
 
-          <div className="modal-body">
+          <div className="modal-body modal-body--scroll">
             <div className="start-profile-box">
               <ElevationProfile
                 variant="card"
                 points={route.profilePreview}
                 totalDistanceM={route.distanceM}
+                currentDistanceM={startDistanceM}
               />
             </div>
+
+            {maxStartM > 0 && (
+              <fieldset className="option-group">
+                <legend className="option-legend">Point de départ</legend>
+                <div className="slider-field">
+                  <div className="slider-field-header">
+                    <label htmlFor={startKmId} className="tabular">
+                      Départ : km {formatDistanceKm(startDistanceM, 1)} — Restant{" "}
+                      {formatDistanceKm(
+                        Math.max(0, route.distanceM - startDistanceM),
+                        1
+                      )}{" "}
+                      km
+                    </label>
+                  </div>
+                  <input
+                    id={startKmId}
+                    type="range"
+                    min={0}
+                    max={maxStartM}
+                    step={100}
+                    value={startDistanceM}
+                    onChange={(e) => setStartDistanceM(Number(e.target.value))}
+                  />
+                  {(hasResume || startDistanceM > 0) && (
+                    <div className="start-point-actions">
+                      {hasResume && resumeDistanceM !== null && (
+                        <button
+                          type="button"
+                          className="btn btn--secondary btn--compact"
+                          onClick={() => setStartDistanceM(resumeTargetM)}
+                        >
+                          Reprendre au km {formatDistanceKm(resumeDistanceM, 1)}
+                        </button>
+                      )}
+                      {startDistanceM > 0 && (
+                        <button
+                          type="button"
+                          className="btn btn--ghost btn--compact"
+                          onClick={() => setStartDistanceM(0)}
+                        >
+                          Depuis le départ
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </fieldset>
+            )}
 
             <div className="start-metrics-grid">
               <div className="metric-cell">
@@ -150,6 +262,119 @@ export function StartRideDialog({
                 </span>
               )}
             </div>
+
+            <fieldset className="option-group">
+              <legend className="option-legend">Mode de sortie</legend>
+              <div className="segmented-grid segmented-grid--two">
+                <button
+                  type="button"
+                  className={`choice-tile ${
+                    rideMode === "free" ? "choice-tile--selected" : ""
+                  }`}
+                  aria-pressed={rideMode === "free"}
+                  onClick={() => setRideMode("free")}
+                >
+                  <span className="choice-tile-title">Sortie libre</span>
+                  <span className="choice-tile-hint">Pente réelle du parcours</span>
+                </button>
+
+                <button
+                  type="button"
+                  className={`choice-tile ${
+                    rideMode === "erg" ? "choice-tile--selected" : ""
+                  }`}
+                  aria-pressed={rideMode === "erg"}
+                  disabled={workouts.length === 0}
+                  onClick={() => {
+                    setRideMode("erg");
+                    if (!selectedWorkoutId && workouts[0]) {
+                      setSelectedWorkoutId(workouts[0].id);
+                    }
+                  }}
+                >
+                  <span className="choice-tile-title">Séance guidée</span>
+                  <span className="choice-tile-hint">
+                    Mode ERG · FTP {Math.round(safeFtp)} W
+                  </span>
+                </button>
+              </div>
+
+              {rideMode === "erg" && workouts.length > 0 && (
+                <div className="workout-grid">
+                  {workouts.map((workout) => {
+                    const isSelected =
+                      (selectedWorkoutId ?? workouts[0]?.id) === workout.id;
+                    const totalSec = Math.max(
+                      1,
+                      workout.totalDurationSec ||
+                        workout.blocks.reduce((acc, b) => acc + b.durationSec, 0)
+                    );
+                    const maxPct = Math.max(
+                      100,
+                      ...workout.blocks.map((b) => b.targetFtpPct)
+                    );
+                    let cursorX = 0;
+
+                    return (
+                      <button
+                        key={workout.id}
+                        type="button"
+                        className={`workout-card ${
+                          isSelected ? "workout-card--selected" : ""
+                        }`}
+                        aria-pressed={isSelected}
+                        onClick={() => setSelectedWorkoutId(workout.id)}
+                      >
+                        <div className="workout-card-head">
+                          <span className="workout-card-name">
+                            {workout.name}
+                          </span>
+                          <span className="workout-card-duration tabular">
+                            {formatMinutesEstimate(totalSec / 60)}
+                          </span>
+                        </div>
+                        <svg
+                          viewBox="0 0 120 28"
+                          preserveAspectRatio="none"
+                          aria-hidden="true"
+                          className="workout-mini-svg"
+                        >
+                          {workout.blocks.map((block, idx) => {
+                            const width = Math.max(
+                              1.2,
+                              (block.durationSec / totalSec) * 120
+                            );
+                            const barH = Math.max(
+                              4,
+                              (block.targetFtpPct / maxPct) * 24
+                            );
+                            const x = cursorX;
+                            cursorX += width;
+                            return (
+                              <rect
+                                key={idx}
+                                x={x}
+                                y={28 - barH}
+                                width={Math.max(0.8, width - 0.8)}
+                                height={barH}
+                                rx={1.2}
+                                fill={getWorkoutZoneColor(block.targetFtpPct)}
+                              />
+                            );
+                          })}
+                        </svg>
+                        <div className="workout-card-meta tabular">
+                          <span>{getWorkoutWattRangeLabel(workout, safeFtp)}</span>
+                          <span className="workout-card-category">
+                            {workout.category}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </fieldset>
 
             <fieldset className="option-group">
               <legend className="option-legend">Fantôme</legend>
@@ -219,31 +444,33 @@ export function StartRideDialog({
               )}
             </fieldset>
 
-            <fieldset className="option-group">
-              <legend className="option-legend">Intensité des côtes</legend>
-              <div className="segmented-grid segmented-grid--three">
-                {SLOPE_PRESETS.map((pct) => (
-                  <button
-                    key={pct}
-                    type="button"
-                    className={`choice-tile choice-tile--compact ${
-                      slopeIntensityPct === pct ? "choice-tile--selected" : ""
-                    }`}
-                    aria-pressed={slopeIntensityPct === pct}
-                    onClick={() => setSlopeIntensityPct(pct)}
-                  >
-                    <span className="choice-tile-title tabular">{pct} %</span>
-                    <span className="choice-tile-hint">
-                      {pct === 50
-                        ? "Souple"
-                        : pct === 75
-                          ? "Équilibré"
-                          : "Réaliste"}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            </fieldset>
+            {rideMode === "free" && (
+              <fieldset className="option-group">
+                <legend className="option-legend">Intensité des côtes</legend>
+                <div className="segmented-grid segmented-grid--three">
+                  {SLOPE_PRESETS.map((pct) => (
+                    <button
+                      key={pct}
+                      type="button"
+                      className={`choice-tile choice-tile--compact ${
+                        slopeIntensityPct === pct ? "choice-tile--selected" : ""
+                      }`}
+                      aria-pressed={slopeIntensityPct === pct}
+                      onClick={() => setSlopeIntensityPct(pct)}
+                    >
+                      <span className="choice-tile-title tabular">{pct} %</span>
+                      <span className="choice-tile-hint">
+                        {pct === 50
+                          ? "Souple"
+                          : pct === 75
+                            ? "Équilibré"
+                            : "Réaliste"}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </fieldset>
+            )}
           </div>
 
           <div className="modal-footer">

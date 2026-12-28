@@ -253,6 +253,11 @@ mod tests {
                     altitude_m: 100.0,
                 })
                 .collect(),
+            normalized_power_w: 200.0,
+            kilojoules: 20.0,
+            avg_cadence_rpm: 85.0,
+            hr_zone_sec: [0.0; 5],
+            workout_name: None,
         };
 
         let route = flat_route(1000.0);

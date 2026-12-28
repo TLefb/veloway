@@ -143,6 +143,36 @@ export function getHrZoneColor(zone: number | null): string {
   }
 }
 
+export function formatWattsPerKg(wattsPerKg: number): string {
+  const safe = Number.isFinite(wattsPerKg) ? Math.max(0, wattsPerKg) : 0;
+  return safe.toLocaleString("fr-FR", {
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 1,
+  });
+}
+
+export function formatEta(etaSec: number): string {
+  const roundedMin = Math.max(1, Math.round(etaSec / 60));
+  if (roundedMin >= 60) {
+    const hours = Math.floor(roundedMin / 60);
+    const mins = roundedMin % 60;
+    return mins > 0
+      ? `~${hours} h ${String(mins).padStart(2, "0")}`
+      : `~${hours} h`;
+  }
+  return `~${roundedMin} min`;
+}
+
+export function formatTotalHoursMinutes(totalSec: number): string {
+  const clamped = Math.max(0, Math.round(totalSec));
+  const hours = Math.floor(clamped / 3600);
+  const minutes = Math.floor((clamped % 3600) / 60);
+  if (hours > 0) {
+    return `${hours} h ${String(minutes).padStart(2, "0")}`;
+  }
+  return `${minutes} min`;
+}
+
 export function formatCompassHeading(bearingDeg: number): string {
   const dirs = ["N", "NE", "E", "SE", "S", "SO", "O", "NO"];
   const normalized = ((bearingDeg % 360) + 360) % 360;

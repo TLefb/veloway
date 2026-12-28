@@ -145,6 +145,7 @@ try {
   );
   await page.screenshot({ path: path.join(screenshotDir, "02-settings-dialog.png") });
   await page.locator("dialog[open]").getByLabel(/Prénom/i).fill("Papa");
+  await page.locator("dialog[open]").getByLabel(/FTP/i).fill("220");
   await page
     .locator("dialog[open]")
     .getByRole("button", { name: /Enregistrer les réglages/i })
@@ -152,6 +153,7 @@ try {
   await page.waitForTimeout(250);
   const savedProfile = await fetch(`${baseUrl}/api/profile`).then((r) => r.json());
   assert.equal(savedProfile.riderName, "Papa", "Profile changes must persist");
+  assert.equal(savedProfile.ftpWatts, 220, "FTP watts must persist");
 
   await page.getByRole("button", { name: /Ajouter des parcours/i }).click();
   await page.waitForSelector("dialog[open]");
@@ -431,6 +433,94 @@ try {
   assert.equal(installedAspin.id, "yt-aspin-arreau");
   assert.equal(installedAspin.country, "France");
   console.log(`CATALOG_INSTALL_OK: ${installedAspin.name} (${(installedAspin.distanceM / 1000).toFixed(1)} km, +${Math.round(installedAspin.elevationGainM)} m)`);
+
+  await page
+    .locator("li.route-card", { hasText: "Valdrôme 1" })
+    .locator(".route-card-body")
+    .click();
+  await page.waitForSelector("dialog[open]");
+  const startSlider = page.locator("dialog[open] input[type='range']").first();
+  await startSlider.fill("3000");
+  await page.waitForTimeout(150);
+  await page.locator("dialog[open]").getByRole("button", { name: /Séance guidée/i }).click();
+  await page.waitForTimeout(200);
+  await page.locator("dialog[open]").getByRole("button", { name: /Seuil & Côtes/i }).click();
+  await page.waitForTimeout(200);
+  await page.screenshot({ path: path.join(screenshotDir, "12-start-erg-dialog.png") });
+  await page.locator("dialog[open]").getByRole("button", { name: /Démarrer la sortie/i }).click();
+
+  await page.waitForFunction(
+    () => {
+      const v = document.querySelector("video");
+      return Boolean(v && v.readyState >= 3 && v.videoWidth >= 640);
+    },
+    null,
+    { timeout: 25000 }
+  );
+  await page.waitForTimeout(1500);
+
+  const ergTelBefore = await fetch(`${baseUrl}/api/ride/telemetry`).then((r) => r.json());
+  assert(ergTelBefore.distanceM >= 2950, `Expected start-at-km >= 2950m, got ${ergTelBefore.distanceM}`);
+  assert(ergTelBefore.workout && ergTelBefore.workout.workoutId === "seuil-3x8", "Expected active ERG workout");
+  assert(ergTelBefore.wattsPerKg > 0, "Expected live wattsPerKg");
+
+  await page.getByRole("button", { name: /Augmenter la cible ERG/i }).click();
+  await page.waitForTimeout(250);
+  await page.getByRole("button", { name: /Bloc suivant/i }).click();
+  await page.waitForTimeout(300);
+  const zoomBtn = page.getByRole("button", { name: /Zoom 3 km/i });
+  if (await zoomBtn.isVisible()) {
+    await zoomBtn.click();
+    await page.waitForTimeout(250);
+  }
+  const ergTelAfter = await fetch(`${baseUrl}/api/ride/telemetry`).then((r) => r.json());
+  assert.equal(ergTelAfter.workout.biasPct, 105, "Expected ERG bias +5% to reach 105%");
+  assert.equal(ergTelAfter.workout.blockIndex, 1, "Expected skip block to advance to block 1");
+  await page.screenshot({ path: path.join(screenshotDir, "13-ride-erg-cockpit.png") });
+  console.log(
+    `ERG_AND_START_KM_OK: start=${(ergTelBefore.distanceM / 1000).toFixed(2)}km, block=${ergTelAfter.workout.blockLabel}, target=${ergTelAfter.workout.targetWatts}W, bias=${ergTelAfter.workout.biasPct}%`
+  );
+
+  await page.mouse.move(640, 400);
+  await page.waitForTimeout(200);
+  await page.getByRole("button", { name: /Terminer/i }).first().click();
+  await page.waitForSelector("dialog[open]");
+  await page.locator("dialog[open]").getByRole("button", { name: /Terminer la sortie/i }).click();
+  await page.waitForSelector("text=Retour aux parcours", { timeout: 10000 });
+  await page.waitForTimeout(400);
+  await page.screenshot({ path: path.join(screenshotDir, "14-summary-zones-export.png") });
+
+  const historyList = await fetch(`${baseUrl}/api/history`).then((r) => r.json());
+  assert(historyList.length >= 2, `Expected >= 2 rides in history, got ${historyList.length}`);
+  const latestRide = historyList[0];
+  const gpxText = await fetch(`${baseUrl}/api/history/${latestRide.id}/export?format=gpx`).then((r) => {
+    assert.equal(r.status, 200, "GPX export must return 200");
+    return r.text();
+  });
+  assert(gpxText.includes("<gpx") && gpxText.includes("<trkpt"), "GPX export must contain valid trackpoints");
+  const tcxText = await fetch(`${baseUrl}/api/history/${latestRide.id}/export?format=tcx`).then((r) => {
+    assert.equal(r.status, 200, "TCX export must return 200");
+    return r.text();
+  });
+  assert(
+    tcxText.includes("<TrainingCenterDatabase") && tcxText.includes("<Trackpoint"),
+    "TCX export must contain valid TrainingCenterDatabase"
+  );
+  console.log(`EXPORT_OK: GPX=${gpxText.length}B, TCX=${tcxText.length}B`);
+
+  await page.getByRole("button", { name: /Retour aux parcours/i }).click();
+  await page.waitForSelector("li.route-card");
+  await page.waitForTimeout(300);
+  const updatedRoutes = await fetch(`${baseUrl}/api/routes`).then((r) => r.json());
+  const valdromeRoute = updatedRoutes.find((r) => r.name.includes("Valdrôme 1"));
+  assert(
+    valdromeRoute && valdromeRoute.resumeDistanceM >= 2950,
+    `Expected resume checkpoint >= 2950m on Valdrôme 1, got ${valdromeRoute?.resumeDistanceM}`
+  );
+  await page.getByRole("button", { name: /^Historique/i }).click();
+  await page.waitForTimeout(300);
+  await page.screenshot({ path: path.join(screenshotDir, "15-history-dashboard.png") });
+  console.log(`CHECKPOINT_AND_DASHBOARD_OK: resume=${(valdromeRoute.resumeDistanceM / 1000).toFixed(2)}km`);
 
   assert.equal(pageErrors.length, 0, `Page errors: ${pageErrors.join("; ")}`);
   const realConsoleErrors = consoleErrors.filter(
