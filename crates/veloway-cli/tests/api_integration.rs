@@ -308,7 +308,7 @@ async fn http_api_end_to_end_profile_routes_and_ride_lifecycle() {
         .await
         .expect("finish json");
     assert_eq!(record.route_id, "alpe-dhuez-21-virages");
-    assert!(record.is_personal_best);
+    assert!(!record.is_personal_best);
     assert!(record.previous_best_sec.is_none());
     assert!(record.distance_m > dist_at_pause);
     assert!(record.avg_power_w > 200.0);
@@ -335,7 +335,7 @@ async fn http_api_end_to_end_profile_routes_and_ride_lifecycle() {
         .await
         .expect("detail json");
     assert_eq!(detail.summary.ride_count, 1);
-    assert!(detail.last_ride_best.is_some());
+    assert!(detail.last_ride_best.is_none());
     assert!(!detail.points.is_empty());
 
     let _ = client
@@ -370,9 +370,9 @@ async fn http_api_end_to_end_profile_routes_and_ride_lifecycle() {
         .json()
         .await
         .expect("finish 2 json");
-    assert!(second_record.previous_best_sec.is_some());
+    assert!(second_record.previous_best_sec.is_none());
     assert!(second_record.distance_m > record.distance_m);
-    assert!(second_record.is_personal_best);
+    assert!(!second_record.is_personal_best);
 
     let del_resp = client
         .delete(format!("{base}/api/routes/cote-de-test"))

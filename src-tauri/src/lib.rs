@@ -4,7 +4,7 @@ mod media;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -14,14 +14,15 @@ use tauri_plugin_updater::UpdaterExt;
 use tokio::sync::Notify;
 use tokio::time::MissedTickBehavior;
 use veloway_core::{
-    all_workouts, cache_and_optimize_route_video, curated_catalog_entries, ensure_demo_routes,
-    ensure_starter_routes, export_ride_gpx, export_ride_tcx, fetch_catalog as fetch_remote_catalog,
-    format_ride_debug_line, french_youtube_catalog_entries, install_catalog_entry,
-    is_ffmpeg_available, CatalogEntry, DebugLogSnapshot, ExportedRideFile, GhostConfig,
-    PanoramaxClient, RideEngine, RideRecord, RideState, RideTelemetry, RouteDetail, RouteLibrary,
-    RoutePoint, RouteSummary, SensorHub, SensorState, SimulatorInput, Storage, SystemCapabilities,
-    TrainerCommand, UpdateCheckResult, UpdateProgress, UserProfile, VelowayError, VisualMode,
-    WorkoutPreset,
+    all_workouts, cache_and_optimize_route_video, cleanup_stale_temp_files,
+    curated_catalog_entries, ensure_demo_routes, ensure_starter_routes, export_ride_gpx,
+    export_ride_tcx, fetch_catalog as fetch_remote_catalog, format_ride_debug_line,
+    french_youtube_catalog_entries, install_catalog_entry, is_ffmpeg_available_in,
+    terminate_active_video_processes, tools_dir_for_routes, CatalogEntry, DebugLogSnapshot,
+    DownloadProgress, DownloadStatus, ExportedRideFile, GhostConfig, PanoramaxClient, RideEngine,
+    RideRecord, RideState, RideTelemetry, RouteDetail, RouteLibrary, RoutePoint, RouteSummary,
+    SensorHub, SensorState, SimulatorInput, Storage, SystemCapabilities, TrainerCommand,
+    UpdateCheckResult, UpdateProgress, UserProfile, VelowayError, VisualMode, WorkoutPreset,
 };
 
 const EVENT_TELEMETRY: &str = "veloway:telemetry";
@@ -39,6 +40,7 @@ struct AppState {
     catalog_cache: RwLock<Vec<CatalogEntry>>,
     watcher: Mutex<Option<RecommendedWatcher>>,
     watched_dir: Mutex<PathBuf>,
+    exit_cleanup_done: AtomicBool,
 }
 
 impl AppState {
@@ -69,9 +71,11 @@ fn default_data_dir() -> PathBuf {
 }
 
 #[tauri::command]
-fn get_system_capabilities() -> SystemCapabilities {
+fn get_system_capabilities(state: State<'_, AppState>) -> SystemCapabilities {
+    let routes_dir = state.current_routes_dir();
+    let tools_dir = tools_dir_for_routes(&routes_dir);
     SystemCapabilities {
-        ffmpeg_available: is_ffmpeg_available(),
+        ffmpeg_available: is_ffmpeg_available_in(&tools_dir),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         updater_supported: true,
     }
@@ -184,18 +188,34 @@ async fn cache_route_video(
 ) -> Result<RouteSummary, String> {
     let library = state.current_library();
     let progress_app = app.clone();
+    let error_emitted = Arc::new(AtomicBool::new(false));
+    let error_emitted_cb = Arc::clone(&error_emitted);
     let manifest = cache_and_optimize_route_video(&library, &route_id, move |progress| {
+        if progress.status == DownloadStatus::Error {
+            error_emitted_cb.store(true, Ordering::Release);
+        }
         let _ = progress_app.emit(EVENT_DOWNLOAD_PROGRESS, progress);
     })
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| {
+        let msg = e.to_string();
+        if !error_emitted.swap(true, Ordering::AcqRel) {
+            let _ = app.emit(
+                EVENT_DOWNLOAD_PROGRESS,
+                DownloadProgress {
+                    catalog_id: route_id.clone(),
+                    status: DownloadStatus::Error,
+                    progress_pct: 0.0,
+                    message: msg.clone(),
+                },
+            );
+        }
+        msg
+    })?;
 
-    let favorites = state.storage.load_favorites().map_err(|e| e.to_string())?;
-    let history = state.storage.load_history().map_err(|e| e.to_string())?;
-    let checkpoints = state
-        .storage
-        .load_checkpoints()
-        .map_err(|e| e.to_string())?;
+    let favorites = state.storage.load_favorites().unwrap_or_default();
+    let history = state.storage.load_history().unwrap_or_default();
+    let checkpoints = state.storage.load_checkpoints().unwrap_or_default();
     let mut summary = library.build_summary(
         &manifest,
         &favorites,
@@ -263,16 +283,10 @@ fn save_profile(
 
     {
         let mut engine = state.engine.lock().unwrap_or_else(|e| e.into_inner());
-        let rebuilt = if dir_changed && engine.state() == RideState::Idle {
-            RideEngine::new(state.storage.clone(), RouteLibrary::new(new_routes_dir)).ok()
-        } else {
-            None
-        };
-        if let Some(new_engine) = rebuilt {
-            *engine = new_engine;
-        } else {
-            engine.reload_profile(profile.clone());
+        if dir_changed {
+            engine.set_library(RouteLibrary::new(new_routes_dir));
         }
+        engine.reload_profile(profile.clone());
     }
 
     if dir_changed {
@@ -293,8 +307,8 @@ fn scan_sensors(state: State<'_, AppState>) -> SensorState {
 }
 
 #[tauri::command]
-fn test_trainer_resistance(state: State<'_, AppState>) -> SensorState {
-    state.sensors.trigger_resistance_test()
+async fn test_trainer_resistance(state: State<'_, AppState>) -> Result<SensorState, String> {
+    Ok(state.sensors.trigger_resistance_test())
 }
 
 #[tauri::command]
@@ -511,6 +525,9 @@ async fn start_ride(
         }
     }
 
+    state
+        .sensors
+        .set_ride_active(telemetry.state == RideState::Running && !telemetry.auto_paused);
     let _ = app.emit(EVENT_TELEMETRY, telemetry.clone());
     Ok(telemetry)
 }
@@ -521,6 +538,7 @@ fn pause_ride(app: AppHandle, state: State<'_, AppState>) -> Result<RideTelemetr
         let mut engine = state.engine.lock().unwrap_or_else(|e| e.into_inner());
         engine.pause_ride().map_err(|e| e.to_string())?
     };
+    state.sensors.set_ride_active(false);
     state.sensors.send_simulation_grade(0.0);
     let _ = app.emit(EVENT_TELEMETRY, telemetry.clone());
     Ok(telemetry)
@@ -532,6 +550,9 @@ fn resume_ride(app: AppHandle, state: State<'_, AppState>) -> Result<RideTelemet
         let mut engine = state.engine.lock().unwrap_or_else(|e| e.into_inner());
         engine.resume_ride().map_err(|e| e.to_string())?
     };
+    state
+        .sensors
+        .set_ride_active(telemetry.state == RideState::Running && !telemetry.auto_paused);
     let _ = app.emit(EVENT_TELEMETRY, telemetry.clone());
     Ok(telemetry)
 }
@@ -583,6 +604,7 @@ fn finish_ride(app: AppHandle, state: State<'_, AppState>) -> Result<RideRecord,
         let telemetry = engine.telemetry();
         (record, telemetry)
     };
+    state.sensors.set_ride_active(false);
     state.sensors.send_simulation_grade(0.0);
     let _ = app.emit(EVENT_TELEMETRY, telemetry);
     let _ = app.emit(EVENT_ROUTES_CHANGED, ());
@@ -679,18 +701,48 @@ async fn install_catalog_route(
                         .unwrap_or_else(|e| e.into_inner());
                     *cache = entries;
                 }
-                found
-                    .ok_or_else(|| VelowayError::CatalogNotFound(catalog_id.clone()).to_string())?
+                found.ok_or_else(|| {
+                    let msg = VelowayError::CatalogNotFound(catalog_id.clone()).to_string();
+                    let _ = app.emit(
+                        EVENT_DOWNLOAD_PROGRESS,
+                        DownloadProgress {
+                            catalog_id: catalog_id.clone(),
+                            status: DownloadStatus::Error,
+                            progress_pct: 0.0,
+                            message: msg.clone(),
+                        },
+                    );
+                    msg
+                })?
             }
         }
     };
 
     let progress_app = app.clone();
+    let error_emitted = Arc::new(AtomicBool::new(false));
+    let error_emitted_cb = Arc::clone(&error_emitted);
     let manifest = install_catalog_entry(&entry, &library, move |progress| {
+        if progress.status == DownloadStatus::Error {
+            error_emitted_cb.store(true, Ordering::Release);
+        }
         let _ = progress_app.emit(EVENT_DOWNLOAD_PROGRESS, progress);
     })
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| {
+        let msg = e.to_string();
+        if !error_emitted.swap(true, Ordering::AcqRel) {
+            let _ = app.emit(
+                EVENT_DOWNLOAD_PROGRESS,
+                DownloadProgress {
+                    catalog_id: catalog_id.clone(),
+                    status: DownloadStatus::Error,
+                    progress_pct: 0.0,
+                    message: msg.clone(),
+                },
+            );
+        }
+        msg
+    })?;
 
     let favorites = state.storage.load_favorites().map_err(|e| e.to_string())?;
     let history = state.storage.load_history().map_err(|e| e.to_string())?;
@@ -773,6 +825,7 @@ pub fn run() {
                 PathBuf::from(profile.routes_dir.trim())
             };
             let _ = fs::create_dir_all(&routes_dir);
+            cleanup_stale_temp_files(&routes_dir);
 
             let library = RouteLibrary::new(routes_dir.clone());
 
@@ -897,6 +950,9 @@ pub fn run() {
                                     engine_for_tick.lock().unwrap_or_else(|e| e.into_inner());
                                 guard.tick(dt_sec, &reading)
                             };
+                            sensors_for_tick.set_ride_active(
+                                telemetry.state == RideState::Running && !telemetry.auto_paused,
+                            );
                             if let Some(cmd) = trainer_cmd {
                                 match cmd {
                                     TrainerCommand::SimGrade(grade_pct) => {
@@ -919,6 +975,7 @@ pub fn run() {
                             let _ = app_for_tick.emit(EVENT_TELEMETRY, telemetry);
                         }
                         RideState::Idle | RideState::Finished => {
+                            sensors_for_tick.set_ride_active(false);
                             last_debug_log_at = None;
                         }
                     }
@@ -1044,9 +1101,15 @@ pub fn run() {
                 catalog_cache: RwLock::new(Vec::new()),
                 watcher: Mutex::new(watcher),
                 watched_dir: Mutex::new(routes_dir),
+                exit_cleanup_done: AtomicBool::new(false),
             });
 
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { .. } = event {
+                perform_exit_cleanup(window.app_handle());
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_system_capabilities,
@@ -1082,7 +1145,58 @@ pub fn run() {
             import_gpx_streetview,
         ]);
 
-    if let Err(err) = builder.run(tauri::generate_context!()) {
-        eprintln!("Erreur fatale Veloway : {err}");
+    match builder.build(tauri::generate_context!()) {
+        Ok(app) => {
+            app.run(|app_handle, event| {
+                if matches!(
+                    event,
+                    tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+                ) {
+                    perform_exit_cleanup(app_handle);
+                }
+            });
+        }
+        Err(err) => {
+            eprintln!("Erreur fatale Veloway : {err}");
+        }
+    }
+}
+
+fn perform_exit_cleanup(app_handle: &AppHandle) {
+    let Some(state) = app_handle.try_state::<AppState>() else {
+        return;
+    };
+    if state.exit_cleanup_done.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    {
+        let mut engine = state.engine.lock().unwrap_or_else(|e| e.into_inner());
+        let ride_state = engine.state();
+        if matches!(ride_state, RideState::Running | RideState::Paused) {
+            let telemetry = engine.telemetry();
+            if ride_state == RideState::Running {
+                let _ = engine.pause_ride();
+            }
+            if telemetry.elapsed_sec > 5.0
+                && telemetry.distance_m > 0.0
+                && telemetry.progress_pct < 98.0
+            {
+                if let Some(ref route_id) = telemetry.route_id {
+                    let _ = state.storage.set_checkpoint(route_id, telemetry.distance_m);
+                }
+            }
+        }
+    }
+    terminate_active_video_processes();
+    state.sensors.set_ride_active(false);
+    state.sensors.send_simulation_grade(0.0);
+    state.sensors.shutdown_ble();
+    if tokio::runtime::Handle::try_current().is_err() {
+        let sensors_wait = state.sensors.clone();
+        tauri::async_runtime::block_on(async move {
+            sensors_wait
+                .wait_for_ble_shutdown(Duration::from_millis(1200))
+                .await;
+        });
     }
 }

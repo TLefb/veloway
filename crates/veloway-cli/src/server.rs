@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,11 +24,11 @@ use veloway_core::catalog::{curated_catalog_entries, fetch_catalog, install_cata
 use veloway_core::{
     all_workouts, cache_and_optimize_route_video, ensure_demo_routes, ensure_starter_routes,
     export_ride_gpx, export_ride_tcx, format_ride_debug_line, french_youtube_catalog_entries,
-    is_ffmpeg_available, CatalogEntry, DebugLogSnapshot, DownloadProgress, ExportedRideFile,
-    GhostConfig, PanoramaxClient, RideEngine, RideRecord, RideState, RideTelemetry, RouteDetail,
-    RouteLibrary, RouteManifest, RoutePoint, RouteSummary, SensorHub, SensorState, SimulatorInput,
-    Storage, SystemCapabilities, TrainerCommand, UpdateCheckResult, UserProfile, VelowayError,
-    VisualMode, WorkoutPreset,
+    is_ffmpeg_available_in, tools_dir_for_routes, CatalogEntry, DebugLogSnapshot, DownloadProgress,
+    DownloadStatus, ExportedRideFile, GhostConfig, PanoramaxClient, RideEngine, RideRecord,
+    RideState, RideTelemetry, RouteDetail, RouteLibrary, RouteManifest, RoutePoint, RouteSummary,
+    SensorHub, SensorState, SimulatorInput, Storage, SystemCapabilities, TrainerCommand,
+    UpdateCheckResult, UserProfile, VelowayError, VisualMode, WorkoutPreset,
 };
 
 use crate::media::{
@@ -242,6 +243,9 @@ pub struct ServerRuntime {
 
 impl ServerRuntime {
     pub fn shutdown(self) {
+        self.state.sensor_hub.set_ride_active(false);
+        self.state.sensor_hub.send_simulation_grade(0.0);
+        self.state.sensor_hub.shutdown_ble();
         for task in self.tasks {
             task.abort();
         }
@@ -383,13 +387,15 @@ fn spawn_engine_loop(state: SharedState) -> JoinHandle<()> {
             last_tick = now;
 
             let reading = state.sensor_hub.reading();
-            let (telemetry, trainer_cmd, should_emit) = {
+            let (telemetry, trainer_cmd, ride_active, should_emit) = {
                 let mut engine = state.engine.lock().await;
-                let was_active = matches!(engine.state(), RideState::Running | RideState::Paused);
+                let was_in_ride = matches!(engine.state(), RideState::Running | RideState::Paused);
                 let (tel, cmd) = engine.tick(dt, &reading);
-                let is_active = matches!(tel.state, RideState::Running | RideState::Paused);
-                (tel, cmd, was_active || is_active)
+                let in_ride = matches!(tel.state, RideState::Running | RideState::Paused);
+                let ride_active = tel.state == RideState::Running && !tel.auto_paused;
+                (tel, cmd, ride_active, was_in_ride || in_ride)
             };
+            state.sensor_hub.set_ride_active(ride_active);
 
             if let Some(cmd) = trainer_cmd {
                 match cmd {
@@ -606,9 +612,10 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
     Ok(())
 }
 
-async fn get_system_capabilities() -> Json<SystemCapabilities> {
+async fn get_system_capabilities(State(state): State<SharedState>) -> Json<SystemCapabilities> {
+    let tools_dir = tools_dir_for_routes(state.library.routes_dir());
     Json(SystemCapabilities {
-        ffmpeg_available: is_ffmpeg_available(),
+        ffmpeg_available: is_ffmpeg_available_in(&tools_dir),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         updater_supported: false,
     })
@@ -637,10 +644,28 @@ async fn cache_route_video(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<RouteSummary>, ApiError> {
     let event_tx = state.event_tx.clone();
+    let error_emitted = Arc::new(AtomicBool::new(false));
+    let error_emitted_cb = Arc::clone(&error_emitted);
     let manifest = cache_and_optimize_route_video(&state.library, &id, move |progress| {
+        if progress.status == DownloadStatus::Error {
+            error_emitted_cb.store(true, Ordering::Release);
+        }
         let _ = event_tx.send(ServerEvent::DownloadProgress { data: progress });
     })
-    .await?;
+    .await
+    .map_err(|err| {
+        if !error_emitted.swap(true, Ordering::AcqRel) {
+            let _ = state.event_tx.send(ServerEvent::DownloadProgress {
+                data: DownloadProgress {
+                    catalog_id: id.clone(),
+                    status: DownloadStatus::Error,
+                    progress_pct: 0.0,
+                    message: err.to_string(),
+                },
+            });
+        }
+        ApiError(err)
+    })?;
 
     let _ = state.event_tx.send(ServerEvent::RoutesChanged);
 
@@ -819,6 +844,9 @@ async fn start_ride(
         }
     }
 
+    state
+        .sensor_hub
+        .set_ride_active(telemetry.state == RideState::Running && !telemetry.auto_paused);
     let _ = state.event_tx.send(ServerEvent::Telemetry {
         data: Box::new(telemetry.clone()),
     });
@@ -830,6 +858,7 @@ async fn pause_ride(State(state): State<SharedState>) -> Result<Json<RideTelemet
         let mut engine = state.engine.lock().await;
         engine.pause_ride()?
     };
+    state.sensor_hub.set_ride_active(false);
     state.sensor_hub.send_simulation_grade(0.0);
     let _ = state.event_tx.send(ServerEvent::Telemetry {
         data: Box::new(telemetry.clone()),
@@ -842,6 +871,9 @@ async fn resume_ride(State(state): State<SharedState>) -> Result<Json<RideTeleme
         let mut engine = state.engine.lock().await;
         engine.resume_ride()?
     };
+    state
+        .sensor_hub
+        .set_ride_active(telemetry.state == RideState::Running && !telemetry.auto_paused);
     let _ = state.event_tx.send(ServerEvent::Telemetry {
         data: Box::new(telemetry.clone()),
     });
@@ -898,6 +930,7 @@ async fn finish_ride(State(state): State<SharedState>) -> Result<Json<RideRecord
         let tel = engine.telemetry();
         (rec, tel)
     };
+    state.sensor_hub.set_ride_active(false);
     state.sensor_hub.send_simulation_grade(0.0);
     let _ = state.event_tx.send(ServerEvent::Telemetry {
         data: Box::new(telemetry),
@@ -977,14 +1010,43 @@ async fn install_catalog(
         catalog
             .into_iter()
             .find(|e| e.id == req.catalog_id)
-            .ok_or_else(|| VelowayError::CatalogNotFound(req.catalog_id.clone()))?
+            .ok_or_else(|| {
+                let err = VelowayError::CatalogNotFound(req.catalog_id.clone());
+                let _ = state.event_tx.send(ServerEvent::DownloadProgress {
+                    data: DownloadProgress {
+                        catalog_id: req.catalog_id.clone(),
+                        status: DownloadStatus::Error,
+                        progress_pct: 0.0,
+                        message: err.to_string(),
+                    },
+                });
+                err
+            })?
     };
 
     let event_tx = state.event_tx.clone();
+    let error_emitted = Arc::new(AtomicBool::new(false));
+    let error_emitted_cb = Arc::clone(&error_emitted);
     let manifest = install_catalog_entry(&entry, &state.library, move |progress| {
+        if progress.status == DownloadStatus::Error {
+            error_emitted_cb.store(true, Ordering::Release);
+        }
         let _ = event_tx.send(ServerEvent::DownloadProgress { data: progress });
     })
-    .await?;
+    .await
+    .map_err(|err| {
+        if !error_emitted.swap(true, Ordering::AcqRel) {
+            let _ = state.event_tx.send(ServerEvent::DownloadProgress {
+                data: DownloadProgress {
+                    catalog_id: req.catalog_id.clone(),
+                    status: DownloadStatus::Error,
+                    progress_pct: 0.0,
+                    message: err.to_string(),
+                },
+            });
+        }
+        ApiError(err)
+    })?;
 
     let _ = state.event_tx.send(ServerEvent::RoutesChanged);
 
