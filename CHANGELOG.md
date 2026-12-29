@@ -3,6 +3,14 @@
 Toutes les évolutions notables de **Veloway** sont documentées dans ce fichier.
 Ce projet suit la gestion de version sémantique ([SemVer](https://semver.org/lang/fr/)).
 
+## [1.2.1] - 2026-12-29
+
+### Préparation vidéo locale ultra-rapide (remux instantané & encodage GPU)
+- **Remux rapide en quelques secondes (fini les 2+ heures de traitement)** : toutes les vidéos déjà en H.264 8-bit (`yuv420p` / `yuvj420p`) ≤ 1920×1080 (30 ou 60 fps) — soit la quasi-totalité des circuits YouTube, Incyclist, Meisterlampe et Van Gestel — passent désormais par un simple remux `-c:v copy -movflags +faststart` sans ré-encodage ni perte de qualité (~5 s au lieu de 2+ heures sur Intel i5-6500).
+- **Encodage matériel GPU pour les rares vidéos AV1 / VP9 / HEVC / 4K** : détection automatique de l'encodeur matériel Windows (`h264_qsv` Intel Quick Sync, `h264_nvenc`, `h264_amf`, `h264_mf -hw_encoding 1`) avec suppression des filtres CPU lents (`unsharp`, doublage logiciel `framerate=60`), watchdog anti-gel de `60 s`, filtre sûr à dimensions paires sans upscale (`scale=-2:'trunc(min(ih,1080)/2)*2':flags=bilinear`), GOP `-g 120`, et fallback automatique vers `libx264 -preset superfast` si l'encodeur GPU échoue ou se fige.
+- **Repli remux → transcodage & progression fluide** : en cas d'échec de remux sur un conteneur atypique, repli automatique vers la conversion H.264 ; pourcentage exact de conversion affiché en direct.
+- **Libellés alignés** : badges `Local HD` et `Vidéo locale prête · HD`.
+
 ## [1.2.0] - 2026-12-29
 
 ### 100 % vidéo locale automatique — zéro streaming, zéro bouton manuel
