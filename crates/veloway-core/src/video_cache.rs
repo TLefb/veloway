@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use tokio::fs::File;
@@ -12,7 +12,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 use crate::route::{slugify, RouteLibrary, RouteManifest};
-use crate::types::{DownloadProgress, DownloadStatus};
+use crate::types::{DownloadProgress, DownloadStatus, VisualMode};
 use crate::zip_stream::load_zip_stream_config;
 use crate::{Result, VelowayError};
 
@@ -34,6 +34,13 @@ const DOWNLOAD_CANCELLED_MSG: &str = "Téléchargement annulé.";
 
 const ENCODER_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const TRANSCODE_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+const BACKOFF_SCHEDULE_SECS: [u64; 3] = [60, 300, 1800];
+const CANCEL_BACKOFF_SECS: u64 = 120;
+const DEFAULT_RESUME_GRACE: Duration = Duration::from_secs(2);
+const DELETE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
+static YTDLP_FORCE_UPDATED: AtomicBool = AtomicBool::new(false);
 
 const MIN_TOOL_BINARY_BYTES: u64 = 100 * 1024;
 
@@ -303,6 +310,27 @@ pub fn cancel_route_video_download(route_id: &str) {
     for pid in take_matching_active_pids(route_id, &slug) {
         terminate_pid(pid);
     }
+}
+
+pub fn cancel_route_video_download_with_token(route_id: &str, token: &RouteCancelToken) {
+    let slug = slugify(route_id);
+    for pid in take_matching_active_pids(route_id, &slug) {
+        terminate_pid(pid);
+    }
+    token.cancel();
+    for pid in take_matching_active_pids(route_id, &slug) {
+        terminate_pid(pid);
+    }
+}
+
+async fn cancel_route_video_download_with_token_async(
+    route_id: String,
+    token: Arc<RouteCancelToken>,
+) {
+    let _ = tokio::task::spawn_blocking(move || {
+        cancel_route_video_download_with_token(&route_id, &token);
+    })
+    .await;
 }
 
 pub fn terminate_active_video_processes() {
@@ -2613,7 +2641,8 @@ where
                         Err(first_err)
                             if !cancel.is_cancelled()
                                 && !is_override
-                                && is_managed_ytdlp_bin(&ytdlp_bin, &tools_dir) =>
+                                && is_managed_ytdlp_bin(&ytdlp_bin, &tools_dir)
+                                && !YTDLP_FORCE_UPDATED.swap(true, Ordering::AcqRel) =>
                         {
                             tracing::warn!(
                                 route_id = %manifest.id,
@@ -2847,16 +2876,752 @@ where
     cache_and_optimize_route_video_with_cancel(library, route_id, &cancel, on_progress).await
 }
 
+fn is_france_country(country: &str) -> bool {
+    let trimmed = country.trim();
+    trimmed.eq_ignore_ascii_case("france") || trimmed.eq_ignore_ascii_case("fr")
+}
+
+pub fn route_needs_local_preparation(library: &RouteLibrary, manifest: &RouteManifest) -> bool {
+    if manifest.visual_mode != VisualMode::Video {
+        return false;
+    }
+    let route_dir = library.route_dir(&manifest.id);
+    if manifest.video_file.as_deref() == Some(VIDEO_60FPS_FILENAME)
+        && route_dir.join(VIDEO_60FPS_FILENAME).is_file()
+    {
+        return false;
+    }
+    let has_remote_url = manifest
+        .video_url
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|u| {
+            u.starts_with("http://") || u.starts_with("https://") || u.starts_with("youtube://")
+        });
+    let has_zip_stream = load_zip_stream_config(&route_dir).is_some();
+    let has_existing_local = manifest
+        .video_file
+        .as_deref()
+        .is_some_and(|file| route_dir.join(file).is_file());
+    has_remote_url || has_zip_stream || has_existing_local
+}
+
+pub fn sort_pending_preload_routes(manifests: &mut [RouteManifest], favorites: &HashSet<String>) {
+    manifests.sort_by(|a, b| {
+        let a_fav = favorites.contains(&a.id);
+        let b_fav = favorites.contains(&b.id);
+        b_fav
+            .cmp(&a_fav)
+            .then_with(|| is_france_country(&b.country).cmp(&is_france_country(&a.country)))
+            .then_with(|| a.distance_m.total_cmp(&b.distance_m))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
+fn is_ignored_route_watch_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".tmp")
+        || lower.ends_with(".mp4")
+        || lower.ends_with(".part")
+        || lower.ends_with(".mkv")
+        || lower.ends_with(".webm")
+        || lower.ends_with(".ytdl")
+        || lower.contains(".tmp.")
+}
+
+pub fn is_relevant_route_watch_event(is_mutation_kind: bool, paths: &[PathBuf]) -> bool {
+    if !is_mutation_kind {
+        return false;
+    }
+    paths.is_empty() || paths.iter().any(|path| !is_ignored_route_watch_path(path))
+}
+
+pub fn is_storage_full_error(err: &VelowayError) -> bool {
+    let VelowayError::Io(io_err) = err else {
+        return false;
+    };
+    if io_err.kind() == std::io::ErrorKind::StorageFull {
+        return true;
+    }
+    matches!(io_err.raw_os_error(), Some(28 | 39 | 112))
+}
+
+fn is_permanent_preload_error(err: &VelowayError) -> bool {
+    match err {
+        VelowayError::RouteNotFound(_) | VelowayError::CatalogNotFound(_) => true,
+        VelowayError::InvalidRoute(msg) => {
+            msg.contains("URL YouTube invalide")
+                || msg.contains("ne possède pas de source vidéo téléchargeable")
+                || msg.contains("Configuration de flux ZIP invalide")
+        }
+        _ => false,
+    }
+}
+
+fn next_backoff_duration(attempts: u32, schedule: [Duration; 3]) -> Duration {
+    let idx = (attempts.saturating_sub(1) as usize).min(schedule.len() - 1);
+    schedule[idx]
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BackoffEntry {
+    attempts: u32,
+    retry_at: Option<Instant>,
+}
+
+struct ActiveBackgroundPreload {
+    route_id: String,
+    route_key: String,
+    token: Arc<RouteCancelToken>,
+    preempted: bool,
+    explicitly_cancelled: bool,
+}
+
+#[derive(Default)]
+struct PreloaderState {
+    active_bg: Option<ActiveBackgroundPreload>,
+    foreground_routes: HashMap<String, usize>,
+    backoff_by_route: HashMap<String, BackoffEntry>,
+    last_foreground_ended: Option<Instant>,
+}
+
+enum PickOutcome {
+    Ready(String),
+    RetryAt(Option<Instant>),
+    PausedByForeground,
+}
+
+fn pick_next_pending_route(
+    state: &PreloaderState,
+    pending: Vec<RouteManifest>,
+    now: Instant,
+) -> PickOutcome {
+    if !state.foreground_routes.is_empty() {
+        return PickOutcome::PausedByForeground;
+    }
+    let mut earliest_retry: Option<Instant> = None;
+    for manifest in pending {
+        let key = slugify(&manifest.id);
+        match state.backoff_by_route.get(&key) {
+            None => return PickOutcome::Ready(manifest.id),
+            Some(entry) => match entry.retry_at {
+                Some(retry_at) if retry_at <= now => return PickOutcome::Ready(manifest.id),
+                Some(retry_at) => {
+                    earliest_retry = Some(match earliest_retry {
+                        Some(current) => current.min(retry_at),
+                        None => retry_at,
+                    });
+                }
+                None => {}
+            },
+        }
+    }
+    PickOutcome::RetryAt(earliest_retry)
+}
+
+struct VideoPreloaderInner {
+    shutdown: AtomicBool,
+    ride_active: AtomicBool,
+    disk_full_paused: AtomicBool,
+    resume_grace: Duration,
+    backoff_schedule: [Duration; 3],
+    delete_lock_timeout: Duration,
+    state: StdMutex<PreloaderState>,
+    wakeup: tokio::sync::Notify,
+}
+
+pub struct ForegroundPreloadGuard {
+    inner: Arc<VideoPreloaderInner>,
+    route_key: String,
+}
+
+impl Drop for ForegroundPreloadGuard {
+    fn drop(&mut self) {
+        let should_wake = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let was_non_empty = !state.foreground_routes.is_empty();
+            if let Some(count) = state.foreground_routes.get_mut(&self.route_key) {
+                if *count <= 1 {
+                    state.foreground_routes.remove(&self.route_key);
+                } else {
+                    *count -= 1;
+                }
+            }
+            let now_empty = state.foreground_routes.is_empty();
+            if was_non_empty && now_empty {
+                state.last_foreground_ended = Some(Instant::now());
+            }
+            now_empty
+        };
+        if should_wake {
+            self.inner.wakeup.notify_one();
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct VideoPreloader {
+    inner: Arc<VideoPreloaderInner>,
+}
+
+impl Default for VideoPreloader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VideoPreloader {
+    pub fn new() -> Self {
+        Self::with_config(
+            DEFAULT_RESUME_GRACE,
+            [
+                Duration::from_secs(BACKOFF_SCHEDULE_SECS[0]),
+                Duration::from_secs(BACKOFF_SCHEDULE_SECS[1]),
+                Duration::from_secs(BACKOFF_SCHEDULE_SECS[2]),
+            ],
+            DELETE_LOCK_TIMEOUT,
+        )
+    }
+
+    fn with_config(
+        resume_grace: Duration,
+        backoff_schedule: [Duration; 3],
+        delete_lock_timeout: Duration,
+    ) -> Self {
+        Self {
+            inner: Arc::new(VideoPreloaderInner {
+                shutdown: AtomicBool::new(false),
+                ride_active: AtomicBool::new(false),
+                disk_full_paused: AtomicBool::new(false),
+                resume_grace,
+                backoff_schedule,
+                delete_lock_timeout,
+                state: StdMutex::new(PreloaderState::default()),
+                wakeup: tokio::sync::Notify::new(),
+            }),
+        }
+    }
+
+    pub fn with_resume_grace(self, resume_grace: Duration) -> Self {
+        Self::with_config(
+            resume_grace,
+            self.inner.backoff_schedule,
+            self.inner.delete_lock_timeout,
+        )
+    }
+
+    #[cfg(test)]
+    fn with_backoff_schedule(self, backoff_schedule: [Duration; 3]) -> Self {
+        Self::with_config(
+            self.inner.resume_grace,
+            backoff_schedule,
+            self.inner.delete_lock_timeout,
+        )
+    }
+
+    #[cfg(test)]
+    fn with_delete_lock_timeout(self, delete_lock_timeout: Duration) -> Self {
+        Self::with_config(
+            self.inner.resume_grace,
+            self.inner.backoff_schedule,
+            delete_lock_timeout,
+        )
+    }
+
+    pub fn trigger_scan(&self) {
+        self.inner.wakeup.notify_one();
+    }
+
+    pub fn reset_disk_full(&self) {
+        if self.inner.disk_full_paused.swap(false, Ordering::SeqCst) {
+            self.inner.wakeup.notify_one();
+        }
+    }
+
+    pub fn mark_ride_active_sync(&self) {
+        if self.inner.ride_active.load(Ordering::Acquire) {
+            return;
+        }
+        let to_preempt = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.inner.ride_active.store(true, Ordering::SeqCst);
+            state.active_bg.as_mut().map(|bg| {
+                bg.preempted = true;
+                (bg.route_id.clone(), Arc::clone(&bg.token))
+            })
+        };
+        if let Some((bg_route_id, token)) = to_preempt {
+            token.cancel();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    cancel_route_video_download_with_token(&bg_route_id, &token);
+                });
+            } else {
+                std::thread::spawn(move || {
+                    cancel_route_video_download_with_token(&bg_route_id, &token);
+                });
+            }
+        }
+    }
+
+    pub async fn set_ride_active(&self, active: bool) {
+        if active {
+            let to_preempt = {
+                let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                self.inner.ride_active.store(true, Ordering::SeqCst);
+                state.active_bg.as_mut().map(|bg| {
+                    bg.preempted = true;
+                    (bg.route_id.clone(), Arc::clone(&bg.token))
+                })
+            };
+            if let Some((bg_route_id, token)) = to_preempt {
+                cancel_route_video_download_with_token_async(bg_route_id, token).await;
+            }
+        } else {
+            self.set_ride_inactive();
+        }
+    }
+
+    pub fn set_ride_inactive(&self) {
+        if self.inner.ride_active.load(Ordering::Acquire)
+            && self.inner.ride_active.swap(false, Ordering::SeqCst)
+        {
+            self.inner.wakeup.notify_one();
+        }
+    }
+
+    pub async fn begin_foreground(&self, route_id: &str) -> ForegroundPreloadGuard {
+        let route_key = slugify(route_id);
+        let to_preempt = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            *state
+                .foreground_routes
+                .entry(route_key.clone())
+                .or_insert(0) += 1;
+            state.last_foreground_ended = None;
+            state.backoff_by_route.remove(&route_key);
+            match state.active_bg.as_mut() {
+                Some(bg) if bg.route_key != route_key => {
+                    bg.preempted = true;
+                    Some((bg.route_id.clone(), Arc::clone(&bg.token)))
+                }
+                _ => None,
+            }
+        };
+        let guard = ForegroundPreloadGuard {
+            inner: Arc::clone(&self.inner),
+            route_key,
+        };
+        if let Some((bg_route_id, token)) = to_preempt {
+            cancel_route_video_download_with_token_async(bg_route_id, token).await;
+        }
+        guard
+    }
+
+    pub async fn cancel_route(&self, route_id: &str) {
+        let route_key = slugify(route_id);
+        let bg_to_cancel = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.backoff_by_route.insert(
+                route_key.clone(),
+                BackoffEntry {
+                    attempts: 0,
+                    retry_at: Some(Instant::now() + Duration::from_secs(CANCEL_BACKOFF_SECS)),
+                },
+            );
+            match state.active_bg.as_mut() {
+                Some(bg) if bg.route_key == route_key => {
+                    bg.preempted = false;
+                    bg.explicitly_cancelled = true;
+                    Some((bg.route_id.clone(), Arc::clone(&bg.token)))
+                }
+                _ => None,
+            }
+        };
+        let route_id_owned = route_id.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some((bg_route_id, token)) = bg_to_cancel {
+                cancel_route_video_download_with_token(&bg_route_id, &token);
+            }
+            cancel_route_video_download(&route_id_owned);
+        })
+        .await;
+    }
+
+    pub async fn notify_route_deleted(&self, route_id: &str) -> Result<()> {
+        let route_key = slugify(route_id);
+        let bg_to_cancel = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.backoff_by_route.insert(
+                route_key.clone(),
+                BackoffEntry {
+                    attempts: 0,
+                    retry_at: None,
+                },
+            );
+            match state.active_bg.as_mut() {
+                Some(bg) if bg.route_key == route_key => {
+                    bg.preempted = false;
+                    bg.explicitly_cancelled = true;
+                    Some((bg.route_id.clone(), Arc::clone(&bg.token)))
+                }
+                _ => None,
+            }
+        };
+        let route_id_owned = route_id.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some((bg_route_id, token)) = bg_to_cancel {
+                cancel_route_video_download_with_token(&bg_route_id, &token);
+            }
+            cancel_route_video_download(&route_id_owned);
+        })
+        .await;
+        let op_lock = route_operation_lock(route_id);
+        let _op_guard = tokio::time::timeout(self.inner.delete_lock_timeout, op_lock.lock())
+            .await
+            .map_err(|_| {
+                VelowayError::InvalidRoute(
+                    "Préparation en cours pour ce parcours, réessayez dans un instant.".to_string(),
+                )
+            })?;
+        self.reset_disk_full();
+        Ok(())
+    }
+
+    pub fn shutdown(&self) {
+        let to_cancel = {
+            let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.inner.shutdown.store(true, Ordering::SeqCst);
+            state
+                .active_bg
+                .as_ref()
+                .map(|bg| (bg.route_id.clone(), Arc::clone(&bg.token)))
+        };
+        if let Some((bg_route_id, token)) = to_cancel {
+            cancel_route_video_download_with_token(&bg_route_id, &token);
+        }
+        self.inner.wakeup.notify_waiters();
+    }
+
+    pub fn spawn_loop<L, F, P, R>(
+        &self,
+        get_library: L,
+        get_favorites: F,
+        on_progress: P,
+        on_route_ready: R,
+    ) -> tokio::task::JoinHandle<()>
+    where
+        L: Fn() -> RouteLibrary + Send + Sync + 'static,
+        F: Fn() -> HashSet<String> + Send + Sync + 'static,
+        P: Fn(DownloadProgress) + Send + Sync + 'static,
+        R: Fn(String) + Send + 'static,
+    {
+        self.spawn_loop_with_tools(
+            get_library,
+            get_favorites,
+            on_progress,
+            on_route_ready,
+            ToolOverrides::default(),
+        )
+    }
+
+    fn spawn_loop_with_tools<L, F, P, R>(
+        &self,
+        get_library: L,
+        get_favorites: F,
+        on_progress: P,
+        on_route_ready: R,
+        overrides: ToolOverrides,
+    ) -> tokio::task::JoinHandle<()>
+    where
+        L: Fn() -> RouteLibrary + Send + Sync + 'static,
+        F: Fn() -> HashSet<String> + Send + Sync + 'static,
+        P: Fn(DownloadProgress) + Send + Sync + 'static,
+        R: Fn(String) + Send + 'static,
+    {
+        let preloader = self.clone();
+        let get_library = Arc::new(get_library);
+        let get_favorites = Arc::new(get_favorites);
+        tokio::spawn(async move {
+            loop {
+                let (library, route_id) = loop {
+                    if preloader.inner.shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let notified = preloader.inner.wakeup.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+
+                    if preloader.inner.shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if preloader.inner.ride_active.load(Ordering::Acquire)
+                        || preloader.inner.disk_full_paused.load(Ordering::Acquire)
+                    {
+                        notified.await;
+                        continue;
+                    }
+                    let (has_fg, grace_deadline) = {
+                        let state = preloader
+                            .inner
+                            .state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if !state.foreground_routes.is_empty() {
+                            (true, None)
+                        } else if preloader.inner.resume_grace.is_zero() {
+                            (false, None)
+                        } else {
+                            let deadline = state.last_foreground_ended.and_then(|ended| {
+                                let target = ended + preloader.inner.resume_grace;
+                                (target > Instant::now()).then_some(target)
+                            });
+                            (false, deadline)
+                        }
+                    };
+                    if has_fg {
+                        notified.await;
+                        continue;
+                    }
+                    if let Some(deadline) = grace_deadline {
+                        tokio::select! {
+                            _ = &mut notified => {}
+                            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {}
+                        }
+                        continue;
+                    }
+
+                    let get_lib_blocking = Arc::clone(&get_library);
+                    let get_fav_blocking = Arc::clone(&get_favorites);
+                    let Ok((library, pending)) = tokio::task::spawn_blocking(move || {
+                        let library = get_lib_blocking();
+                        let favorites = get_fav_blocking();
+                        let manifests = library.list_manifests().unwrap_or_default();
+                        let mut pending: Vec<RouteManifest> = manifests
+                            .into_iter()
+                            .filter(|m| route_needs_local_preparation(&library, m))
+                            .collect();
+                        sort_pending_preload_routes(&mut pending, &favorites);
+                        (library, pending)
+                    })
+                    .await
+                    else {
+                        return;
+                    };
+
+                    if preloader.inner.shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if preloader.inner.ride_active.load(Ordering::Acquire)
+                        || preloader.inner.disk_full_paused.load(Ordering::Acquire)
+                    {
+                        notified.await;
+                        continue;
+                    }
+
+                    let pick = {
+                        let state = preloader
+                            .inner
+                            .state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        pick_next_pending_route(&state, pending, Instant::now())
+                    };
+
+                    match pick {
+                        PickOutcome::Ready(route_id) => break (library, route_id),
+                        PickOutcome::PausedByForeground | PickOutcome::RetryAt(None) => {
+                            notified.await;
+                        }
+                        PickOutcome::RetryAt(Some(deadline)) => {
+                            tokio::select! {
+                                _ = &mut notified => {}
+                                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {}
+                            }
+                        }
+                    }
+                };
+
+                let route_key = slugify(&route_id);
+                let bg_cancel_guard = {
+                    let mut state = preloader
+                        .inner
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let now = Instant::now();
+                    let is_backed_off =
+                        state.backoff_by_route.get(&route_key).is_some_and(|entry| {
+                            match entry.retry_at {
+                                Some(retry_at) => retry_at > now,
+                                None => true,
+                            }
+                        });
+                    if preloader.inner.shutdown.load(Ordering::Acquire)
+                        || preloader.inner.ride_active.load(Ordering::Acquire)
+                        || preloader.inner.disk_full_paused.load(Ordering::Acquire)
+                        || !state.foreground_routes.is_empty()
+                        || is_backed_off
+                    {
+                        None
+                    } else {
+                        let guard = RouteCancelGuard::begin(&route_id);
+                        state.active_bg = Some(ActiveBackgroundPreload {
+                            route_id: route_id.clone(),
+                            route_key: route_key.clone(),
+                            token: Arc::clone(&guard.token),
+                            preempted: false,
+                            explicitly_cancelled: false,
+                        });
+                        Some(guard)
+                    }
+                };
+                let Some(bg_cancel_guard) = bg_cancel_guard else {
+                    continue;
+                };
+                let bg_token = bg_cancel_guard.token();
+
+                tracing::info!(route_id = %route_id, "background video preload started");
+                let result = cache_and_optimize_route_video_with_tools_and_cancel(
+                    &library,
+                    &route_id,
+                    overrides.clone(),
+                    &bg_token,
+                    |progress| {
+                        if progress.status != DownloadStatus::Error {
+                            on_progress(progress);
+                        }
+                    },
+                )
+                .await;
+
+                drop(bg_cancel_guard);
+
+                let optimized = match &result {
+                    Ok(updated) if updated.video_file.as_deref() == Some(VIDEO_60FPS_FILENAME) => {
+                        let path = library.route_dir(&updated.id).join(VIDEO_60FPS_FILENAME);
+                        tokio::fs::try_exists(path).await.unwrap_or(false)
+                    }
+                    _ => false,
+                };
+
+                let (preempted, is_foreground, storage_full) = {
+                    let mut state = preloader
+                        .inner
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let (preempted, explicitly_cancelled) = state
+                        .active_bg
+                        .take()
+                        .map_or((false, false), |bg| (bg.preempted, bg.explicitly_cancelled));
+                    let is_fg = state.foreground_routes.contains_key(&route_key);
+                    let mut storage_full = false;
+                    match &result {
+                        Ok(_) => {
+                            if optimized {
+                                state.backoff_by_route.remove(&route_key);
+                            } else {
+                                state.backoff_by_route.insert(
+                                    route_key.clone(),
+                                    BackoffEntry {
+                                        attempts: 0,
+                                        retry_at: None,
+                                    },
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            if is_storage_full_error(err) {
+                                storage_full = true;
+                                preloader
+                                    .inner
+                                    .disk_full_paused
+                                    .store(true, Ordering::SeqCst);
+                            } else if !preempted && !is_fg && !explicitly_cancelled {
+                                if is_permanent_preload_error(err) {
+                                    state.backoff_by_route.insert(
+                                        route_key.clone(),
+                                        BackoffEntry {
+                                            attempts: 0,
+                                            retry_at: None,
+                                        },
+                                    );
+                                } else {
+                                    let next_attempts = state
+                                        .backoff_by_route
+                                        .get(&route_key)
+                                        .map_or(1, |entry| entry.attempts.saturating_add(1));
+                                    let delay = next_backoff_duration(
+                                        next_attempts,
+                                        preloader.inner.backoff_schedule,
+                                    );
+                                    state.backoff_by_route.insert(
+                                        route_key.clone(),
+                                        BackoffEntry {
+                                            attempts: next_attempts,
+                                            retry_at: Some(Instant::now() + delay),
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    (preempted, is_fg, storage_full)
+                };
+
+                match result {
+                    Ok(updated) => {
+                        tracing::info!(
+                            route_id = %updated.id,
+                            video_file = ?updated.video_file,
+                            "background video preload completed"
+                        );
+                        on_route_ready(updated.id);
+                    }
+                    Err(err) => {
+                        if storage_full {
+                            tracing::warn!(
+                                "Disque plein : mise en pause de la préparation vidéo en arrière-plan"
+                            );
+                        } else if preempted {
+                            tracing::info!(
+                                route_id = %route_id,
+                                "background video preload preempted"
+                            );
+                        } else {
+                            tracing::warn!(
+                                route_id = %route_id,
+                                error = %err,
+                                "background video preload failed or cancelled"
+                            );
+                        }
+                        if !is_foreground {
+                            on_progress(DownloadProgress {
+                                catalog_id: route_id,
+                                status: DownloadStatus::Cancelled,
+                                progress_pct: 0.0,
+                                message: String::new(),
+                            });
+                        }
+                    }
+                }
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use tempfile::tempdir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     use super::*;
-    use crate::types::{Difficulty, RoutePoint, VisualMode};
+    use crate::types::{Difficulty, RoutePoint};
 
     fn sample_manifest(id: &str, video_url: String) -> RouteManifest {
         RouteManifest {
@@ -4546,5 +5311,949 @@ mod tests {
             std::fs::read(route_dir.join(VIDEO_LOCAL_FILENAME)).expect("read kept video.mp4"),
             b"raw-downloaded-video-bytes"
         );
+    }
+
+    #[test]
+    fn route_needs_local_preparation_and_priority_ordering_work() {
+        use crate::zip_stream::{save_zip_stream_config, ZipStreamConfig};
+
+        let dir = tempdir().expect("tempdir");
+        let library = RouteLibrary::new(dir.path().join("routes"));
+
+        let mut sv = sample_manifest("sv-route", "https://example.com/a.mp4".to_string());
+        sv.visual_mode = VisualMode::StreetView;
+        assert!(!route_needs_local_preparation(&library, &sv));
+
+        let mut ready = sample_manifest("ready-route", "https://example.com/a.mp4".to_string());
+        let ready_dir = library.route_dir("ready-route");
+        std::fs::create_dir_all(&ready_dir).expect("mkdir ready");
+        std::fs::write(ready_dir.join(VIDEO_60FPS_FILENAME), b"ok").expect("write ready");
+        ready.video_file = Some(VIDEO_60FPS_FILENAME.to_string());
+        assert!(!route_needs_local_preparation(&library, &ready));
+
+        let mut missing_60fps =
+            sample_manifest("missing-60fps", "https://example.com/a.mp4".to_string());
+        missing_60fps.video_file = Some(VIDEO_60FPS_FILENAME.to_string());
+        assert!(route_needs_local_preparation(&library, &missing_60fps));
+
+        let remote_http = sample_manifest("http-route", "http://127.0.0.1/a.mp4".to_string());
+        assert!(route_needs_local_preparation(&library, &remote_http));
+
+        let remote_yt = sample_manifest("yt-route", "youtube://X9pjATWhGas".to_string());
+        assert!(route_needs_local_preparation(&library, &remote_yt));
+
+        let mut zip_route = sample_manifest("zip-route", "zipstream://local".to_string());
+        assert!(!route_needs_local_preparation(&library, &zip_route));
+        save_zip_stream_config(
+            &library.route_dir("zip-route"),
+            &ZipStreamConfig {
+                zip_url: "https://example.com/archive.zip".to_string(),
+                offset: 0,
+                length: 100,
+            },
+        )
+        .expect("save zip cfg");
+        assert!(route_needs_local_preparation(&library, &zip_route));
+        zip_route.video_url = None;
+        assert!(route_needs_local_preparation(&library, &zip_route));
+
+        let mut local_unopt = sample_manifest("local-unopt", String::new());
+        local_unopt.video_url = None;
+        let unopt_dir = library.route_dir("local-unopt");
+        std::fs::create_dir_all(&unopt_dir).expect("mkdir unopt");
+        std::fs::write(unopt_dir.join(VIDEO_LOCAL_FILENAME), b"raw").expect("write raw");
+        local_unopt.video_file = Some(VIDEO_LOCAL_FILENAME.to_string());
+        assert!(route_needs_local_preparation(&library, &local_unopt));
+
+        let mut no_source = sample_manifest("no-source", String::new());
+        no_source.video_url = None;
+        assert!(!route_needs_local_preparation(&library, &no_source));
+
+        let make = |id: &str, country: &str, distance_m: f64| {
+            let mut m = sample_manifest(id, "https://example.com/v.mp4".to_string());
+            m.country = country.to_string();
+            m.distance_m = distance_m;
+            m
+        };
+        let mut list = vec![
+            make("it-short", "Italy", 500.0),
+            make("fr-b", "France", 1200.0),
+            make("fr-a", "FR", 1200.0),
+            make("fr-short", "france", 600.0),
+            make("fav-it-long", "Italy", 9000.0),
+            make("fav-fr-long", "fr", 8000.0),
+            make("es-long", "Spain", 3000.0),
+        ];
+        let mut favorites = HashSet::new();
+        favorites.insert("fav-it-long".to_string());
+        favorites.insert("fav-fr-long".to_string());
+
+        sort_pending_preload_routes(&mut list, &favorites);
+        let ordered_ids: Vec<&str> = list.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ordered_ids,
+            vec![
+                "fav-fr-long",
+                "fav-it-long",
+                "fr-short",
+                "fr-a",
+                "fr-b",
+                "it-short",
+                "es-long",
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn video_preloader_prepares_routes_sequentially_skips_ready_and_failed() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempdir().expect("tempdir");
+        let mock_bin_dir = dir.path().join("mock-bin");
+        std::fs::create_dir_all(&mock_bin_dir).expect("mkdir mock bin");
+
+        let mock_ffprobe = write_mock_script(
+            &mock_bin_dir,
+            "ffprobe",
+            "#!/bin/sh\necho \"codec_name=h264\"\necho \"width=1920\"\necho \"height=1080\"\necho \"r_frame_rate=60/1\"\necho \"avg_frame_rate=60/1\"\necho \"pix_fmt=yuv420p\"\n",
+        );
+        let mock_ffmpeg = write_mock_script(
+            &mock_bin_dir,
+            "ffmpeg",
+            "#!/bin/sh\nset -e\nif [ \"$1\" = \"-version\" ]; then\n  echo \"ffmpeg version mock\"\n  exit 0\nfi\nsrc=\"\"\nout=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"-i\" ]; then\n    src=\"$2\"\n    shift 2\n    continue\n  fi\n  out=\"$1\"\n  shift\ndone\ncp \"$src\" \"$out\"\n",
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let fail_hits = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let fail_hits_srv = Arc::clone(&fail_hits);
+        let in_flight_srv = Arc::clone(&in_flight);
+        let max_in_flight_srv = Arc::clone(&max_in_flight);
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let fail_hits_req = Arc::clone(&fail_hits_srv);
+                let in_flight_req = Arc::clone(&in_flight_srv);
+                let max_in_flight_req = Arc::clone(&max_in_flight_srv);
+                tokio::spawn(async move {
+                    let current = in_flight_req.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight_req.fetch_max(current, Ordering::SeqCst);
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    if req.contains("/404.mp4") {
+                        fail_hits_req.fetch_add(1, Ordering::SeqCst);
+                        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else {
+                        let body = b"mock-preloaded-mp4-data";
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                    }
+                    in_flight_req.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let library = RouteLibrary::new(dir.path().join("routes"));
+
+        let mut already_ready = sample_manifest("already-ready", format!("http://{addr}/ok.mp4"));
+        let already_dir = library.route_dir("already-ready");
+        std::fs::create_dir_all(&already_dir).expect("mkdir already");
+        std::fs::write(already_dir.join(VIDEO_60FPS_FILENAME), b"pre-existing")
+            .expect("write pre-existing");
+        already_ready.video_file = Some(VIDEO_60FPS_FILENAME.to_string());
+        library
+            .save_manifest(&already_ready)
+            .expect("save already-ready");
+
+        let mut streetview = sample_manifest("streetview-only", format!("http://{addr}/ok.mp4"));
+        streetview.visual_mode = VisualMode::StreetView;
+        library.save_manifest(&streetview).expect("save streetview");
+
+        let make = |id: &str, country: &str, distance_m: f64, path: &str| {
+            let mut m = sample_manifest(id, format!("http://{addr}/{path}"));
+            m.country = country.to_string();
+            m.distance_m = distance_m;
+            m
+        };
+        library
+            .save_manifest(&make("fail-route", "France", 100.0, "404.mp4"))
+            .expect("save fail");
+        library
+            .save_manifest(&make("fav-italy-long", "Italy", 5000.0, "ok1.mp4"))
+            .expect("save fav");
+        library
+            .save_manifest(&make("fr-short", "France", 800.0, "ok2.mp4"))
+            .expect("save fr-short");
+        library
+            .save_manifest(&make("fr-long", "France", 2500.0, "ok3.mp4"))
+            .expect("save fr-long");
+        library
+            .save_manifest(&make("es-short", "Spain", 300.0, "ok4.mp4"))
+            .expect("save es-short");
+
+        let favorites: HashSet<String> = ["fav-italy-long".to_string()].into_iter().collect();
+        let progress_events = Arc::new(StdMutex::new(Vec::<DownloadProgress>::new()));
+        let ready_routes = Arc::new(StdMutex::new(Vec::<String>::new()));
+
+        let preloader = VideoPreloader::new();
+        let lib_cb = library.clone();
+        let fav_cb = favorites.clone();
+        let progress_cb = Arc::clone(&progress_events);
+        let ready_cb = Arc::clone(&ready_routes);
+        let loop_handle = preloader.spawn_loop_with_tools(
+            move || lib_cb.clone(),
+            move || fav_cb.clone(),
+            move |p| {
+                progress_cb
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(p);
+            },
+            move |id| {
+                ready_cb.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+            },
+            ToolOverrides {
+                ytdlp: None,
+                ffmpeg: Some(mock_ffmpeg),
+                ffprobe: Some(mock_ffprobe),
+            },
+        );
+
+        let done = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let count = ready_routes.lock().unwrap_or_else(|e| e.into_inner()).len();
+                if count >= 4 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(done.is_ok(), "all 4 valid routes must finish preloading");
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        preloader.shutdown();
+        tokio::time::timeout(Duration::from_secs(2), loop_handle)
+            .await
+            .expect("preloader loop must exit on shutdown")
+            .expect("join preloader");
+        server_task.abort();
+
+        let ready = ready_routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert_eq!(
+            ready,
+            vec!["fav-italy-long", "fr-short", "fr-long", "es-short"]
+        );
+        assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+        assert_eq!(fail_hits.load(Ordering::SeqCst), 1);
+
+        for id in &ready {
+            let loaded = library.load_manifest(id).expect("load prepared manifest");
+            assert_eq!(loaded.video_file.as_deref(), Some(VIDEO_60FPS_FILENAME));
+            assert!(library.route_dir(id).join(VIDEO_60FPS_FILENAME).is_file());
+        }
+
+        let events = progress_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert!(!events.iter().any(|e| e.status == DownloadStatus::Error));
+        assert!(events
+            .iter()
+            .any(|e| e.catalog_id == "fail-route" && e.status == DownloadStatus::Cancelled));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn video_preloader_preempts_for_foreground_and_ride_then_resumes() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempdir().expect("tempdir");
+        let mock_bin_dir = dir.path().join("mock-bin");
+        std::fs::create_dir_all(&mock_bin_dir).expect("mkdir mock bin");
+
+        let mock_ffprobe = write_mock_script(
+            &mock_bin_dir,
+            "ffprobe",
+            "#!/bin/sh\necho \"codec_name=h264\"\necho \"width=1920\"\necho \"height=1080\"\necho \"r_frame_rate=60/1\"\necho \"avg_frame_rate=60/1\"\necho \"pix_fmt=yuv420p\"\n",
+        );
+        let mock_ffmpeg = write_mock_script(
+            &mock_bin_dir,
+            "ffmpeg",
+            "#!/bin/sh\nset -e\nif [ \"$1\" = \"-version\" ]; then\n  echo \"ffmpeg version mock\"\n  exit 0\nfi\nsrc=\"\"\nout=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"-i\" ]; then\n    src=\"$2\"\n    shift 2\n    continue\n  fi\n  out=\"$1\"\n  shift\ndone\ncp \"$src\" \"$out\"\n",
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let bg_hits = Arc::new(AtomicUsize::new(0));
+        let ride_hits = Arc::new(AtomicUsize::new(0));
+        let bg_hits_srv = Arc::clone(&bg_hits);
+        let ride_hits_srv = Arc::clone(&ride_hits);
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let bg_hits_req = Arc::clone(&bg_hits_srv);
+                let ride_hits_req = Arc::clone(&ride_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let slow = if req.contains("/bg-slow.mp4") {
+                        bg_hits_req.fetch_add(1, Ordering::SeqCst) == 0
+                    } else if req.contains("/ride-slow.mp4") {
+                        ride_hits_req.fetch_add(1, Ordering::SeqCst) == 0
+                    } else {
+                        false
+                    };
+                    if slow {
+                        let header = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let chunk = vec![0x33u8; 4096];
+                        for _ in 0..256 {
+                            if stream.write_all(&chunk).await.is_err() {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    } else {
+                        let body = b"fast-mp4-bytes";
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                    }
+                });
+            }
+        });
+
+        let library = RouteLibrary::new(dir.path().join("routes"));
+        let mut bg_manifest = sample_manifest("bg-slow", format!("http://{addr}/bg-slow.mp4"));
+        bg_manifest.distance_m = 500.0;
+        library.save_manifest(&bg_manifest).expect("save bg");
+
+        let mut fg_manifest = sample_manifest("fg-fast", format!("http://{addr}/fg-fast.mp4"));
+        fg_manifest.country = "Italy".to_string();
+        fg_manifest.distance_m = 5000.0;
+        library.save_manifest(&fg_manifest).expect("save fg");
+
+        let progress_events = Arc::new(StdMutex::new(Vec::<DownloadProgress>::new()));
+        let ready_routes = Arc::new(StdMutex::new(Vec::<String>::new()));
+
+        let overrides = ToolOverrides {
+            ytdlp: None,
+            ffmpeg: Some(mock_ffmpeg),
+            ffprobe: Some(mock_ffprobe),
+        };
+        let preloader = VideoPreloader::new().with_resume_grace(Duration::from_millis(20));
+        let lib_cb = library.clone();
+        let progress_cb = Arc::clone(&progress_events);
+        let ready_cb = Arc::clone(&ready_routes);
+        let loop_handle = preloader.spawn_loop_with_tools(
+            move || lib_cb.clone(),
+            HashSet::new,
+            move |p| {
+                progress_cb
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(p);
+            },
+            move |id| {
+                ready_cb.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+            },
+            overrides.clone(),
+        );
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while bg_hits.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("bg-slow must start");
+
+        let fg_guard = preloader.begin_foreground("fg-fast").await;
+        let fg_cancel = begin_route_operation("fg-fast");
+        let fg_token = fg_cancel.token();
+        let fg_updated = cache_and_optimize_route_video_with_tools_and_cancel(
+            &library,
+            "fg-fast",
+            overrides,
+            &fg_token,
+            |_| {},
+        )
+        .await
+        .expect("foreground route must succeed");
+        assert_eq!(fg_updated.video_file.as_deref(), Some(VIDEO_60FPS_FILENAME));
+        drop(fg_cancel);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let cancelled = progress_events
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|p| p.catalog_id == "bg-slow" && p.status == DownloadStatus::Cancelled);
+                if cancelled {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("bg-slow must emit cancelled on preemption");
+
+        drop(fg_guard);
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let ready = ready_routes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|id| id == "bg-slow");
+                if ready {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("bg-slow must resume and complete after foreground");
+        assert_eq!(bg_hits.load(Ordering::SeqCst), 2);
+        assert!(library
+            .route_dir("bg-slow")
+            .join(VIDEO_60FPS_FILENAME)
+            .is_file());
+
+        let ride_manifest = sample_manifest("ride-slow", format!("http://{addr}/ride-slow.mp4"));
+        library.save_manifest(&ride_manifest).expect("save ride");
+        preloader.trigger_scan();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while ride_hits.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("ride-slow must start");
+
+        preloader.set_ride_active(true).await;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let cancelled = progress_events
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|p| p.catalog_id == "ride-slow" && p.status == DownloadStatus::Cancelled);
+                if cancelled {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("ride-slow must be preempted when ride starts");
+        assert!(!library
+            .route_dir("ride-slow")
+            .join(VIDEO_60FPS_FILENAME)
+            .is_file());
+
+        preloader.set_ride_active(false).await;
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let ready = ready_routes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|id| id == "ride-slow");
+                if ready {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("ride-slow must resume and complete after ride ends");
+        assert_eq!(ride_hits.load(Ordering::SeqCst), 2);
+
+        preloader.shutdown();
+        tokio::time::timeout(Duration::from_secs(2), loop_handle)
+            .await
+            .expect("preloader shutdown")
+            .expect("join preloader");
+        server_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn video_preloader_keeps_same_route_foreground_and_cancels_on_delete() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempdir().expect("tempdir");
+        let mock_bin_dir = dir.path().join("mock-bin");
+        std::fs::create_dir_all(&mock_bin_dir).expect("mkdir mock bin");
+
+        let mock_ffprobe = write_mock_script(
+            &mock_bin_dir,
+            "ffprobe",
+            "#!/bin/sh\necho \"codec_name=h264\"\necho \"width=1920\"\necho \"height=1080\"\necho \"r_frame_rate=60/1\"\necho \"avg_frame_rate=60/1\"\necho \"pix_fmt=yuv420p\"\n",
+        );
+        let mock_ffmpeg = write_mock_script(
+            &mock_bin_dir,
+            "ffmpeg",
+            "#!/bin/sh\nset -e\nif [ \"$1\" = \"-version\" ]; then\n  echo \"ffmpeg version mock\"\n  exit 0\nfi\nsrc=\"\"\nout=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"-i\" ]; then\n    src=\"$2\"\n    shift 2\n    continue\n  fi\n  out=\"$1\"\n  shift\ndone\ncp \"$src\" \"$out\"\n",
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let same_hits = Arc::new(AtomicUsize::new(0));
+        let del_hits = Arc::new(AtomicUsize::new(0));
+        let same_hits_srv = Arc::clone(&same_hits);
+        let del_hits_srv = Arc::clone(&del_hits);
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let same_hits_req = Arc::clone(&same_hits_srv);
+                let del_hits_req = Arc::clone(&del_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("/same.mp4") {
+                        same_hits_req.fetch_add(1, Ordering::SeqCst);
+                        let body = b"same-route-mp4-data";
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        let _ = stream.write_all(body).await;
+                    } else {
+                        del_hits_req.fetch_add(1, Ordering::SeqCst);
+                        let header = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let chunk = vec![0x55u8; 4096];
+                        for _ in 0..256 {
+                            if stream.write_all(&chunk).await.is_err() {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let library = RouteLibrary::new(dir.path().join("routes"));
+        let same_manifest = sample_manifest("same-route", format!("http://{addr}/same.mp4"));
+        library.save_manifest(&same_manifest).expect("save same");
+
+        let overrides = ToolOverrides {
+            ytdlp: None,
+            ffmpeg: Some(mock_ffmpeg),
+            ffprobe: Some(mock_ffprobe),
+        };
+        let preloader = VideoPreloader::new().with_resume_grace(Duration::ZERO);
+        let lib_cb = library.clone();
+        let loop_handle = preloader.spawn_loop_with_tools(
+            move || lib_cb.clone(),
+            HashSet::new,
+            |_| {},
+            |_| {},
+            overrides.clone(),
+        );
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while same_hits.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("same-route must start");
+
+        let fg_guard = preloader.begin_foreground("same-route").await;
+        let fg_cancel = begin_route_operation("same-route");
+        let fg_token = fg_cancel.token();
+        let fg_res = cache_and_optimize_route_video_with_tools_and_cancel(
+            &library,
+            "same-route",
+            overrides,
+            &fg_token,
+            |_| {},
+        )
+        .await
+        .expect("same-route foreground must reuse background completion");
+        assert_eq!(fg_res.video_file.as_deref(), Some(VIDEO_60FPS_FILENAME));
+        assert_eq!(same_hits.load(Ordering::SeqCst), 1);
+        drop(fg_cancel);
+        drop(fg_guard);
+
+        let del_manifest = sample_manifest("del-route", format!("http://{addr}/del.mp4"));
+        library.save_manifest(&del_manifest).expect("save del");
+        preloader.trigger_scan();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while del_hits.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("del-route must start");
+
+        preloader
+            .notify_route_deleted("del-route")
+            .await
+            .expect("notify route deleted");
+        library
+            .delete_route("del-route")
+            .expect("delete route after cancel");
+        assert!(!library.route_dir("del-route").exists());
+
+        preloader.shutdown();
+        tokio::time::timeout(Duration::from_secs(2), loop_handle)
+            .await
+            .expect("preloader shutdown")
+            .expect("join preloader");
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn video_preloader_cross_platform_http_preload_and_backoff_work() {
+        use std::sync::atomic::AtomicUsize;
+
+        assert!(is_storage_full_error(&VelowayError::Io(
+            std::io::Error::from(std::io::ErrorKind::StorageFull),
+        )));
+        assert!(is_storage_full_error(&VelowayError::Io(
+            std::io::Error::from_raw_os_error(28),
+        )));
+        assert!(is_storage_full_error(&VelowayError::Io(
+            std::io::Error::from_raw_os_error(112),
+        )));
+        assert!(is_storage_full_error(&VelowayError::Io(
+            std::io::Error::from_raw_os_error(39),
+        )));
+        assert!(!is_storage_full_error(&VelowayError::Io(
+            std::io::Error::from(std::io::ErrorKind::NotFound),
+        )));
+        assert!(!is_storage_full_error(&VelowayError::InvalidRoute(
+            "no space".to_string(),
+        )));
+
+        assert!(!is_relevant_route_watch_event(
+            false,
+            &[PathBuf::from("/routes/a/route.json")],
+        ));
+        assert!(!is_relevant_route_watch_event(
+            true,
+            &[PathBuf::from("/routes/a/video_raw.mp4.tmp")],
+        ));
+        assert!(!is_relevant_route_watch_event(
+            true,
+            &[PathBuf::from("/routes/a/video_60fps.tmp.mp4")],
+        ));
+        assert!(!is_relevant_route_watch_event(
+            true,
+            &[PathBuf::from("/routes/a/video.mp4")],
+        ));
+        assert!(!is_relevant_route_watch_event(
+            true,
+            &[PathBuf::from("/routes/a/video.MP4")],
+        ));
+        assert!(!is_relevant_route_watch_event(
+            true,
+            &[PathBuf::from("/routes/a/clip.part")],
+        ));
+        assert!(!is_relevant_route_watch_event(
+            true,
+            &[PathBuf::from("/routes/a/clip.mkv")],
+        ));
+        assert!(!is_relevant_route_watch_event(
+            true,
+            &[PathBuf::from("/routes/a/clip.webm")],
+        ));
+        assert!(!is_relevant_route_watch_event(
+            true,
+            &[PathBuf::from("/routes/a/clip.ytdl")],
+        ));
+        assert!(is_relevant_route_watch_event(
+            true,
+            &[PathBuf::from("/routes/a/route.json")],
+        ));
+        assert!(is_relevant_route_watch_event(
+            true,
+            &[
+                PathBuf::from("/routes/a/video.mp4"),
+                PathBuf::from("/routes/a/route.json"),
+            ],
+        ));
+        assert!(is_relevant_route_watch_event(true, &[]));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let flaky_hits = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let flaky_hits_srv = Arc::clone(&flaky_hits);
+        let in_flight_srv = Arc::clone(&in_flight);
+        let max_in_flight_srv = Arc::clone(&max_in_flight);
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let flaky_hits_req = Arc::clone(&flaky_hits_srv);
+                let in_flight_req = Arc::clone(&in_flight_srv);
+                let max_in_flight_req = Arc::clone(&max_in_flight_srv);
+                tokio::spawn(async move {
+                    let current = in_flight_req.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight_req.fetch_max(current, Ordering::SeqCst);
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    if req.contains("/flaky.mp4") {
+                        let attempt = flaky_hits_req.fetch_add(1, Ordering::SeqCst);
+                        if attempt == 0 {
+                            let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        } else {
+                            let body = b"flaky-recovered-mp4";
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.write_all(body).await;
+                        }
+                    } else {
+                        let body = b"cross-platform-ok-mp4";
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                    }
+                    in_flight_req.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let dir = tempdir().expect("tempdir");
+        let library = RouteLibrary::new(dir.path().join("routes"));
+
+        let mut flaky_manifest = sample_manifest("flaky-route", format!("http://{addr}/flaky.mp4"));
+        flaky_manifest.distance_m = 500.0;
+        library.save_manifest(&flaky_manifest).expect("save flaky");
+
+        let mut ok_manifest = sample_manifest("ok-route", format!("http://{addr}/ok.mp4"));
+        ok_manifest.distance_m = 1000.0;
+        library.save_manifest(&ok_manifest).expect("save ok");
+
+        let ready_routes = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let ready_cb = Arc::clone(&ready_routes);
+
+        let preloader = VideoPreloader::new()
+            .with_resume_grace(Duration::ZERO)
+            .with_backoff_schedule([
+                Duration::from_millis(120),
+                Duration::from_millis(240),
+                Duration::from_millis(480),
+            ]);
+        let lib_cb = library.clone();
+        let loop_handle = preloader.spawn_loop_with_tools(
+            move || lib_cb.clone(),
+            HashSet::new,
+            |_| {},
+            move |id| {
+                ready_cb.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+            },
+            ToolOverrides {
+                ytdlp: None,
+                ffmpeg: Some(PathBuf::from("/nonexistent-veloway-ffmpeg")),
+                ffprobe: None,
+            },
+        );
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let done_ok = ready_routes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|id| id == "ok-route");
+                if done_ok && flaky_hits.load(Ordering::SeqCst) >= 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("ok-route must preload after transient flaky-route error");
+
+        {
+            let state = preloader
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = state.backoff_by_route.get("flaky-route");
+            assert!(
+                entry.is_some_and(|e| e.attempts >= 1 && e.retry_at.is_some()),
+                "transient error must schedule retry_at backoff rather than permanent skip"
+            );
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let done_flaky = ready_routes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|id| id == "flaky-route");
+                if done_flaky {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("flaky-route must retry after backoff and complete");
+
+        assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+        assert_eq!(flaky_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            std::fs::read(library.route_dir("ok-route").join(VIDEO_LOCAL_FILENAME))
+                .expect("read ok video"),
+            b"cross-platform-ok-mp4"
+        );
+        assert_eq!(
+            std::fs::read(library.route_dir("flaky-route").join(VIDEO_LOCAL_FILENAME))
+                .expect("read flaky video"),
+            b"flaky-recovered-mp4"
+        );
+
+        preloader.cancel_route("cancel-backoff-route").await;
+        {
+            let state = preloader
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = state
+                .backoff_by_route
+                .get("cancel-backoff-route")
+                .expect("cancel backoff entry");
+            assert!(entry.retry_at.is_some());
+        }
+
+        preloader.shutdown();
+        tokio::time::timeout(Duration::from_secs(2), loop_handle)
+            .await
+            .expect("preloader shutdown")
+            .expect("join preloader");
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn notify_route_deleted_returns_error_on_lock_timeout_and_resets_disk_full() {
+        let preloader = VideoPreloader::new().with_delete_lock_timeout(Duration::from_millis(60));
+        preloader
+            .inner
+            .disk_full_paused
+            .store(true, Ordering::SeqCst);
+
+        let locked_route = "locked-delete-route";
+        let op_lock = route_operation_lock(locked_route);
+        let op_guard = op_lock.lock().await;
+
+        let err = preloader
+            .notify_route_deleted(locked_route)
+            .await
+            .expect_err("must fail when operation lock is held");
+        assert!(err
+            .to_string()
+            .contains("Préparation en cours pour ce parcours"));
+        assert!(preloader.inner.disk_full_paused.load(Ordering::Acquire));
+
+        drop(op_guard);
+        preloader
+            .notify_route_deleted(locked_route)
+            .await
+            .expect("must succeed once operation lock is released");
+        assert!(!preloader.inner.disk_full_paused.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn mark_ride_active_sync_and_resume_grace_work() {
+        let preloader = VideoPreloader::new().with_resume_grace(Duration::from_millis(120));
+        let fg_guard = preloader.begin_foreground("grace-route").await;
+        drop(fg_guard);
+        {
+            let state = preloader
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(state.last_foreground_ended.is_some());
+        }
+
+        let token = Arc::new(RouteCancelToken::new());
+        {
+            let mut state = preloader
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            state.active_bg = Some(ActiveBackgroundPreload {
+                route_id: "bg-route".to_string(),
+                route_key: "bg-route".to_string(),
+                token: Arc::clone(&token),
+                preempted: false,
+                explicitly_cancelled: false,
+            });
+        }
+        preloader.mark_ride_active_sync();
+        assert!(preloader.inner.ride_active.load(Ordering::Acquire));
+        assert!(token.is_cancelled());
+        {
+            let state = preloader
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(state.active_bg.as_ref().is_some_and(|bg| bg.preempted));
+        }
+        preloader.set_ride_inactive();
+        assert!(!preloader.inner.ride_active.load(Ordering::Acquire));
     }
 }

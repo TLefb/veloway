@@ -103,10 +103,12 @@ export function StartRideDialog({
   onDeleteRoute,
 }: StartRideDialogProps) {
   const open = route !== null;
-  const isPreparingVideo =
-    preparingVideo ||
-    cachingProgress?.status === "downloading" ||
-    cachingProgress?.status === "extracting";
+  const isUserStartingVideo = preparingVideo;
+  const isBackgroundPreparing =
+    !preparingVideo &&
+    (cachingProgress?.status === "downloading" ||
+      cachingProgress?.status === "extracting");
+  const isShowingVideoProgress = isUserStartingVideo || isBackgroundPreparing;
   const { dialogRef, dialogProps } = useModalDialog({
     open,
     onClose,
@@ -200,7 +202,7 @@ export function StartRideDialog({
   const isVideoRoute = Boolean(route && route.visualMode === "video");
 
   const handleConfirmDelete = async () => {
-    if (!route || !onDeleteRoute || deleting || isPreparingVideo) {
+    if (!route || !onDeleteRoute || deleting || isUserStartingVideo) {
       return;
     }
     setDeleting(true);
@@ -357,6 +359,10 @@ export function StartRideDialog({
                       <CheckIcon size={14} />
                       <span>Vidéo locale prête · HD</span>
                     </span>
+                  ) : isShowingVideoProgress ? (
+                    <span className="start-video-cache-status">
+                      Préparation locale en cours…
+                    </span>
                   ) : route.videoCachedLocal ? (
                     <span className="video-cache-tag">
                       <CheckIcon size={14} />
@@ -369,7 +375,7 @@ export function StartRideDialog({
                   )}
                 </div>
 
-                {isPreparingVideo && (
+                {isShowingVideoProgress && (
                   <div className="start-video-cache-progress">
                     <progress
                       value={cachingProgress?.progressPct ?? 0}
@@ -386,7 +392,7 @@ export function StartRideDialog({
                   </div>
                 )}
 
-                {!isPreparingVideo &&
+                {!isShowingVideoProgress &&
                   !startError &&
                   cachingProgress?.status === "error" && (
                     <div role="alert" className="inline-alert">
@@ -635,7 +641,7 @@ export function StartRideDialog({
                     <button
                       type="button"
                       className="btn btn--danger btn--compact"
-                      disabled={deleting || isPreparingVideo}
+                      disabled={deleting || isUserStartingVideo}
                       onClick={() => void handleConfirmDelete()}
                     >
                       {deleting ? "Suppression…" : "Confirmer la suppression"}
@@ -656,7 +662,7 @@ export function StartRideDialog({
                   <button
                     type="button"
                     className="btn-text-danger"
-                    disabled={starting || isPreparingVideo}
+                    disabled={starting || isUserStartingVideo}
                     onClick={() => {
                       setDeleteError(null);
                       setConfirmDelete(true);
@@ -672,29 +678,32 @@ export function StartRideDialog({
                 type="button"
                 className="btn btn--secondary"
                 onClick={() => {
-                  if (route && isPreparingVideo && onCancelStart) {
+                  if (route && isUserStartingVideo && onCancelStart) {
                     onCancelStart(route);
                     return;
                   }
                   onClose();
                 }}
-                disabled={deleting || (starting && !isPreparingVideo)}
+                disabled={deleting || (starting && !isUserStartingVideo)}
               >
-                {isPreparingVideo ? "Annuler le téléchargement" : "Annuler"}
+                {isUserStartingVideo ? "Annuler le téléchargement" : "Annuler"}
               </button>
               <button
                 type="button"
                 className="btn btn--primary btn--large"
                 onClick={handleConfirm}
                 disabled={
-                  starting || deleting || isPreparingVideo || installingUpdate
+                  starting ||
+                  deleting ||
+                  isUserStartingVideo ||
+                  installingUpdate
                 }
                 data-autofocus="true"
                 autoFocus
               >
                 <PlayIcon size={18} />
                 <span>
-                  {isPreparingVideo
+                  {isUserStartingVideo
                     ? "Préparation locale…"
                     : starting
                       ? "Préparation…"

@@ -791,9 +791,13 @@ export function CatalogDialog({
                   ) : (
                     <ul className="catalog-list">
                       {filteredEntries.map((entry) => {
-                        const progress = cancelledIds[entry.id]
+                        const rawProgress = cancelledIds[entry.id]
                           ? undefined
                           : downloads[entry.id];
+                        const progress =
+                          rawProgress?.status === "cancelled"
+                            ? undefined
+                            : rawProgress;
                         const isBusy =
                           Boolean(installingIds[entry.id]) ||
                           progress?.status === "downloading" ||

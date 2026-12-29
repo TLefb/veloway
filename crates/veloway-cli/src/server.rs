@@ -25,14 +25,14 @@ use veloway_core::catalog::{
 };
 use veloway_core::{
     all_workouts, begin_route_operation, cache_and_optimize_route_video_with_cancel,
-    cancel_route_video_download, cleanup_stale_temp_files, ensure_demo_routes,
-    ensure_starter_routes, export_ride_gpx, export_ride_tcx, format_ride_debug_line,
-    french_youtube_catalog_entries, is_ffmpeg_available_in, route_cancel_error,
-    tools_dir_for_routes, CatalogEntry, DebugLogSnapshot, DownloadProgress, DownloadStatus,
-    ExportedRideFile, GhostConfig, PanoramaxClient, RideEngine, RideRecord, RideState,
-    RideTelemetry, RouteDetail, RouteLibrary, RouteManifest, RoutePoint, RouteSummary, SensorHub,
-    SensorState, SimulatorInput, Storage, SystemCapabilities, TrainerCommand, UpdateCheckResult,
-    UserProfile, VelowayError, VisualMode, WorkoutPreset,
+    cleanup_stale_temp_files, ensure_demo_routes, ensure_starter_routes, export_ride_gpx,
+    export_ride_tcx, format_ride_debug_line, french_youtube_catalog_entries,
+    is_ffmpeg_available_in, route_cancel_error, tools_dir_for_routes, CatalogEntry,
+    DebugLogSnapshot, DownloadProgress, DownloadStatus, ExportedRideFile, GhostConfig,
+    PanoramaxClient, RideEngine, RideRecord, RideState, RideTelemetry, RouteDetail, RouteLibrary,
+    RouteManifest, RoutePoint, RouteSummary, SensorHub, SensorState, SimulatorInput, Storage,
+    SystemCapabilities, TrainerCommand, UpdateCheckResult, UserProfile, VelowayError,
+    VideoPreloader, VisualMode, WorkoutPreset,
 };
 
 use crate::media::serve_media;
@@ -49,6 +49,7 @@ pub struct ServerConfig {
     pub simulator: bool,
     pub static_dir: Option<PathBuf>,
     pub offline_seed: bool,
+    pub preload_videos: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -64,6 +65,7 @@ pub struct AppState {
     pub storage: Storage,
     pub library: RouteLibrary,
     pub sensor_hub: SensorHub,
+    pub preloader: VideoPreloader,
     pub engine: Arc<Mutex<RideEngine>>,
     pub event_tx: broadcast::Sender<ServerEvent>,
     pub offline_seed: bool,
@@ -244,6 +246,7 @@ pub struct ServerRuntime {
 
 impl ServerRuntime {
     pub fn shutdown(self) {
+        self.state.preloader.shutdown();
         self.state.sensor_hub.set_ride_active(false);
         self.state.sensor_hub.send_simulation_grade(0.0);
         self.state.sensor_hub.shutdown_ble();
@@ -305,11 +308,13 @@ pub async fn build_server(config: &ServerConfig) -> Result<ServerRuntime> {
         library.clone(),
     )?));
     let (event_tx, _) = broadcast::channel(128);
+    let preloader = VideoPreloader::new();
 
     let state = Arc::new(AppState {
         storage,
         library,
         sensor_hub,
+        preloader,
         engine,
         event_tx,
         offline_seed: config.offline_seed,
@@ -323,6 +328,23 @@ pub async fn build_server(config: &ServerConfig) -> Result<ServerRuntime> {
     ];
     if !config.offline_seed {
         tasks.push(spawn_panoramax_lookahead(state.clone()));
+    }
+    if config.preload_videos {
+        let lib_for_preload = state.library.clone();
+        let storage_for_preload = state.storage.clone();
+        let tx_progress = state.event_tx.clone();
+        let tx_ready = state.event_tx.clone();
+        tasks.push(state.preloader.spawn_loop(
+            move || lib_for_preload.clone(),
+            move || storage_for_preload.load_favorites().unwrap_or_default(),
+            move |progress| {
+                let _ = tx_progress.send(ServerEvent::DownloadProgress { data: progress });
+            },
+            move |_route_id| {
+                let _ = tx_ready.send(ServerEvent::RoutesChanged);
+            },
+        ));
+        state.preloader.trigger_scan();
     }
 
     let (watcher, watcher_task) = spawn_routes_watcher(state.clone());
@@ -411,6 +433,7 @@ fn spawn_engine_loop(state: SharedState) -> JoinHandle<()> {
             }
 
             if matches!(telemetry.state, RideState::Running | RideState::Paused) {
+                state.preloader.mark_ride_active_sync();
                 if last_debug_log_at
                     .is_none_or(|ts| now.saturating_duration_since(ts) >= Duration::from_secs(1))
                 {
@@ -420,6 +443,7 @@ fn spawn_engine_loop(state: SharedState) -> JoinHandle<()> {
                         .record_debug_line(format_ride_debug_line(&telemetry));
                 }
             } else {
+                state.preloader.set_ride_inactive();
                 last_debug_log_at = None;
             }
 
@@ -489,6 +513,14 @@ fn spawn_panoramax_lookahead(state: SharedState) -> JoinHandle<()> {
     })
 }
 
+fn is_relevant_route_watch_event(event: &notify::Event) -> bool {
+    let is_mutation = matches!(
+        event.kind,
+        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+    );
+    veloway_core::is_relevant_route_watch_event(is_mutation, &event.paths)
+}
+
 fn spawn_routes_watcher(
     state: SharedState,
 ) -> (Option<RecommendedWatcher>, Option<JoinHandle<()>>) {
@@ -497,11 +529,7 @@ fn spawn_routes_watcher(
 
     let watcher_result = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         if let Ok(event) = res {
-            let relevant = matches!(
-                event.kind,
-                EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
-            );
-            if relevant {
+            if is_relevant_route_watch_event(&event) {
                 let _ = tx.send(());
             }
         }
@@ -519,10 +547,12 @@ fn spawn_routes_watcher(
     }
 
     let event_tx = state.event_tx.clone();
+    let preloader = state.preloader.clone();
     let task = tokio::spawn(async move {
         while rx.recv().await.is_some() {
             tokio::time::sleep(Duration::from_millis(250)).await;
             while rx.try_recv().is_ok() {}
+            preloader.trigger_scan();
             let _ = event_tx.send(ServerEvent::RoutesChanged);
         }
     });
@@ -639,6 +669,19 @@ async fn cache_route_video(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<RouteSummary>, ApiError> {
     let cancel_guard = begin_route_operation(&id);
+    let _preload_guard = state.preloader.begin_foreground(&id).await;
+    if cancel_guard.is_cancelled() {
+        let err = route_cancel_error();
+        let _ = state.event_tx.send(ServerEvent::DownloadProgress {
+            data: DownloadProgress {
+                catalog_id: id.clone(),
+                status: DownloadStatus::Error,
+                progress_pct: 0.0,
+                message: err.to_string(),
+            },
+        });
+        return Err(ApiError(err));
+    }
     let cancel_token = cancel_guard.token();
     let event_tx = state.event_tx.clone();
     let error_emitted = Arc::new(AtomicBool::new(false));
@@ -684,8 +727,11 @@ async fn cache_route_video(
     Ok(Json(summary))
 }
 
-async fn cancel_route_video(AxumPath(id): AxumPath<String>) -> StatusCode {
-    let _ = tokio::task::spawn_blocking(move || cancel_route_video_download(&id)).await;
+async fn cancel_route_video(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+) -> StatusCode {
+    state.preloader.cancel_route(&id).await;
     StatusCode::NO_CONTENT
 }
 
@@ -809,6 +855,7 @@ async fn delete_route(
     State(state): State<SharedState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<StatusCode, ApiError> {
+    state.preloader.notify_route_deleted(&id).await?;
     state.library.delete_route(&id)?;
     let _ = state.event_tx.send(ServerEvent::RoutesChanged);
     Ok(StatusCode::NO_CONTENT)
@@ -867,6 +914,7 @@ async fn start_ride(
     state
         .sensor_hub
         .set_ride_active(telemetry.state == RideState::Running && !telemetry.auto_paused);
+    state.preloader.set_ride_active(true).await;
     let _ = state.event_tx.send(ServerEvent::Telemetry {
         data: Box::new(telemetry.clone()),
     });
@@ -952,6 +1000,7 @@ async fn finish_ride(State(state): State<SharedState>) -> Result<Json<RideRecord
     };
     state.sensor_hub.set_ride_active(false);
     state.sensor_hub.send_simulation_grade(0.0);
+    state.preloader.set_ride_active(false).await;
     let _ = state.event_tx.send(ServerEvent::Telemetry {
         data: Box::new(telemetry),
     });
@@ -1020,6 +1069,19 @@ async fn install_catalog(
     Json(req): Json<InstallCatalogRequest>,
 ) -> Result<Json<RouteSummary>, ApiError> {
     let cancel_guard = begin_route_operation(&req.catalog_id);
+    let _preload_guard = state.preloader.begin_foreground(&req.catalog_id).await;
+    if cancel_guard.is_cancelled() {
+        let err = route_cancel_error();
+        let _ = state.event_tx.send(ServerEvent::DownloadProgress {
+            data: DownloadProgress {
+                catalog_id: req.catalog_id.clone(),
+                status: DownloadStatus::Error,
+                progress_pct: 0.0,
+                message: err.to_string(),
+            },
+        });
+        return Err(ApiError(err));
+    }
     let cancel_token = cancel_guard.token();
     let entry = if let Some(preset) = curated_catalog_entries()
         .into_iter()

@@ -95,6 +95,8 @@ enum Commands {
         simulator: bool,
         #[arg(long)]
         static_dir: Option<PathBuf>,
+        #[arg(long)]
+        no_preload: bool,
     },
 }
 
@@ -197,6 +199,7 @@ async fn main() -> Result<()> {
             data_dir,
             simulator,
             static_dir,
+            no_preload,
         } => {
             let config = ServerConfig {
                 host,
@@ -205,6 +208,7 @@ async fn main() -> Result<()> {
                 simulator,
                 static_dir,
                 offline_seed: false,
+                preload_videos: !no_preload,
             };
             run_server(config).await?;
         }

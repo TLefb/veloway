@@ -342,17 +342,35 @@ export function App() {
             if (cancelledAt !== undefined) {
               if (Date.now() - cancelledAt >= 10_000) {
                 cancelledRoutesAtRef.current.delete(catalogId);
-              } else if (!hasActiveStart && event.data.status !== "ready") {
+              } else if (
+                !hasActiveStart &&
+                event.data.status !== "ready" &&
+                event.data.status !== "cancelled"
+              ) {
                 break;
               }
             }
             if (hasActiveStart && event.data.status === "error") {
               break;
             }
-            setDownloads((prev) => ({
-              ...prev,
-              [catalogId]: event.data,
-            }));
+            if (
+              event.data.status === "cancelled" ||
+              event.data.status === "ready"
+            ) {
+              setDownloads((prev) => {
+                if (!(catalogId in prev)) {
+                  return prev;
+                }
+                const next = { ...prev };
+                delete next[catalogId];
+                return next;
+              });
+            } else {
+              setDownloads((prev) => ({
+                ...prev,
+                [catalogId]: event.data,
+              }));
+            }
             if (event.data.status === "ready") {
               void velowayApi
                 .listRoutes()
@@ -376,6 +394,32 @@ export function App() {
       () => {
         void velowayApi.getSensorState().then(setSensors).catch(() => undefined);
         void velowayApi.getTelemetry().then(setTelemetry).catch(() => undefined);
+        void velowayApi
+          .listRoutes()
+          .then((nextRoutes) => {
+            setRoutes(nextRoutes);
+            setSelectedRoute((prev) =>
+              prev
+                ? (nextRoutes.find((r) => r.id === prev.id) ?? prev)
+                : null
+            );
+          })
+          .catch(() => undefined);
+        const activeRouteId = activeStartAttemptRef.current?.routeId ?? null;
+        setDownloads((prev) => {
+          const keys = Object.keys(prev);
+          if (keys.length === 0) {
+            return prev;
+          }
+          const activeEntry = activeRouteId ? prev[activeRouteId] : undefined;
+          if (activeRouteId && activeEntry) {
+            if (keys.length === 1) {
+              return prev;
+            }
+            return { [activeRouteId]: activeEntry };
+          }
+          return {};
+        });
       }
     );
 
@@ -507,15 +551,25 @@ export function App() {
     try {
       if (route.visualMode === "video" && !route.videoOptimized60fps) {
         setPreparingVideoRouteId(route.id);
-        setDownloads((prev) => ({
-          ...prev,
-          [route.id]: {
-            catalogId: route.id,
-            status: "downloading",
-            progressPct: 0,
-            message: "Préparation de la vidéo locale…",
-          },
-        }));
+        setDownloads((prev) => {
+          const existing = prev[route.id];
+          if (
+            existing &&
+            (existing.status === "downloading" ||
+              existing.status === "extracting")
+          ) {
+            return prev;
+          }
+          return {
+            ...prev,
+            [route.id]: {
+              catalogId: route.id,
+              status: "downloading",
+              progressPct: 0,
+              message: "Préparation de la vidéo locale…",
+            },
+          };
+        });
         try {
           const updated = await velowayApi.cacheRouteVideo(route.id);
           if (!isCurrentAttempt()) {
@@ -832,6 +886,7 @@ export function App() {
           routes={routes}
           history={history}
           sensors={sensors}
+          downloads={downloads}
           riderName={profile.riderName}
           weeklyGoalKm={profile.weeklyGoalKm}
           loading={loading}
