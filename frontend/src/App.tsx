@@ -139,6 +139,9 @@ export function App() {
   const [sensorDialogOpen, setSensorDialogOpen] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
   const [startingRide, setStartingRide] = useState(false);
+  const [preparingVideoRouteId, setPreparingVideoRouteId] = useState<
+    string | null
+  >(null);
   const [startRideError, setStartRideError] = useState<string | null>(null);
   const [finishingRide, setFinishingRide] = useState(false);
 
@@ -168,6 +171,8 @@ export function App() {
   selectedRouteRef.current = selectedRoute;
   const autoFinishTriggeredRef = useRef<boolean>(false);
   const finishingRideRef = useRef<boolean>(false);
+  const cancelledStartRef = useRef<string | null>(null);
+  const startAttemptRef = useRef<number>(0);
 
   const refreshRoutesAndHistory = useCallback(async () => {
     const [nextRoutes, nextHistory] = await Promise.all([
@@ -326,6 +331,9 @@ export function App() {
             break;
           }
           case "downloadProgress": {
+            if (cancelledStartRef.current === event.data.catalogId) {
+              break;
+            }
             setDownloads((prev) => ({
               ...prev,
               [event.data.catalogId]: event.data,
@@ -437,6 +445,22 @@ export function App() {
     }
   };
 
+  const handleCancelStart = (route: RouteSummary) => {
+    cancelledStartRef.current = route.id;
+    void velowayApi.cancelRouteVideo(route.id).catch(() => undefined);
+    setDownloads((prev) => {
+      if (!(route.id in prev)) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[route.id];
+      return next;
+    });
+    setStartRideError(null);
+    setPreparingVideoRouteId((prev) => (prev === route.id ? null : prev));
+    setStartingRide(false);
+  };
+
   const handleStartRide = async (
     route: RouteSummary,
     ghost: GhostConfig,
@@ -449,11 +473,68 @@ export function App() {
       );
       return;
     }
+    const attemptId = startAttemptRef.current + 1;
+    startAttemptRef.current = attemptId;
+    cancelledStartRef.current = null;
     setStartingRide(true);
     setStartRideError(null);
     setErrorBanner(null);
     autoFinishTriggeredRef.current = false;
     try {
+      if (route.visualMode === "video" && !route.videoOptimized60fps) {
+        setPreparingVideoRouteId(route.id);
+        setDownloads((prev) => ({
+          ...prev,
+          [route.id]: {
+            catalogId: route.id,
+            status: "downloading",
+            progressPct: 0,
+            message: "Préparation de la vidéo locale…",
+          },
+        }));
+        try {
+          const updated = await velowayApi.cacheRouteVideo(route.id);
+          setRoutes((prev) =>
+            prev.map((item) => (item.id === updated.id ? updated : item))
+          );
+          setSelectedRoute((prev) =>
+            prev && prev.id === updated.id ? updated : prev
+          );
+          setDownloads((prev) => {
+            if (!(route.id in prev)) {
+              return prev;
+            }
+            const next = { ...prev };
+            delete next[route.id];
+            return next;
+          });
+          if (cancelledStartRef.current === route.id) {
+            return;
+          }
+        } catch (err: unknown) {
+          setDownloads((prev) => {
+            if (!(route.id in prev)) {
+              return prev;
+            }
+            const next = { ...prev };
+            delete next[route.id];
+            return next;
+          });
+          if (cancelledStartRef.current === route.id) {
+            return;
+          }
+          throw err;
+        } finally {
+          if (startAttemptRef.current === attemptId) {
+            setPreparingVideoRouteId(null);
+          }
+        }
+      }
+
+      if (cancelledStartRef.current === route.id) {
+        return;
+      }
+
       const detail = await velowayApi.getRoute(route.id);
       if (!options.workoutId) {
         await velowayApi.setSlopeIntensity(slopeIntensityPct);
@@ -473,6 +554,9 @@ export function App() {
       setStartRideError(null);
       setScreen("ride");
     } catch (err: unknown) {
+      if (cancelledStartRef.current === route.id) {
+        return;
+      }
       const message = extractErrorMessage(
         err,
         "Impossible de démarrer la sortie."
@@ -482,7 +566,9 @@ export function App() {
         setErrorBanner(message);
       }
     } finally {
-      setStartingRide(false);
+      if (startAttemptRef.current === attemptId) {
+        setStartingRide(false);
+      }
     }
   };
 
@@ -574,45 +660,15 @@ export function App() {
     });
   };
 
-  const handleCacheRouteVideo = async (route: RouteSummary) => {
-    setDownloads((prev) => ({
-      ...prev,
-      [route.id]: {
-        catalogId: route.id,
-        status: "downloading",
-        progressPct: 0,
-        message: "Préparation du téléchargement…",
-      },
-    }));
-    try {
-      const updated = await velowayApi.cacheRouteVideo(route.id);
-      setRoutes((prev) =>
-        prev.map((item) => (item.id === updated.id ? updated : item))
-      );
-      setSelectedRoute((prev) =>
-        prev && prev.id === updated.id ? updated : prev
-      );
-      setDownloads((prev) => {
-        const next = { ...prev };
-        delete next[route.id];
-        return next;
-      });
-    } catch (err: unknown) {
-      const message = extractErrorMessage(
-        err,
-        "Impossible d'enregistrer la vidéo en local."
-      );
-      setDownloads((prev) => ({
-        ...prev,
-        [route.id]: {
-          catalogId: route.id,
-          status: "error",
-          progressPct: 0,
-          message,
-        },
-      }));
-      throw err;
-    }
+  const handleClearDownload = (catalogId: string) => {
+    setDownloads((prev) => {
+      if (!(catalogId in prev)) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[catalogId];
+      return next;
+    });
   };
 
   const handleCatalogDownloadError = (catalogId: string, message: string) => {
@@ -794,6 +850,9 @@ export function App() {
         workouts={workouts}
         ftpWatts={profile.ftpWatts}
         starting={startingRide}
+        preparingVideo={
+          selectedRoute !== null && preparingVideoRouteId === selectedRoute.id
+        }
         startError={startRideError}
         installingUpdate={installingUpdate}
         ffmpegAvailable={ffmpegAvailable}
@@ -801,16 +860,21 @@ export function App() {
           selectedRoute ? (downloads[selectedRoute.id] ?? null) : null
         }
         onClose={() => {
+          if (selectedRoute && preparingVideoRouteId === selectedRoute.id) {
+            handleCancelStart(selectedRoute);
+            setSelectedRoute(null);
+            return;
+          }
           if (startingRide) {
             return;
           }
           setStartRideError(null);
           setSelectedRoute(null);
         }}
+        onCancelStart={handleCancelStart}
         onStart={(route, ghost, pct, options) =>
           void handleStartRide(route, ghost, pct, options)
         }
-        onCacheRouteVideo={handleCacheRouteVideo}
         onDeleteRoute={handleDeleteRoute}
       />
 
@@ -821,6 +885,7 @@ export function App() {
         onRouteAdded={handleRouteAdded}
         onWorkoutImported={handleWorkoutImported}
         onDownloadError={handleCatalogDownloadError}
+        onClearDownload={handleClearDownload}
       />
 
       <SettingsDialog

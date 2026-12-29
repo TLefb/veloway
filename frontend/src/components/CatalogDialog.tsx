@@ -39,6 +39,7 @@ interface CatalogDialogProps {
   onRouteAdded: (route: RouteSummary) => void;
   onWorkoutImported?: (workout: WorkoutPreset) => void;
   onDownloadError?: (catalogId: string, message: string) => void;
+  onClearDownload?: (catalogId: string) => void;
 }
 
 type CatalogTab = "catalog" | "add-video" | "workouts";
@@ -48,9 +49,9 @@ const CATALOG_TABS: CatalogTab[] = ["catalog", "add-video", "workouts"];
 type CatalogFilter =
   | "tous"
   | "france"
-  | "streaming"
   | "montagne"
-  | "local";
+  | "vallonne"
+  | "plat";
 
 type MassifFilter =
   | "all"
@@ -65,9 +66,9 @@ type MassifFilter =
 const CATALOG_FILTERS: { id: CatalogFilter; label: string }[] = [
   { id: "tous", label: "Tous" },
   { id: "france", label: "France" },
-  { id: "streaming", label: "Streaming HD" },
   { id: "montagne", label: "Montagne" },
-  { id: "local", label: "Téléchargement local" },
+  { id: "vallonne", label: "Vallonné" },
+  { id: "plat", label: "Plat" },
 ];
 
 const MASSIF_FILTERS: { id: MassifFilter; label: string }[] = [
@@ -126,27 +127,6 @@ function normalizeSearchText(value: string): string {
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
     .trim();
-}
-
-function isYouTubeEntry(entry: CatalogEntry): boolean {
-  const codec = entry.codec.toLowerCase();
-  const size = entry.sizeLabel.toLowerCase();
-  const source = entry.sourceName.toLowerCase();
-  return (
-    codec.includes("youtube") ||
-    size.includes("youtube") ||
-    source.includes("youtube")
-  );
-}
-
-function isStreamingEntry(entry: CatalogEntry): boolean {
-  const codec = entry.codec.toLowerCase();
-  const size = entry.sizeLabel.toLowerCase();
-  return (
-    codec.includes("streaming") ||
-    size.includes("streaming") ||
-    isYouTubeEntry(entry)
-  );
 }
 
 function isFranceEntry(entry: CatalogEntry): boolean {
@@ -214,14 +194,14 @@ function matchesCatalogFilter(
   switch (filter) {
     case "tous":
       return true;
-    case "streaming":
-      return isStreamingEntry(entry);
     case "france":
       return isFranceEntry(entry);
     case "montagne":
       return entry.difficulty === "montagne";
-    case "local":
-      return !isStreamingEntry(entry);
+    case "vallonne":
+      return entry.difficulty === "vallonne";
+    case "plat":
+      return entry.difficulty === "plat";
   }
 }
 
@@ -236,16 +216,15 @@ function matchesCatalogSearch(entry: CatalogEntry, tokens: string[]): boolean {
 }
 
 function formatCatalogSizeLabel(entry: CatalogEntry): string {
-  if (isYouTubeEntry(entry)) {
-    const lower = entry.sizeLabel.toLowerCase();
-    if (
-      lower.includes("2 s") ||
-      lower.includes("0 go") ||
-      lower.includes("instantan")
-    ) {
-      return entry.sizeLabel;
-    }
-    return "~2 s · 0 Go";
+  const lower = entry.sizeLabel.toLowerCase();
+  if (
+    !lower.trim() ||
+    lower.includes("streaming") ||
+    lower.includes("youtube") ||
+    lower.includes("0 go") ||
+    lower.includes("2 s")
+  ) {
+    return "Vidéo locale 1080p";
   }
   return entry.sizeLabel;
 }
@@ -262,6 +241,7 @@ export function CatalogDialog({
   onRouteAdded,
   onWorkoutImported,
   onDownloadError,
+  onClearDownload,
 }: CatalogDialogProps) {
   const { dialogRef, dialogProps } = useModalDialog({ open, onClose });
   const titleId = useId();
@@ -278,6 +258,7 @@ export function CatalogDialog({
   const copyTimersRef = useRef<Record<string, number>>({});
   const lastAnnouncementRef = useRef<string>("");
   const activeSessionDownloadsRef = useRef<Set<string>>(new Set());
+  const cancelledIdsRef = useRef<Set<string>>(new Set());
 
   const [activeTab, setActiveTab] = useState<CatalogTab>("catalog");
   const [catalogFilter, setCatalogFilter] = useState<CatalogFilter>("tous");
@@ -287,6 +268,7 @@ export function CatalogDialog({
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [installingIds, setInstallingIds] = useState<Record<string, boolean>>({});
+  const [cancelledIds, setCancelledIds] = useState<Record<string, boolean>>({});
   const [copyStates, setCopyStates] = useState<Record<string, CopyState>>({});
   const [zwoImporting, setZwoImporting] = useState(false);
   const [zwoDragging, setZwoDragging] = useState(false);
@@ -306,6 +288,8 @@ export function CatalogDialog({
     }
     let cancelled = false;
     activeSessionDownloadsRef.current = new Set();
+    cancelledIdsRef.current = new Set();
+    setCancelledIds({});
     setLoading(true);
     setErrorMsg(null);
     setCatalogFilter("tous");
@@ -362,13 +346,8 @@ export function CatalogDialog({
   );
 
   const showMassifRow = useMemo(
-    () =>
-      (catalogFilter === "france" ||
-        catalogFilter === "tous" ||
-        catalogFilter === "streaming" ||
-        catalogFilter === "montagne") &&
-      filterMatchedEntries.some(isFranceEntry),
-    [catalogFilter, filterMatchedEntries]
+    () => filterMatchedEntries.some(isFranceEntry),
+    [filterMatchedEntries]
   );
 
   const massifOptions = useMemo(() => {
@@ -477,12 +456,35 @@ export function CatalogDialog({
     }
   };
 
+  const handleCancelInstall = (entry: CatalogEntry) => {
+    cancelledIdsRef.current.add(entry.id);
+    activeSessionDownloadsRef.current.delete(entry.id);
+    setCancelledIds((prev) => ({ ...prev, [entry.id]: true }));
+    setInstallingIds((prev) => ({ ...prev, [entry.id]: false }));
+    onClearDownload?.(entry.id);
+    void velowayApi.cancelRouteVideo(entry.id).catch(() => undefined);
+  };
+
   const handleInstall = async (entry: CatalogEntry) => {
+    cancelledIdsRef.current.delete(entry.id);
+    setCancelledIds((prev) => {
+      if (!(entry.id in prev)) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[entry.id];
+      return next;
+    });
     activeSessionDownloadsRef.current.add(entry.id);
     setInstallingIds((prev) => ({ ...prev, [entry.id]: true }));
     setErrorMsg(null);
     try {
       const created = await velowayApi.installCatalogRoute(entry.id);
+      if (cancelledIdsRef.current.has(entry.id)) {
+        cancelledIdsRef.current.delete(entry.id);
+        onClearDownload?.(entry.id);
+        return;
+      }
       setEntries((prev) =>
         prev.map((item) =>
           item.id === entry.id ? { ...item, installed: true } : item
@@ -491,6 +493,11 @@ export function CatalogDialog({
       onRouteAdded(created);
     } catch (err: unknown) {
       activeSessionDownloadsRef.current.delete(entry.id);
+      if (cancelledIdsRef.current.has(entry.id)) {
+        cancelledIdsRef.current.delete(entry.id);
+        onClearDownload?.(entry.id);
+        return;
+      }
       const message = extractErrorMessage(
         err,
         "Échec du téléchargement du parcours."
@@ -541,19 +548,13 @@ export function CatalogDialog({
 
   const getCodecBadge = (entry: CatalogEntry) => {
     const normalized = entry.codec.toLowerCase();
-    if (normalized.includes("youtube") || isYouTubeEntry(entry)) {
-      return { label: "Vidéo HD · YouTube", tone: "codec-badge--youtube" };
-    }
-    if (normalized.includes("streaming")) {
-      return { label: "H.264 Direct", tone: "codec-badge--optimal" };
-    }
     if (normalized.includes("av1")) {
-      return { label: "AV1 · Archive", tone: "codec-badge--warn" };
+      return { label: "AV1 · Local", tone: "codec-badge--warn" };
     }
-    if (normalized.includes("264") || normalized.includes("avc")) {
-      return { label: "H.264 · Archive", tone: "codec-badge--neutral" };
+    if (normalized.includes("265") || normalized.includes("hevc")) {
+      return { label: "H.265 · Local", tone: "codec-badge--neutral" };
     }
-    return { label: entry.codec || "Vidéo HD", tone: "codec-badge--neutral" };
+    return { label: "1080p · Local", tone: "codec-badge--optimal" };
   };
 
   return (
@@ -570,7 +571,7 @@ export function CatalogDialog({
               Ajouter des parcours
             </h1>
             <p className="modal-subtitle">
-              Parcours vidéo HD gratuits en streaming direct, YouTube HD ou archive locale.
+              Parcours vidéo HD gratuits, téléchargés automatiquement en local (1080p · 60 fps).
             </p>
           </div>
           <button
@@ -763,9 +764,11 @@ export function CatalogDialog({
                   ) : (
                     <ul className="catalog-list">
                       {filteredEntries.map((entry) => {
-                        const progress = downloads[entry.id];
+                        const progress = cancelledIds[entry.id]
+                          ? undefined
+                          : downloads[entry.id];
                         const isBusy =
-                          installingIds[entry.id] ||
+                          Boolean(installingIds[entry.id]) ||
                           progress?.status === "downloading" ||
                           progress?.status === "extracting";
                         const isInstalled =
@@ -809,16 +812,32 @@ export function CatalogDialog({
                                 </span>
                               </div>
 
-                              {progress && progress.status !== "ready" && (
+                              {((progress && progress.status !== "ready") ||
+                                isBusy) && (
                                 <div className="catalog-progress">
-                                  <progress
-                                    value={progress.progressPct}
-                                    max={100}
-                                    aria-label={`Progression pour ${entry.name}`}
-                                  />
+                                  <div className="catalog-progress-row">
+                                    <progress
+                                      value={progress?.progressPct ?? 0}
+                                      max={100}
+                                      aria-label={`Progression pour ${entry.name}`}
+                                    />
+                                    {isBusy && (
+                                      <button
+                                        type="button"
+                                        className="btn btn--ghost btn--compact"
+                                        onClick={() =>
+                                          handleCancelInstall(entry)
+                                        }
+                                      >
+                                        Annuler
+                                      </button>
+                                    )}
+                                  </div>
                                   <span className="catalog-progress-text tabular">
-                                    {progress.message ||
-                                      `${Math.round(progress.progressPct)} %`}
+                                    {progress?.message ||
+                                      (progress && progress.progressPct > 0
+                                        ? `${Math.round(progress.progressPct)} %`
+                                        : "Téléchargement de la vidéo locale…")}
                                   </span>
                                 </div>
                               )}

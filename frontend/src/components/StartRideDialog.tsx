@@ -22,7 +22,6 @@ import { ElevationProfile } from "./ElevationProfile";
 import {
   CheckIcon,
   CloseIcon,
-  DownloadIcon,
   PlayIcon,
   RoadIcon,
   TrophyIcon,
@@ -35,18 +34,19 @@ interface StartRideDialogProps {
   workouts: WorkoutPreset[];
   ftpWatts: number;
   starting: boolean;
+  preparingVideo?: boolean;
   startError: string | null;
   installingUpdate?: boolean;
   ffmpegAvailable: boolean;
   cachingProgress: DownloadProgress | null;
   onClose: () => void;
+  onCancelStart?: (route: RouteSummary) => void;
   onStart: (
     route: RouteSummary,
     ghost: GhostConfig,
     slopeIntensityPct: number,
     options: { startDistanceM: number; workoutId: string | null }
   ) => void;
-  onCacheRouteVideo?: (route: RouteSummary) => Promise<void>;
   onDeleteRoute?: (route: RouteSummary) => Promise<void>;
 }
 
@@ -93,19 +93,24 @@ export function StartRideDialog({
   workouts,
   ftpWatts,
   starting,
+  preparingVideo = false,
   startError,
   installingUpdate = false,
   cachingProgress,
   onClose,
+  onCancelStart,
   onStart,
-  onCacheRouteVideo,
   onDeleteRoute,
 }: StartRideDialogProps) {
   const open = route !== null;
+  const isPreparingVideo =
+    preparingVideo ||
+    cachingProgress?.status === "downloading" ||
+    cachingProgress?.status === "extracting";
   const { dialogRef, dialogProps } = useModalDialog({
     open,
     onClose,
-    preventClose: starting,
+    preventClose: starting && !isPreparingVideo,
   });
   const titleId = useId();
   const wattsId = useId();
@@ -124,8 +129,6 @@ export function StartRideDialog({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
-  const [cachingLocal, setCachingLocal] = useState(false);
-  const [cacheError, setCacheError] = useState<string | null>(null);
 
   const routeId = route?.id ?? null;
   const initInputsRef = useRef({ route, defaultSlopeIntensityPct, workouts });
@@ -161,8 +164,6 @@ export function StartRideDialog({
     setConfirmDelete(false);
     setDeleting(false);
     setDeleteError(null);
-    setCachingLocal(false);
-    setCacheError(null);
   }, [routeId]);
 
   const safeFtp = ftpWatts > 0 ? ftpWatts : 200;
@@ -196,31 +197,10 @@ export function StartRideDialog({
     });
   };
 
-  const isCacheableVideoRoute = Boolean(route && route.visualMode === "video");
-  const isCachingBusy =
-    cachingLocal ||
-    cachingProgress?.status === "downloading" ||
-    cachingProgress?.status === "extracting";
-
-  const handleCacheVideo = async () => {
-    if (!route || !onCacheRouteVideo || isCachingBusy) {
-      return;
-    }
-    setCachingLocal(true);
-    setCacheError(null);
-    try {
-      await onCacheRouteVideo(route);
-    } catch (err: unknown) {
-      setCacheError(
-        extractErrorMessage(err, "Impossible d'enregistrer la vidéo en local.")
-      );
-    } finally {
-      setCachingLocal(false);
-    }
-  };
+  const isVideoRoute = Boolean(route && route.visualMode === "video");
 
   const handleConfirmDelete = async () => {
-    if (!route || !onDeleteRoute || deleting || isCachingBusy) {
+    if (!route || !onDeleteRoute || deleting || isPreparingVideo) {
       return;
     }
     setDeleting(true);
@@ -260,7 +240,7 @@ export function StartRideDialog({
               type="button"
               className="icon-btn"
               onClick={onClose}
-              disabled={starting || deleting}
+              disabled={(starting && !isPreparingVideo) || deleting}
               aria-label="Fermer la fenêtre"
             >
               <CloseIcon size={20} />
@@ -369,67 +349,33 @@ export function StartRideDialog({
               )}
             </div>
 
-            {isCacheableVideoRoute && (
+            {isVideoRoute && (
               <div className="start-video-cache-box">
                 <div className="start-video-cache-row">
                   {route.videoOptimized60fps ? (
                     <span className="video-cache-tag video-cache-tag--optimal">
                       <CheckIcon size={14} />
-                      <span>Vidéo locale 1080p · 60 fps ✓</span>
+                      <span>Vidéo locale prête · 1080p 60 fps</span>
                     </span>
                   ) : route.videoCachedLocal ? (
-                    <>
-                      <span className="video-cache-tag">
-                        <CheckIcon size={14} />
-                        <span>Vidéo en local ✓</span>
-                      </span>
-                      {onCacheRouteVideo && (
-                        <button
-                          type="button"
-                          className="btn btn--secondary btn--compact"
-                          disabled={isCachingBusy || starting || deleting}
-                          onClick={() => void handleCacheVideo()}
-                        >
-                          <DownloadIcon size={14} />
-                          <span>
-                            {isCachingBusy
-                              ? "Téléchargement / optimisation…"
-                              : "Optimiser en 1080p · 60 fps"}
-                          </span>
-                        </button>
-                      )}
-                    </>
+                    <span className="video-cache-tag">
+                      <CheckIcon size={14} />
+                      <span>Vidéo locale prête</span>
+                    </span>
                   ) : (
-                    onCacheRouteVideo && (
-                      <>
-                        <span className="start-video-cache-hint">
-                          Téléchargez en local (1080p · 60 fps) pour une vitesse
-                          continue fluide et hors-ligne
-                        </span>
-                        <button
-                          type="button"
-                          className="btn btn--secondary btn--compact"
-                          disabled={isCachingBusy || starting || deleting}
-                          onClick={() => void handleCacheVideo()}
-                        >
-                          <DownloadIcon size={14} />
-                          <span>
-                            {isCachingBusy
-                              ? "Téléchargement / optimisation…"
-                              : "Télécharger en local"}
-                          </span>
-                        </button>
-                      </>
-                    )
+                    <span className="start-video-cache-status">
+                      Vidéo 1080p · 60 fps préparée automatiquement en local au
+                      premier départ
+                    </span>
                   )}
                 </div>
 
-                {isCachingBusy && (
+                {isPreparingVideo && (
                   <div className="start-video-cache-progress">
                     <progress
                       value={cachingProgress?.progressPct ?? 0}
                       max={100}
-                      aria-label={`Optimisation locale pour ${route.name}`}
+                      aria-label={`Préparation locale pour ${route.name}`}
                     />
                     <span className="catalog-progress-text tabular">
                       {cachingProgress?.message ||
@@ -441,11 +387,13 @@ export function StartRideDialog({
                   </div>
                 )}
 
-                {(cacheError || cachingProgress?.status === "error") && (
-                  <div role="alert" className="inline-alert">
-                    {cacheError || cachingProgress?.message}
-                  </div>
-                )}
+                {!isPreparingVideo &&
+                  !startError &&
+                  cachingProgress?.status === "error" && (
+                    <div role="alert" className="inline-alert">
+                      {cachingProgress.message}
+                    </div>
+                  )}
               </div>
             )}
 
@@ -688,7 +636,7 @@ export function StartRideDialog({
                     <button
                       type="button"
                       className="btn btn--danger btn--compact"
-                      disabled={deleting || isCachingBusy}
+                      disabled={deleting || isPreparingVideo}
                       onClick={() => void handleConfirmDelete()}
                     >
                       {deleting ? "Suppression…" : "Confirmer la suppression"}
@@ -709,7 +657,7 @@ export function StartRideDialog({
                   <button
                     type="button"
                     className="btn-text-danger"
-                    disabled={starting || isCachingBusy}
+                    disabled={starting || isPreparingVideo}
                     onClick={() => {
                       setDeleteError(null);
                       setConfirmDelete(true);
@@ -724,8 +672,14 @@ export function StartRideDialog({
               <button
                 type="button"
                 className="btn btn--secondary"
-                onClick={onClose}
-                disabled={deleting || starting}
+                onClick={() => {
+                  if (route && isPreparingVideo && onCancelStart) {
+                    onCancelStart(route);
+                    return;
+                  }
+                  onClose();
+                }}
+                disabled={deleting || (starting && !isPreparingVideo)}
               >
                 Annuler
               </button>
@@ -733,17 +687,21 @@ export function StartRideDialog({
                 type="button"
                 className="btn btn--primary btn--large"
                 onClick={handleConfirm}
-                disabled={starting || deleting || isCachingBusy || installingUpdate}
+                disabled={
+                  starting || deleting || isPreparingVideo || installingUpdate
+                }
                 data-autofocus="true"
                 autoFocus
               >
                 <PlayIcon size={18} />
                 <span>
-                  {starting
-                    ? "Préparation…"
-                    : hasResume && startDistanceM === resumeTargetM
-                      ? "Reprendre la sortie"
-                      : "Démarrer la sortie"}
+                  {isPreparingVideo
+                    ? "Préparation locale…"
+                    : starting
+                      ? "Préparation…"
+                      : hasResume && startDistanceM === resumeTargetM
+                        ? "Reprendre la sortie"
+                        : "Démarrer la sortie"}
                 </span>
               </button>
             </div>
