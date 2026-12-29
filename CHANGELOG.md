@@ -3,6 +3,14 @@
 Toutes les évolutions notables de **Veloway** sont documentées dans ce fichier.
 Ce projet suit la gestion de version sémantique ([SemVer](https://semver.org/lang/fr/)).
 
+## [1.3.0] - 2026-12-29
+
+### Préparation automatique de toutes les vidéos présentes au lancement
+- **Pré-préparation automatique au démarrage (`VideoPreloader`)** : dès le lancement de Veloway (après l'initialisation des parcours), toutes les vidéos présentes dans la bibliothèque qui ne sont pas encore finalisées en local (`video_60fps.mp4`) sont automatiquement téléchargées et préparées en arrière-plan, séquentiellement (1 parcours à la fois : favoris → France → parcours les plus courts en premier).
+- **Priorité absolue aux sorties et à l'utilisateur** : la préparation se met automatiquement en pause dès qu'une sortie démarre (puis reprend à la fin), cède immédiatement la bande passante si vous lancez un autre parcours ou installez depuis le catalogue, et se rattache sans redémarrer si vous lancez le parcours déjà en cours de préparation.
+- **Robuste sur le terrain** : backoff exponentiel (`1 min → 5 min → 30 min`) sur coupure réseau transitoire, pause automatique si le disque est plein (reprise dès suppression d'un parcours), plafonnement de la mise à jour auto `yt-dlp` à 1× par session, filtrage des fichiers `.tmp`/`.mp4` dans le watcher pour zéro rafraîchissement parasite, et arrêt propre à la fermeture.
+- **Suivi discret sur l'accueil** : bandeau compact `Préparation locale : X / N parcours prêts` et pastille en direct sur la carte en cours, qui disparaissent dès que toute la bibliothèque est prête hors-ligne.
+
 ## [1.2.1] - 2026-12-29
 
 ### Préparation vidéo locale ultra-rapide (remux instantané & encodage GPU)
