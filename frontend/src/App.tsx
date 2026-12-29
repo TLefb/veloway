@@ -171,8 +171,12 @@ export function App() {
   selectedRouteRef.current = selectedRoute;
   const autoFinishTriggeredRef = useRef<boolean>(false);
   const finishingRideRef = useRef<boolean>(false);
-  const cancelledStartRef = useRef<string | null>(null);
   const startAttemptRef = useRef<number>(0);
+  const activeStartAttemptRef = useRef<{ id: number; routeId: string } | null>(
+    null
+  );
+  const cancelledAttemptsRef = useRef<Set<number>>(new Set());
+  const cancelledRoutesAtRef = useRef<Map<string, number>>(new Map());
 
   const refreshRoutesAndHistory = useCallback(async () => {
     const [nextRoutes, nextHistory] = await Promise.all([
@@ -331,12 +335,23 @@ export function App() {
             break;
           }
           case "downloadProgress": {
-            if (cancelledStartRef.current === event.data.catalogId) {
+            const catalogId = event.data.catalogId;
+            const hasActiveStart =
+              activeStartAttemptRef.current?.routeId === catalogId;
+            const cancelledAt = cancelledRoutesAtRef.current.get(catalogId);
+            if (cancelledAt !== undefined) {
+              if (Date.now() - cancelledAt >= 10_000) {
+                cancelledRoutesAtRef.current.delete(catalogId);
+              } else if (!hasActiveStart && event.data.status !== "ready") {
+                break;
+              }
+            }
+            if (hasActiveStart && event.data.status === "error") {
               break;
             }
             setDownloads((prev) => ({
               ...prev,
-              [event.data.catalogId]: event.data,
+              [catalogId]: event.data,
             }));
             if (event.data.status === "ready") {
               void velowayApi
@@ -446,7 +461,12 @@ export function App() {
   };
 
   const handleCancelStart = (route: RouteSummary) => {
-    cancelledStartRef.current = route.id;
+    const activeAttempt = activeStartAttemptRef.current;
+    if (activeAttempt && activeAttempt.routeId === route.id) {
+      cancelledAttemptsRef.current.add(activeAttempt.id);
+      activeStartAttemptRef.current = null;
+    }
+    cancelledRoutesAtRef.current.set(route.id, Date.now());
     void velowayApi.cancelRouteVideo(route.id).catch(() => undefined);
     setDownloads((prev) => {
       if (!(route.id in prev)) {
@@ -475,7 +495,11 @@ export function App() {
     }
     const attemptId = startAttemptRef.current + 1;
     startAttemptRef.current = attemptId;
-    cancelledStartRef.current = null;
+    activeStartAttemptRef.current = { id: attemptId, routeId: route.id };
+    cancelledRoutesAtRef.current.delete(route.id);
+    const isCurrentAttempt = () =>
+      startAttemptRef.current === attemptId &&
+      !cancelledAttemptsRef.current.has(attemptId);
     setStartingRide(true);
     setStartRideError(null);
     setErrorBanner(null);
@@ -494,6 +518,9 @@ export function App() {
         }));
         try {
           const updated = await velowayApi.cacheRouteVideo(route.id);
+          if (!isCurrentAttempt()) {
+            return;
+          }
           setRoutes((prev) =>
             prev.map((item) => (item.id === updated.id ? updated : item))
           );
@@ -508,10 +535,10 @@ export function App() {
             delete next[route.id];
             return next;
           });
-          if (cancelledStartRef.current === route.id) {
+        } catch (err: unknown) {
+          if (!isCurrentAttempt()) {
             return;
           }
-        } catch (err: unknown) {
           setDownloads((prev) => {
             if (!(route.id in prev)) {
               return prev;
@@ -520,30 +547,38 @@ export function App() {
             delete next[route.id];
             return next;
           });
-          if (cancelledStartRef.current === route.id) {
-            return;
+          if (!route.videoCachedLocal) {
+            throw err;
           }
-          throw err;
         } finally {
-          if (startAttemptRef.current === attemptId) {
+          if (isCurrentAttempt()) {
             setPreparingVideoRouteId(null);
           }
         }
       }
 
-      if (cancelledStartRef.current === route.id) {
+      if (!isCurrentAttempt()) {
         return;
       }
 
       const detail = await velowayApi.getRoute(route.id);
+      if (!isCurrentAttempt()) {
+        return;
+      }
       if (!options.workoutId) {
         await velowayApi.setSlopeIntensity(slopeIntensityPct);
+        if (!isCurrentAttempt()) {
+          return;
+        }
       }
       const initialTelemetry = await velowayApi.startRide(
         route.id,
         ghost,
         options
       );
+      if (!isCurrentAttempt()) {
+        return;
+      }
       if (!options.workoutId) {
         setProfile((prev) => ({ ...prev, slopeIntensityPct }));
       }
@@ -554,7 +589,7 @@ export function App() {
       setStartRideError(null);
       setScreen("ride");
     } catch (err: unknown) {
-      if (cancelledStartRef.current === route.id) {
+      if (!isCurrentAttempt()) {
         return;
       }
       const message = extractErrorMessage(
@@ -566,7 +601,12 @@ export function App() {
         setErrorBanner(message);
       }
     } finally {
-      if (startAttemptRef.current === attemptId) {
+      const wasCurrent = isCurrentAttempt();
+      cancelledAttemptsRef.current.delete(attemptId);
+      if (activeStartAttemptRef.current?.id === attemptId) {
+        activeStartAttemptRef.current = null;
+      }
+      if (wasCurrent) {
         setStartingRide(false);
       }
     }
@@ -685,6 +725,7 @@ export function App() {
 
   const handleDeleteRoute = async (route: RouteSummary) => {
     await velowayApi.deleteRoute(route.id);
+    cancelledRoutesAtRef.current.delete(route.id);
     setDownloads((prev) => {
       if (!(route.id in prev)) {
         return prev;
@@ -860,11 +901,6 @@ export function App() {
           selectedRoute ? (downloads[selectedRoute.id] ?? null) : null
         }
         onClose={() => {
-          if (selectedRoute && preparingVideoRouteId === selectedRoute.id) {
-            handleCancelStart(selectedRoute);
-            setSelectedRoute(null);
-            return;
-          }
           if (startingRide) {
             return;
           }

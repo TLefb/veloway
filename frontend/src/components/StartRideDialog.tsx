@@ -110,7 +110,7 @@ export function StartRideDialog({
   const { dialogRef, dialogProps } = useModalDialog({
     open,
     onClose,
-    preventClose: starting && !isPreparingVideo,
+    preventClose: starting,
   });
   const titleId = useId();
   const wattsId = useId();
@@ -240,7 +240,7 @@ export function StartRideDialog({
               type="button"
               className="icon-btn"
               onClick={onClose}
-              disabled={(starting && !isPreparingVideo) || deleting}
+              disabled={starting || deleting}
               aria-label="Fermer la fenêtre"
             >
               <CloseIcon size={20} />
@@ -681,7 +681,7 @@ export function StartRideDialog({
                 }}
                 disabled={deleting || (starting && !isPreparingVideo)}
               >
-                Annuler
+                {isPreparingVideo ? "Annuler le téléchargement" : "Annuler"}
               </button>
               <button
                 type="button"

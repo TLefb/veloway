@@ -104,35 +104,82 @@ let homyServer;
 let mockVideoServer;
 try {
   let mockVideoDownloads = 0;
+  let mockSlowVideoDownloads = 0;
   mockVideoServer = http.createServer((req, res) => {
-    if (req.url === "/test-ride.mp4" && (req.method === "GET" || req.method === "HEAD")) {
+    if (
+      (req.url === "/test-ride.mp4" || req.url === "/slow-ride.mp4") &&
+      (req.method === "GET" || req.method === "HEAD")
+    ) {
+      const isSlow = req.url === "/slow-ride.mp4";
       const totalSize = mockVideoBuffer.length;
       const rangeHeader = req.headers.range;
       if (req.method === "GET") {
-        mockVideoDownloads += 1;
+        if (isSlow) {
+          mockSlowVideoDownloads += 1;
+        } else {
+          mockVideoDownloads += 1;
+        }
       }
+      let slice = mockVideoBuffer;
+      let statusCode = 200;
+      const headers = {
+        "Content-Type": "video/mp4",
+        "Accept-Ranges": "bytes",
+      };
       if (rangeHeader && rangeHeader.startsWith("bytes=")) {
         const parts = rangeHeader.replace("bytes=", "").split("-");
         const start = Number.parseInt(parts[0], 10);
         const end = parts[1] ? Number.parseInt(parts[1], 10) : totalSize - 1;
         const clampedStart = Number.isFinite(start) ? Math.max(0, start) : 0;
         const clampedEnd = Number.isFinite(end) ? Math.min(totalSize - 1, end) : totalSize - 1;
-        const slice = mockVideoBuffer.subarray(clampedStart, clampedEnd + 1);
-        res.writeHead(206, {
-          "Content-Type": "video/mp4",
-          "Accept-Ranges": "bytes",
-          "Content-Range": `bytes ${clampedStart}-${clampedEnd}/${totalSize}`,
-          "Content-Length": String(slice.length),
-        });
-        res.end(req.method === "HEAD" ? undefined : slice);
+        slice = mockVideoBuffer.subarray(clampedStart, clampedEnd + 1);
+        statusCode = 206;
+        headers["Content-Range"] = `bytes ${clampedStart}-${clampedEnd}/${totalSize}`;
+      }
+      headers["Content-Length"] = String(slice.length);
+      res.writeHead(statusCode, headers);
+      if (req.method === "HEAD") {
+        res.end();
         return;
       }
-      res.writeHead(200, {
-        "Content-Type": "video/mp4",
-        "Accept-Ranges": "bytes",
-        "Content-Length": String(totalSize),
-      });
-      res.end(req.method === "HEAD" ? undefined : mockVideoBuffer);
+      if (!isSlow) {
+        res.end(slice);
+        return;
+      }
+      const chunkSize = Math.max(8192, Math.min(65536, Math.floor(slice.length / 40)));
+      let offset = 0;
+      let timer = null;
+      const cleanup = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      };
+      const sendNextChunk = () => {
+        if (res.destroyed || res.writableEnded) {
+          cleanup();
+          return;
+        }
+        if (offset >= slice.length) {
+          cleanup();
+          res.end();
+          return;
+        }
+        const nextEnd = Math.min(slice.length, offset + chunkSize);
+        const chunk = slice.subarray(offset, nextEnd);
+        offset = nextEnd;
+        res.write(chunk);
+        if (offset >= slice.length) {
+          cleanup();
+          res.end();
+          return;
+        }
+        timer = setTimeout(sendNextChunk, 150);
+      };
+      req.on("close", cleanup);
+      res.on("close", cleanup);
+      res.on("error", cleanup);
+      sendNextChunk();
       return;
     }
     res.writeHead(404, { "Content-Type": "text/plain" });
@@ -141,6 +188,7 @@ try {
   await new Promise((resolve) => mockVideoServer.listen(0, "127.0.0.1", resolve));
   const mockVideoAddress = mockVideoServer.address();
   const mockVideoUrl = `http://127.0.0.1:${mockVideoAddress.port}/test-ride.mp4`;
+  const mockSlowVideoUrl = `http://127.0.0.1:${mockVideoAddress.port}/slow-ride.mp4`;
   console.log(`MOCK_VIDEO_SERVER_OK: ${mockVideoUrl} (${mockVideoBuffer.length}B)`);
 
   const homyReceived = [];
@@ -265,7 +313,7 @@ try {
   const landesDir = path.join(routesDir, landesRoute.id);
   const landesManifestPath = path.join(landesDir, "route.json");
   const landesManifest = JSON.parse(fs.readFileSync(landesManifestPath, "utf8"));
-  landesManifest.videoUrl = mockVideoUrl;
+  landesManifest.videoUrl = mockSlowVideoUrl;
   landesManifest.videoFile = null;
   fs.writeFileSync(landesManifestPath, JSON.stringify(landesManifest, null, 2));
   fs.rmSync(path.join(landesDir, "zip_stream.json"), { force: true });
@@ -307,13 +355,27 @@ try {
   const consoleErrors = [];
   const pageErrors = [];
   const failedUrls = [];
+  let expectedCancelledCacheUrl = null;
+  let allowedCancelledConsoleErrors = 0;
   page.on("response", (res) => {
     if (res.status() >= 400) {
+      if (expectedCancelledCacheUrl && res.url().includes(expectedCancelledCacheUrl)) {
+        return;
+      }
       failedUrls.push(`${res.status()} ${res.url()}`);
     }
   });
   page.on("console", (msg) => {
     if (msg.type() === "error") {
+      if (
+        expectedCancelledCacheUrl &&
+        allowedCancelledConsoleErrors > 0 &&
+        (msg.location()?.url?.includes(expectedCancelledCacheUrl) ||
+          msg.text().includes("Failed to load resource"))
+      ) {
+        allowedCancelledConsoleErrors -= 1;
+        return;
+      }
       consoleErrors.push(msg.text());
     }
   });
@@ -578,11 +640,59 @@ try {
   await page.screenshot({ path: path.join(screenshotDir, "04-start-ride-dialog.png") });
   await page.locator("dialog[open]").getByRole("button", { name: /Lièvre/i }).click();
 
-  const mockDownloadsBeforeAuto = mockVideoDownloads;
+  expectedCancelledCacheUrl = `/api/routes/${landesRoute.id}/cache-video`;
+  allowedCancelledConsoleErrors = 1;
   await page
     .locator("dialog[open]")
     .getByRole("button", { name: /Démarrer la sortie/i })
     .click();
+
+  const startDialogProgress = page.locator("dialog[open] progress");
+  const cancelDownloadBtn = page
+    .locator("dialog[open]")
+    .getByRole("button", { name: /Annuler le téléchargement/i });
+  await startDialogProgress.waitFor({ state: "visible", timeout: 10000 });
+  await cancelDownloadBtn.waitFor({ state: "visible", timeout: 10000 });
+
+  const slowRequestDeadline = Date.now() + 5000;
+  while (mockSlowVideoDownloads === 0 && Date.now() < slowRequestDeadline) {
+    await page.waitForTimeout(50);
+  }
+  assert(
+    mockSlowVideoDownloads > 0,
+    "Throttled /slow-ride.mp4 endpoint must have received the download request before cancel"
+  );
+
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(150);
+  assert(
+    await page.locator("dialog[open]").isVisible(),
+    "Escape must not dismiss StartRideDialog during active video download"
+  );
+
+  await cancelDownloadBtn.click();
+  const retryStartBtn = page
+    .locator("dialog[open]")
+    .getByRole("button", { name: /Démarrer la sortie/i });
+  await retryStartBtn.waitFor({ state: "visible", timeout: 10000 });
+  await startDialogProgress.waitFor({ state: "hidden", timeout: 10000 });
+  await page.waitForTimeout(300);
+  assert.equal(
+    await page.locator("dialog[open] [role='alert']").count(),
+    0,
+    "Cancelling video preparation must leave StartRideDialog clean with no error alert"
+  );
+  assert(
+    await retryStartBtn.isEnabled(),
+    "Start ride button must be re-enabled immediately after cancelling download"
+  );
+
+  landesManifest.videoUrl = mockVideoUrl;
+  landesManifest.videoFile = null;
+  fs.writeFileSync(landesManifestPath, JSON.stringify(landesManifest, null, 2));
+
+  const mockDownloadsBeforeAuto = mockVideoDownloads;
+  await retryStartBtn.click();
 
   await page.waitForFunction(
     () => {
@@ -592,10 +702,15 @@ try {
     null,
     { timeout: 120000 }
   );
+  expectedCancelledCacheUrl = null;
+  allowedCancelledConsoleErrors = 0;
 
   assert(
     mockVideoDownloads > mockDownloadsBeforeAuto,
-    "Auto-download must have fetched MP4 from local mock HTTP server"
+    "Auto-download retry must have fetched MP4 from local mock HTTP server"
+  );
+  console.log(
+    `CANCEL_AND_RETRY_OK [Landes de Gascogne]: slowDownloads=${mockSlowVideoDownloads}, retryDownloads=${mockVideoDownloads - mockDownloadsBeforeAuto}`
   );
   const landesVideoMeta = await page.evaluate(() => {
     const v = document.querySelector("video");
@@ -1114,6 +1229,7 @@ try {
     await new Promise((resolve) => homyServer.close(resolve));
   }
   if (mockVideoServer) {
+    mockVideoServer.closeAllConnections?.();
     await new Promise((resolve) => mockVideoServer.close(resolve));
   }
   serverProc.kill("SIGTERM");

@@ -259,6 +259,7 @@ export function CatalogDialog({
   const lastAnnouncementRef = useRef<string>("");
   const activeSessionDownloadsRef = useRef<Set<string>>(new Set());
   const cancelledIdsRef = useRef<Set<string>>(new Set());
+  const installAttemptRef = useRef<Record<string, number>>({});
 
   const [activeTab, setActiveTab] = useState<CatalogTab>("catalog");
   const [catalogFilter, setCatalogFilter] = useState<CatalogFilter>("tous");
@@ -288,8 +289,15 @@ export function CatalogDialog({
     }
     let cancelled = false;
     activeSessionDownloadsRef.current = new Set();
-    cancelledIdsRef.current = new Set();
-    setCancelledIds({});
+    setCancelledIds((prev) => {
+      const next: Record<string, boolean> = {};
+      for (const id of cancelledIdsRef.current) {
+        if (prev[id]) {
+          next[id] = true;
+        }
+      }
+      return next;
+    });
     setLoading(true);
     setErrorMsg(null);
     setCatalogFilter("tous");
@@ -466,6 +474,8 @@ export function CatalogDialog({
   };
 
   const handleInstall = async (entry: CatalogEntry) => {
+    const attemptId = (installAttemptRef.current[entry.id] ?? 0) + 1;
+    installAttemptRef.current[entry.id] = attemptId;
     cancelledIdsRef.current.delete(entry.id);
     setCancelledIds((prev) => {
       if (!(entry.id in prev)) {
@@ -478,11 +488,17 @@ export function CatalogDialog({
     activeSessionDownloadsRef.current.add(entry.id);
     setInstallingIds((prev) => ({ ...prev, [entry.id]: true }));
     setErrorMsg(null);
+    let settledCancelled = false;
     try {
       const created = await velowayApi.installCatalogRoute(entry.id);
-      if (cancelledIdsRef.current.has(entry.id)) {
-        cancelledIdsRef.current.delete(entry.id);
-        onClearDownload?.(entry.id);
+      if (
+        installAttemptRef.current[entry.id] !== attemptId ||
+        cancelledIdsRef.current.has(entry.id)
+      ) {
+        settledCancelled = true;
+        if (installAttemptRef.current[entry.id] === attemptId) {
+          onClearDownload?.(entry.id);
+        }
         return;
       }
       setEntries((prev) =>
@@ -492,12 +508,18 @@ export function CatalogDialog({
       );
       onRouteAdded(created);
     } catch (err: unknown) {
-      activeSessionDownloadsRef.current.delete(entry.id);
-      if (cancelledIdsRef.current.has(entry.id)) {
-        cancelledIdsRef.current.delete(entry.id);
-        onClearDownload?.(entry.id);
+      if (
+        installAttemptRef.current[entry.id] !== attemptId ||
+        cancelledIdsRef.current.has(entry.id)
+      ) {
+        settledCancelled = true;
+        if (installAttemptRef.current[entry.id] === attemptId) {
+          activeSessionDownloadsRef.current.delete(entry.id);
+          onClearDownload?.(entry.id);
+        }
         return;
       }
+      activeSessionDownloadsRef.current.delete(entry.id);
       const message = extractErrorMessage(
         err,
         "Échec du téléchargement du parcours."
@@ -505,7 +527,12 @@ export function CatalogDialog({
       setErrorMsg(message);
       onDownloadError?.(entry.id, message);
     } finally {
-      setInstallingIds((prev) => ({ ...prev, [entry.id]: false }));
+      if (installAttemptRef.current[entry.id] === attemptId) {
+        if (settledCancelled) {
+          cancelledIdsRef.current.delete(entry.id);
+        }
+        setInstallingIds((prev) => ({ ...prev, [entry.id]: false }));
+      }
     }
   };
 

@@ -338,8 +338,21 @@ function Html5VideoStage({
   );
 }
 
+function isLocalVideoUrl(url: string): boolean {
+  return (
+    url.startsWith("/media/") ||
+    url.startsWith("http://127.0.0.1:") ||
+    url.startsWith("http://localhost:") ||
+    url.startsWith("asset://") ||
+    url.startsWith("https://asset.localhost/") ||
+    url.startsWith("http://asset.localhost/")
+  );
+}
+
 export const VideoStage = memo(function VideoStage(props: VideoStageProps) {
-  const resolvedSrc = resolveMediaUrl(props.videoUrl);
+  const candidateSrc = resolveMediaUrl(props.videoUrl);
+  const resolvedSrc =
+    candidateSrc && isLocalVideoUrl(candidateSrc) ? candidateSrc : null;
 
   if (!resolvedSrc) {
     return (
