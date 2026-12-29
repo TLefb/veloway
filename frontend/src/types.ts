@@ -254,7 +254,7 @@ export interface CatalogEntry {
 
 export interface DownloadProgress {
   catalogId: string;
-  status: "downloading" | "extracting" | "ready" | "error";
+  status: "downloading" | "extracting" | "ready" | "error" | "cancelled";
   progressPct: number;
   message: string;
 }

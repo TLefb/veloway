@@ -18,6 +18,7 @@ import {
 } from "../components/Icons";
 import { SensorStatusBar } from "../components/SensorStatusBar";
 import type {
+  DownloadProgress,
   RideRecord,
   RouteSummary,
   SensorState,
@@ -42,6 +43,7 @@ interface HomeScreenProps {
   routes: RouteSummary[];
   history: RideRecord[];
   sensors: SensorState;
+  downloads: Record<string, DownloadProgress>;
   riderName: string;
   weeklyGoalKm: number;
   loading: boolean;
@@ -165,6 +167,7 @@ export function HomeScreen({
   routes,
   history,
   sensors,
+  downloads,
   riderName,
   weeklyGoalKm,
   loading,
@@ -220,6 +223,34 @@ export function HomeScreen({
 
   const featuredRoute = heroSelection?.route ?? null;
   const heroIsResume = heroSelection?.kind === "resume";
+
+  const preloadSummary = useMemo(() => {
+    const videoRoutes = routes.filter((r) => r.visualMode === "video");
+    const readyVideoCount = videoRoutes.filter(
+      (r) => r.videoOptimized60fps || r.videoCachedLocal
+    ).length;
+    const activeDownload =
+      Object.values(downloads).find(
+        (d) => d.status === "downloading" || d.status === "extracting"
+      ) ?? null;
+    const activeDownloadRoute = activeDownload
+      ? (routes.find((r) => r.id === activeDownload.catalogId) ?? null)
+      : null;
+    return {
+      videoRoutes,
+      readyVideoCount,
+      activeDownload,
+      activeDownloadRoute,
+    };
+  }, [routes, downloads]);
+
+  const featuredDownload = featuredRoute
+    ? (downloads[featuredRoute.id] ?? null)
+    : null;
+  const featuredDownloadActive =
+    featuredDownload !== null &&
+    (featuredDownload.status === "downloading" ||
+      featuredDownload.status === "extracting");
 
   const territoryCounts = useMemo(() => {
     const france = sortedRoutes.filter(isFrenchRoute).length;
@@ -531,6 +562,38 @@ export function HomeScreen({
           </section>
         )}
 
+        {preloadSummary.activeDownload &&
+          preloadSummary.videoRoutes.length > 0 &&
+          preloadSummary.readyVideoCount <
+            preloadSummary.videoRoutes.length && (
+            <section
+              className="preload-banner"
+              aria-label="Préparation locale des parcours vidéo"
+            >
+              <div className="preload-banner-text tabular">
+                <span className="preload-banner-count">
+                  Préparation locale : {preloadSummary.readyVideoCount} /{" "}
+                  {preloadSummary.videoRoutes.length} parcours prêts
+                </span>
+                <span className="preload-banner-current">
+                  —{" "}
+                  {preloadSummary.activeDownloadRoute
+                    ? `${preloadSummary.activeDownloadRoute.name} (${Math.round(preloadSummary.activeDownload.progressPct)} %)`
+                    : preloadSummary.activeDownload.message}
+                </span>
+              </div>
+              <progress
+                className="preload-banner-progress"
+                value={Math.max(
+                  0,
+                  Math.min(100, preloadSummary.activeDownload.progressPct)
+                )}
+                max={100}
+                aria-label="Progression de la préparation locale"
+              />
+            </section>
+          )}
+
         {featuredRoute && filter !== "historique" && (
           <section className="hero-banner" aria-label="Parcours à la une">
             <div className="hero-media">
@@ -599,8 +662,17 @@ export function HomeScreen({
                       </span>
                     )}
                   {featuredRoute.visualMode === "video" &&
+                    !featuredRoute.videoOptimized60fps &&
+                    featuredDownloadActive &&
+                    featuredDownload && (
+                      <span className="tag-chip tag-chip--preparing tabular">
+                        Préparation {Math.round(featuredDownload.progressPct)} %
+                      </span>
+                    )}
+                  {featuredRoute.visualMode === "video" &&
                     featuredRoute.videoCachedLocal &&
-                    !featuredRoute.videoOptimized60fps && (
+                    !featuredRoute.videoOptimized60fps &&
+                    !featuredDownloadActive && (
                       <span className="tag-chip tag-chip--local">
                         <CheckIcon size={12} />
                         Local
@@ -1067,6 +1139,11 @@ export function HomeScreen({
           <ul className="route-grid">
             {filteredRoutes.map((route) => {
               const thumbUrl = resolveMediaUrl(route.thumbnailUrl);
+              const routeDownload = downloads[route.id] ?? null;
+              const routeDownloadActive =
+                routeDownload !== null &&
+                (routeDownload.status === "downloading" ||
+                  routeDownload.status === "extracting");
               return (
                 <li key={route.id} className="route-card">
                   <div className="route-card-top">
@@ -1098,8 +1175,18 @@ export function HomeScreen({
                             </span>
                           )}
                         {route.visualMode === "video" &&
+                          !route.videoOptimized60fps &&
+                          routeDownloadActive &&
+                          routeDownload && (
+                            <span className="tag-chip tag-chip--preparing tabular">
+                              Préparation {Math.round(routeDownload.progressPct)}{" "}
+                              %
+                            </span>
+                          )}
+                        {route.visualMode === "video" &&
                           route.videoCachedLocal &&
-                          !route.videoOptimized60fps && (
+                          !route.videoOptimized60fps &&
+                          !routeDownloadActive && (
                             <span className="tag-chip tag-chip--local">
                               <CheckIcon size={12} />
                               Local
