@@ -7,8 +7,8 @@ use tokio::sync::Mutex;
 
 use crate::demo::generate_route_thumbnail_svg;
 use crate::elevation::{
-    assign_slope_weighted_video_times, compute_grades_and_gain, haversine_distance_m,
-    resample_track, smooth_elevation_savgol, RawTrackPoint,
+    assign_slope_weighted_video_times, compute_grades_and_gain, despike_elevation_endpoints,
+    haversine_distance_m, resample_track, smooth_elevation_savgol, RawTrackPoint,
 };
 use crate::route::{RouteLibrary, RouteManifest};
 use crate::types::{CatalogEntry, Difficulty, VisualMode};
@@ -1277,6 +1277,12 @@ fn interpolate_elevations_onto_polyline(
             triple.sort_by(|a, b| a.total_cmp(b));
             despiked[idx].1 = triple[1];
         }
+        let table_dists: Vec<f64> = despiked.iter().map(|&(d, _)| d).collect();
+        let mut table_alts: Vec<f64> = despiked.iter().map(|&(_, a)| a).collect();
+        despike_elevation_endpoints(&table_dists, &mut table_alts);
+        for (slot, alt) in despiked.iter_mut().zip(table_alts) {
+            slot.1 = alt;
+        }
         table = despiked;
     }
 
@@ -1609,5 +1615,29 @@ mod tests {
         assert_eq!(fallback.len(), 3);
         assert!((fallback[0].alt_m - 400.0).abs() < 1e-6);
         assert!((fallback[2].alt_m - 1_400.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn interpolate_elevations_despikes_bad_start_and_end_srtm_samples() {
+        let coords: Vec<[f64; 2]> = (0..6).map(|i| [6.0, 45.0 + (i as f64) * 0.002]).collect();
+        let samples = [
+            (0usize, 900.0),
+            (1usize, 500.0),
+            (2usize, 510.0),
+            (3usize, 520.0),
+            (4usize, 530.0),
+            (5usize, 100.0),
+        ];
+        let raw = interpolate_elevations_onto_polyline(&coords, &samples, 100.0);
+        assert!(
+            (raw[0].alt_m - 500.0).abs() < 20.0,
+            "start SRTM spike must be despiked, got {}",
+            raw[0].alt_m
+        );
+        assert!(
+            (raw[5].alt_m - 540.0).abs() < 20.0,
+            "end SRTM spike must be despiked, got {}",
+            raw[5].alt_m
+        );
     }
 }

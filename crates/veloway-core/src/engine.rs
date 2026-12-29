@@ -44,13 +44,23 @@ fn compute_remaining_gain_by_point(points: &[RoutePoint]) -> Vec<f64> {
     if points.is_empty() {
         return Vec::new();
     }
-    let mut suffix = vec![0.0; points.len()];
-    let mut acc = 0.0;
-    for (slot, pair) in suffix.iter_mut().rev().skip(1).zip(points.windows(2).rev()) {
-        acc += (pair[1].alt_m - pair[0].alt_m).max(0.0);
-        *slot = acc;
+    let mut cum_gain = Vec::with_capacity(points.len());
+    cum_gain.push(0.0);
+    let mut total_gain = 0.0;
+    let mut ref_alt = points[0].alt_m;
+    for p in &points[1..] {
+        if p.alt_m >= ref_alt + LIVE_GAIN_HYSTERESIS_M {
+            total_gain += p.alt_m - ref_alt;
+            ref_alt = p.alt_m;
+        } else if p.alt_m <= ref_alt - LIVE_GAIN_HYSTERESIS_M {
+            ref_alt = p.alt_m;
+        }
+        cum_gain.push(total_gain);
     }
-    suffix
+    cum_gain
+        .into_iter()
+        .map(|g| (total_gain - g).max(0.0))
+        .collect()
 }
 
 fn remaining_gain_at_points(points: &[RoutePoint], suffix: &[f64], dist_m: f64) -> f64 {
@@ -229,6 +239,10 @@ impl RideEngine {
         }
     }
 
+    pub fn set_library(&mut self, library: RouteLibrary) {
+        self.library = library;
+    }
+
     pub fn state(&self) -> RideState {
         self.state
     }
@@ -309,7 +323,6 @@ impl RideEngine {
         let previous_best = self
             .storage
             .best_ride_for_route(route_id, route.distance_m)?;
-        let ghost = GhostTracker::new(ghost_config, previous_best.as_ref());
 
         let max_start = (route.distance_m - 200.0).max(0.0);
         let start_dist = if start_distance_m.is_finite() {
@@ -317,6 +330,8 @@ impl RideEngine {
         } else {
             0.0
         };
+        let ghost =
+            GhostTracker::new_with_start_distance(ghost_config, previous_best.as_ref(), start_dist);
 
         let start_sample = sample_at_distance(&route.points, start_dist);
         let initial_alt = start_sample.as_ref().map(|s| s.alt_m).unwrap_or(0.0);
@@ -466,8 +481,11 @@ impl RideEngine {
     }
 
     fn update_paused_telemetry(&mut self, reading: &SensorReading) {
+        self.power_window_3s.clear();
         self.last_telemetry.speed_kmh = 0.0;
         self.last_telemetry.power_w = reading.power_w.max(0.0);
+        self.last_telemetry.power_3s_w = 0.0;
+        self.last_telemetry.watts_per_kg = 0.0;
         self.last_telemetry.cadence_rpm = reading.cadence_rpm.max(0.0);
         self.last_telemetry.heart_rate_bpm = reading.heart_rate_bpm;
         self.last_telemetry.hr_zone = reading
@@ -506,10 +524,20 @@ impl RideEngine {
         self.auto_paused = false;
         self.idle_zero_sec = 0.0;
         self.braking_active = false;
+        self.speed_mps = 0.0;
+        self.slope_limiter.reset();
+        self.sent_grade_pct = 0.0;
+        self.last_tx_grade_pct = None;
+        self.power_window_3s.clear();
         self.smoothed_vam_mph = None;
         self.video_playback_rate = 0.0;
         self.last_telemetry.state = RideState::Paused;
         self.last_telemetry.auto_paused = false;
+        self.last_telemetry.speed_kmh = 0.0;
+        self.last_telemetry.power_3s_w = 0.0;
+        self.last_telemetry.watts_per_kg = 0.0;
+        self.last_telemetry.sent_grade_pct = 0.0;
+        self.last_telemetry.eta_sec = None;
         self.last_telemetry.video_playback_rate = 0.0;
         self.last_telemetry.vam_mph = None;
         self.last_telemetry.current_pause_sec = self.pending_pause_sec;
@@ -553,7 +581,17 @@ impl RideEngine {
             if self.has_pedaled || self.elapsed_sec > 0.0 {
                 self.pending_pause_sec += dt_sec;
             }
+            self.power_window_3s.clear();
             self.last_telemetry.state = RideState::Paused;
+            self.last_telemetry.speed_kmh = 0.0;
+            self.last_telemetry.power_w = reading.power_w.max(0.0);
+            self.last_telemetry.power_3s_w = 0.0;
+            self.last_telemetry.watts_per_kg = 0.0;
+            self.last_telemetry.cadence_rpm = reading.cadence_rpm.max(0.0);
+            self.last_telemetry.heart_rate_bpm = reading.heart_rate_bpm;
+            self.last_telemetry.hr_zone = reading
+                .heart_rate_bpm
+                .map(|bpm| heart_rate_zone(bpm, self.profile.max_hr, self.profile.resting_hr));
             self.last_telemetry.video_playback_rate = 0.0;
             self.last_telemetry.current_pause_sec = self.pending_pause_sec;
             self.last_telemetry.paused_sec = self.committed_paused_sec;
@@ -648,9 +686,11 @@ impl RideEngine {
                     self.auto_paused = true;
                     self.pending_pause_sec += dt_sec;
                     self.speed_mps = 0.0;
+                    self.slope_limiter.reset();
                     self.smoothed_vam_mph = None;
                     self.video_playback_rate = 0.0;
                     self.sent_grade_pct = 0.0;
+                    self.last_tx_grade_pct = None;
                     self.last_telemetry.sent_grade_pct = 0.0;
                     self.update_paused_telemetry(reading);
                     return (
@@ -958,7 +998,7 @@ impl RideEngine {
     }
 
     pub fn finish_ride(&mut self) -> Result<RideRecord> {
-        let route = self.active_route.take().ok_or_else(|| {
+        let route = self.active_route.as_ref().ok_or_else(|| {
             VelowayError::InvalidState("Aucune sortie active à terminer".to_string())
         })?;
 
@@ -994,33 +1034,17 @@ impl RideEngine {
         let current_completed = full_ride_eligible && self.distance_m >= completion_threshold;
         let previous_best_sec = self.previous_best.as_ref().map(|b| b.duration_sec);
 
-        let is_personal_best = if self.elapsed_sec <= 0.0 || !full_ride_eligible {
+        let is_personal_best = if self.elapsed_sec <= 0.0 || !current_completed {
             false
         } else if let Some(ref prev) = self.previous_best {
-            let prev_completed = prev.distance_m >= completion_threshold;
-            if current_completed && !prev_completed {
-                true
-            } else if current_completed && prev_completed {
-                self.elapsed_sec < prev.duration_sec
-            } else if !current_completed && !prev_completed {
-                ridden_m > prev.distance_m
-                    || ((ridden_m - prev.distance_m).abs() < 1.0
-                        && self.elapsed_sec < prev.duration_sec)
-            } else {
-                false
-            }
+            self.elapsed_sec < prev.duration_sec
         } else {
             true
         };
 
-        if self.distance_m >= completion_threshold {
-            let _ = self.storage.clear_checkpoint(&route.id);
-        } else if self.distance_m >= CHECKPOINT_MIN_DIST_M {
-            let _ = self.storage.set_checkpoint(&route.id, self.distance_m);
-        }
-
-        if self.samples.is_empty() && self.elapsed_sec > 0.0 {
-            self.samples.push(RideSample {
+        let mut samples = self.samples.clone();
+        if samples.is_empty() && self.elapsed_sec > 0.0 {
+            samples.push(RideSample {
                 elapsed_sec: self.elapsed_sec,
                 distance_m: self.distance_m,
                 speed_kmh: self.speed_mps * 3.6,
@@ -1032,12 +1056,13 @@ impl RideEngine {
             });
         }
 
-        let workout_name = self.workout.take().map(|w| w.workout_name().to_string());
+        let workout_name = self.workout.as_ref().map(|w| w.workout_name().to_string());
+        let route_id = route.id.clone();
 
         let record = RideRecord {
             id: Uuid::new_v4().to_string(),
-            route_id: route.id,
-            route_name: route.name,
+            route_id: route_id.clone(),
+            route_name: route.name.clone(),
             started_at_iso: self.started_at_iso.clone(),
             duration_sec: self.elapsed_sec,
             distance_m: ridden_m,
@@ -1049,7 +1074,7 @@ impl RideEngine {
             max_hr_bpm: self.max_hr_bpm,
             is_personal_best,
             previous_best_sec,
-            samples: std::mem::take(&mut self.samples),
+            samples,
             normalized_power_w,
             kilojoules: self.kilojoules,
             avg_cadence_rpm,
@@ -1060,6 +1085,16 @@ impl RideEngine {
         };
 
         self.storage.append_ride(record.clone())?;
+
+        if self.distance_m >= completion_threshold {
+            let _ = self.storage.clear_checkpoint(&route_id);
+        } else if self.distance_m >= CHECKPOINT_MIN_DIST_M {
+            let _ = self.storage.set_checkpoint(&route_id, self.distance_m);
+        }
+
+        self.active_route = None;
+        self.workout = None;
+        self.samples.clear();
         self.state = RideState::Idle;
         self.remaining_gain_by_point.clear();
         self.smoothed_vam_mph = None;
@@ -1187,7 +1222,7 @@ mod tests {
         assert!(tel.hr_zone.is_some());
 
         let record = engine.finish_ride().expect("finish ride");
-        assert!(record.is_personal_best);
+        assert!(!record.is_personal_best);
         assert!(record.previous_best_sec.is_none());
         assert!(record.samples.len() >= 9);
         assert!(record.avg_power_w > 250.0);
@@ -1196,22 +1231,63 @@ mod tests {
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].id, record.id);
 
+        let short_points: Vec<RoutePoint> = (0..=4)
+            .map(|i| RoutePoint {
+                dist_m: f64::from(i) * 25.0,
+                lat: 45.0 + f64::from(i) * 0.0002,
+                lon: 6.0,
+                alt_m: 100.0,
+                grade_pct: 0.0,
+                bearing_deg: 0.0,
+                video_sec: Some(f64::from(i) * 3.0),
+                pano_url: None,
+            })
+            .collect();
+        let short_manifest = RouteManifest {
+            id: "short-pb-route".to_string(),
+            name: "Short PB Route".to_string(),
+            region: "Loire".to_string(),
+            country: "France".to_string(),
+            visual_mode: VisualMode::Video,
+            distance_m: 100.0,
+            elevation_gain_m: 0.0,
+            max_grade_pct: 0.0,
+            avg_grade_pct: 0.0,
+            difficulty: crate::types::Difficulty::Plat,
+            video_file: None,
+            video_url: None,
+            thumbnail_file: None,
+            thumbnail_url: None,
+            points: short_points,
+        };
+        library.save_manifest(&short_manifest).expect("save short");
+
         let _ = engine
-            .start_ride("alpe-dhuez-21-virages", GhostConfig::PersonalBest)
-            .expect("second ride");
+            .start_ride("short-pb-route", GhostConfig::PersonalBest)
+            .expect("first completed ride");
+        while engine.state() == RideState::Running {
+            let _ = engine.tick(0.1, &reading);
+        }
+        let first_complete = engine.finish_ride().expect("finish first complete");
+        assert!(first_complete.is_personal_best);
+        assert!(first_complete.previous_best_sec.is_none());
+
+        let _ = engine
+            .start_ride("short-pb-route", GhostConfig::PersonalBest)
+            .expect("second completed ride");
         let stronger = SensorReading {
-            power_w: 320.0,
+            power_w: 360.0,
             cadence_rpm: 92.0,
             heart_rate_bpm: Some(168),
             trainer_speed_kmh: 0.0,
         };
-        for _ in 0..100 {
+        while engine.state() == RideState::Running {
             let _ = engine.tick(0.1, &stronger);
         }
         let second = engine.finish_ride().expect("finish second");
         assert!(second.is_personal_best);
         assert!(second.previous_best_sec.is_some());
-        assert!(second.distance_m > record.distance_m);
+        assert!(second.duration_sec < first_complete.duration_sec);
     }
 
     #[test]
@@ -2094,5 +2170,118 @@ mod tests {
             (2..=4).contains(&tx_count),
             "expected keepalive-only FTMS TX (2..=4 over 20s), got {tx_count}"
         );
+    }
+
+    #[test]
+    fn pause_and_auto_pause_reset_slope_limiter_clear_power_3s_and_stream_live_hr() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Storage::new(dir.path().to_path_buf());
+        let library = RouteLibrary::new(storage.routes_dir());
+        ensure_demo_routes(&library).expect("seed demos");
+
+        let mut engine = RideEngine::new(storage, library).expect("engine");
+        let _ = engine
+            .start_ride("alpe-dhuez-21-virages", GhostConfig::None)
+            .expect("start");
+
+        let pedaling = SensorReading {
+            power_w: 250.0,
+            cadence_rpm: 85.0,
+            heart_rate_bpm: Some(155),
+            trainer_speed_kmh: 0.0,
+        };
+        for _ in 0..60 {
+            let _ = engine.tick(0.1, &pedaling);
+        }
+        assert!(engine.telemetry().sent_grade_pct > 2.0);
+        assert!(engine.telemetry().power_3s_w > 200.0);
+
+        let paused = engine.pause_ride().expect("pause");
+        assert_eq!(paused.sent_grade_pct, 0.0);
+        assert_eq!(paused.speed_kmh, 0.0);
+        assert_eq!(paused.power_3s_w, 0.0);
+
+        let paused_reading = SensorReading {
+            power_w: 0.0,
+            cadence_rpm: 0.0,
+            heart_rate_bpm: Some(122),
+            trainer_speed_kmh: 0.0,
+        };
+        let (p_tel, p_cmd) = engine.tick(1.0, &paused_reading);
+        assert!(p_cmd.is_none());
+        assert_eq!(p_tel.heart_rate_bpm, Some(122));
+        assert!(p_tel.hr_zone.is_some());
+        assert_eq!(p_tel.power_3s_w, 0.0);
+        assert_eq!(p_tel.speed_kmh, 0.0);
+
+        let _ = engine.resume_ride().expect("resume");
+        let (first_resumed, cmd) = engine.tick(0.1, &pedaling);
+        assert!(cmd.is_some());
+        assert!(
+            first_resumed.sent_grade_pct <= 1.6,
+            "slope limiter must ramp up from 0% after pause, got {}",
+            first_resumed.sent_grade_pct
+        );
+    }
+
+    #[test]
+    fn failed_finish_ride_preserves_active_ride_state_and_samples() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Storage::new(dir.path().to_path_buf());
+        let library = RouteLibrary::new(storage.routes_dir());
+        ensure_demo_routes(&library).expect("seed demos");
+
+        let mut engine = RideEngine::new(storage.clone(), library).expect("engine");
+        let _ = engine
+            .start_ride("alpe-dhuez-21-virages", GhostConfig::None)
+            .expect("start");
+
+        let pedaling = SensorReading {
+            power_w: 240.0,
+            cadence_rpm: 85.0,
+            heart_rate_bpm: Some(150),
+            trainer_speed_kmh: 0.0,
+        };
+        for _ in 0..35 {
+            let _ = engine.tick(0.1, &pedaling);
+        }
+        let dist_before = engine.telemetry().distance_m;
+        assert!(dist_before > 0.0);
+
+        let history_path = dir.path().join("history.json");
+        std::fs::create_dir(&history_path).expect("block history.json with dir");
+
+        assert!(engine.finish_ride().is_err());
+        assert_eq!(engine.state(), RideState::Running);
+        assert!(engine.active_route_context().is_some());
+        assert!((engine.telemetry().distance_m - dist_before).abs() < 1e-6);
+
+        std::fs::remove_dir(&history_path).expect("remove blocking dir");
+        let record = engine.finish_ride().expect("retry finish succeeds");
+        assert!(record.samples.len() >= 3);
+        assert!((record.distance_m - dist_before).abs() < 1e-6);
+        assert_eq!(engine.state(), RideState::Idle);
+    }
+
+    #[test]
+    fn remaining_gain_uses_hysteresis_matching_route_elevation_gain() {
+        let mut points = Vec::new();
+        for i in 0..=20 {
+            let ripple = if i % 2 == 0 { 0.0 } else { 0.6 };
+            points.push(RoutePoint {
+                dist_m: (i as f64) * 20.0,
+                lat: 45.0,
+                lon: 6.0,
+                alt_m: 500.0 + ripple,
+                grade_pct: 0.0,
+                bearing_deg: 0.0,
+                video_sec: None,
+                pano_url: None,
+            });
+        }
+        let stats = crate::elevation::compute_grades_and_gain(&mut points);
+        let remaining = compute_remaining_gain_by_point(&points);
+        assert!((remaining[0] - stats.total_gain_m).abs() < 1e-6);
+        assert_eq!(remaining[0], 0.0);
     }
 }

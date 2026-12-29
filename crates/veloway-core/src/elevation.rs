@@ -6,6 +6,10 @@ const MIN_GRADE_CLAMP_PCT: f64 = -25.0;
 const MAX_GRADE_CLAMP_PCT: f64 = 25.0;
 const GAIN_HYSTERESIS_M: f64 = 1.5;
 const SPIKE_DEVIATION_M: f64 = 4.0;
+const ENDPOINT_SPIKE_MIN_M: f64 = 3.0;
+const ENDPOINT_SPIKE_MAX_SLOPE: f64 = 0.18;
+const DEFAULT_GRID_STEP_M: f64 = 20.0;
+const MIN_ENDPOINT_GRADE_SPAN_M: f64 = 40.0;
 const REFERENCE_FILMING_POWER_W: f64 = 220.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -144,9 +148,142 @@ pub fn resample_track(points: &[RawTrackPoint], step_m: f64) -> Vec<RoutePoint> 
     resampled
 }
 
-pub fn smooth_elevation_savgol(altitudes: &[f64]) -> Vec<f64> {
+fn dist_between(distances: Option<&[f64]>, a: usize, b: usize) -> f64 {
+    match distances {
+        Some(d) => (d[b] - d[a]).abs(),
+        None => ((b as f64) - (a as f64)).abs() * DEFAULT_GRID_STEP_M,
+    }
+}
+
+fn despike_endpoints_impl(altitudes: &mut [f64], distances: Option<&[f64]>) {
     let n = altitudes.len();
-    if n < 5 {
+    if n < 3 {
+        return;
+    }
+
+    if n >= 4 {
+        let d_1_2 = dist_between(distances, 1, 2);
+        let thresh_1_2 = ENDPOINT_SPIKE_MIN_M.max(ENDPOINT_SPIKE_MAX_SLOPE * d_1_2);
+        let d_2_3 = dist_between(distances, 2, 3);
+        let thresh_2_3 = ENDPOINT_SPIKE_MIN_M.max(ENDPOINT_SPIKE_MAX_SLOPE * d_2_3);
+        let pair_1_2_ok = (altitudes[2] - altitudes[1]).abs() <= thresh_1_2;
+        let pair_2_3_ok = (altitudes[3] - altitudes[2]).abs() <= thresh_2_3;
+
+        let (first_valid, second_valid) = if pair_1_2_ok {
+            if pair_2_3_ok {
+                (1, 3)
+            } else {
+                (1, 2)
+            }
+        } else if pair_2_3_ok {
+            (2, 3)
+        } else {
+            (1, 2)
+        };
+
+        let d_0_first = dist_between(distances, 0, first_valid);
+        let thresh_0 = ENDPOINT_SPIKE_MIN_M.max(ENDPOINT_SPIKE_MAX_SLOPE * d_0_first);
+        if (altitudes[0] - altitudes[first_valid]).abs() > thresh_0 {
+            let trend_d = dist_between(distances, first_valid, second_valid);
+            let slope = if trend_d > 1e-3 {
+                ((altitudes[second_valid] - altitudes[first_valid]) / trend_d)
+                    .clamp(-ENDPOINT_SPIKE_MAX_SLOPE, ENDPOINT_SPIKE_MAX_SLOPE)
+            } else {
+                0.0
+            };
+            altitudes[0] = altitudes[first_valid] - slope * d_0_first;
+            if first_valid == 2 {
+                let d_1_first = dist_between(distances, 1, 2);
+                altitudes[1] = altitudes[2] - slope * d_1_first;
+            }
+        }
+
+        let last = n - 1;
+        let d_m2_m3 = dist_between(distances, last - 2, last - 1);
+        let thresh_m2_m3 = ENDPOINT_SPIKE_MIN_M.max(ENDPOINT_SPIKE_MAX_SLOPE * d_m2_m3);
+        let d_m3_m4 = dist_between(distances, last - 3, last - 2);
+        let thresh_m3_m4 = ENDPOINT_SPIKE_MIN_M.max(ENDPOINT_SPIKE_MAX_SLOPE * d_m3_m4);
+        let pair_end_1_ok = (altitudes[last - 1] - altitudes[last - 2]).abs() <= thresh_m2_m3;
+        let pair_end_2_ok = (altitudes[last - 2] - altitudes[last - 3]).abs() <= thresh_m3_m4;
+
+        let (first_valid_end, second_valid_end) = if pair_end_1_ok {
+            if pair_end_2_ok {
+                (last - 1, last - 3)
+            } else {
+                (last - 1, last - 2)
+            }
+        } else if pair_end_2_ok {
+            (last - 2, last - 3)
+        } else {
+            (last - 1, last - 2)
+        };
+
+        let d_last_first = dist_between(distances, first_valid_end, last);
+        let thresh_last = ENDPOINT_SPIKE_MIN_M.max(ENDPOINT_SPIKE_MAX_SLOPE * d_last_first);
+        if (altitudes[last] - altitudes[first_valid_end]).abs() > thresh_last {
+            let trend_d = dist_between(distances, second_valid_end, first_valid_end);
+            let slope = if trend_d > 1e-3 {
+                ((altitudes[first_valid_end] - altitudes[second_valid_end]) / trend_d)
+                    .clamp(-ENDPOINT_SPIKE_MAX_SLOPE, ENDPOINT_SPIKE_MAX_SLOPE)
+            } else {
+                0.0
+            };
+            altitudes[last] = altitudes[first_valid_end] + slope * d_last_first;
+            if first_valid_end == last - 2 {
+                let d_prev = dist_between(distances, last - 2, last - 1);
+                altitudes[last - 1] = altitudes[last - 2] + slope * d_prev;
+            }
+        }
+    } else {
+        let d_0_1 = dist_between(distances, 0, 1);
+        let d_1_2 = dist_between(distances, 1, 2);
+        let thresh_0 = ENDPOINT_SPIKE_MIN_M.max(ENDPOINT_SPIKE_MAX_SLOPE * d_0_1);
+        if (altitudes[0] - altitudes[1]).abs() > thresh_0 {
+            let slope = if d_1_2 > 1e-3 {
+                ((altitudes[2] - altitudes[1]) / d_1_2)
+                    .clamp(-ENDPOINT_SPIKE_MAX_SLOPE, ENDPOINT_SPIKE_MAX_SLOPE)
+            } else {
+                0.0
+            };
+            altitudes[0] = altitudes[1] - slope * d_0_1;
+        }
+        let thresh_2 = ENDPOINT_SPIKE_MIN_M.max(ENDPOINT_SPIKE_MAX_SLOPE * d_1_2);
+        if (altitudes[2] - altitudes[1]).abs() > thresh_2 {
+            let slope = if d_0_1 > 1e-3 {
+                ((altitudes[1] - altitudes[0]) / d_0_1)
+                    .clamp(-ENDPOINT_SPIKE_MAX_SLOPE, ENDPOINT_SPIKE_MAX_SLOPE)
+            } else {
+                0.0
+            };
+            altitudes[2] = altitudes[1] + slope * d_1_2;
+        }
+    }
+}
+
+pub fn despike_elevation_endpoints(distances: &[f64], altitudes: &mut [f64]) {
+    if distances.len() == altitudes.len() {
+        despike_endpoints_impl(altitudes, Some(distances));
+    } else {
+        despike_endpoints_impl(altitudes, None);
+    }
+}
+
+pub fn smooth_elevation_savgol(altitudes: &[f64]) -> Vec<f64> {
+    smooth_elevation_savgol_impl(altitudes, None)
+}
+
+pub fn smooth_elevation_savgol_with_distances(distances: &[f64], altitudes: &[f64]) -> Vec<f64> {
+    let dist_opt = if distances.len() == altitudes.len() {
+        Some(distances)
+    } else {
+        None
+    };
+    smooth_elevation_savgol_impl(altitudes, dist_opt)
+}
+
+fn smooth_elevation_savgol_impl(altitudes: &[f64], distances: Option<&[f64]>) -> Vec<f64> {
+    let n = altitudes.len();
+    if n < 3 {
         return altitudes.to_vec();
     }
 
@@ -168,15 +305,17 @@ pub fn smooth_elevation_savgol(altitudes: &[f64]) -> Vec<f64> {
         }
     }
 
+    despike_endpoints_impl(&mut cleaned, distances);
+
+    if n < 5 {
+        return cleaned;
+    }
+
     let sample_at = |idx: isize| -> f64 {
         if idx < 0 {
-            let k = (-idx) as usize;
-            let k_clamped = k.min(n - 1);
-            2.0 * cleaned[0] - cleaned[k_clamped]
+            cleaned[0]
         } else if (idx as usize) >= n {
-            let k = (idx as usize) - (n - 1);
-            let k_clamped = k.min(n - 1);
-            2.0 * cleaned[n - 1] - cleaned[n - 1 - k_clamped]
+            cleaned[n - 1]
         } else {
             cleaned[idx as usize]
         }
@@ -225,14 +364,22 @@ pub fn compute_grades_and_gain(points: &mut [RoutePoint]) -> ElevationStats {
     let mut max_grade_pct = 0.0_f64;
     for i in 0..n {
         let (da, dd) = if i == 0 {
+            let mut j = 1usize;
+            while j + 1 < n && (points[j].dist_m - points[0].dist_m) < MIN_ENDPOINT_GRADE_SPAN_M {
+                j += 1;
+            }
             (
-                points[1].alt_m - points[0].alt_m,
-                points[1].dist_m - points[0].dist_m,
+                points[j].alt_m - points[0].alt_m,
+                points[j].dist_m - points[0].dist_m,
             )
         } else if i == n - 1 {
+            let mut j = n - 2;
+            while j > 0 && (points[n - 1].dist_m - points[j].dist_m) < MIN_ENDPOINT_GRADE_SPAN_M {
+                j -= 1;
+            }
             (
-                points[n - 1].alt_m - points[n - 2].alt_m,
-                points[n - 1].dist_m - points[n - 2].dist_m,
+                points[n - 1].alt_m - points[j].alt_m,
+                points[n - 1].dist_m - points[j].dist_m,
             )
         } else {
             (
@@ -494,6 +641,84 @@ mod tests {
         assert!(
             t_mid > 140.0,
             "climb half should receive far more video seconds than descent half, got {t_mid}"
+        );
+    }
+
+    #[test]
+    fn savgol_despikes_and_smooths_endpoints_and_grades_use_40m_span() {
+        let dists: Vec<f64> = (0..20).map(|i| (i as f64) * 20.0).collect();
+        let mut raw: Vec<f64> = (0..20).map(|i| 100.0 + (i as f64) * 0.4).collect();
+        raw[0] = 120.0;
+        raw[19] = 80.0;
+
+        let smoothed = smooth_elevation_savgol_with_distances(&dists, &raw);
+        assert!(
+            (smoothed[0] - 100.0).abs() < 1.0,
+            "start spike must be despiked, got {}",
+            smoothed[0]
+        );
+        assert!(
+            (smoothed[19] - 107.6).abs() < 1.0,
+            "end spike must be despiked, got {}",
+            smoothed[19]
+        );
+
+        let mut gentle = vec![100.0; 10];
+        gentle[0] = 102.0;
+        let gentle_smoothed = smooth_elevation_savgol(&gentle);
+        assert!(
+            gentle_smoothed[0] < 101.8,
+            "clamped padding must smooth endpoint instead of preserving identity, got {}",
+            gentle_smoothed[0]
+        );
+
+        let mut short_start_pts = vec![
+            RoutePoint {
+                dist_m: 0.0,
+                lat: 45.0,
+                lon: 6.0,
+                alt_m: 100.0,
+                grade_pct: 0.0,
+                bearing_deg: 0.0,
+                video_sec: None,
+                pano_url: None,
+            },
+            RoutePoint {
+                dist_m: 2.0,
+                lat: 45.0,
+                lon: 6.0,
+                alt_m: 99.5,
+                grade_pct: 0.0,
+                bearing_deg: 0.0,
+                video_sec: None,
+                pano_url: None,
+            },
+            RoutePoint {
+                dist_m: 45.0,
+                lat: 45.0,
+                lon: 6.0,
+                alt_m: 100.9,
+                grade_pct: 0.0,
+                bearing_deg: 0.0,
+                video_sec: None,
+                pano_url: None,
+            },
+            RoutePoint {
+                dist_m: 90.0,
+                lat: 45.0,
+                lon: 6.0,
+                alt_m: 101.8,
+                grade_pct: 0.0,
+                bearing_deg: 0.0,
+                video_sec: None,
+                pano_url: None,
+            },
+        ];
+        compute_grades_and_gain(&mut short_start_pts);
+        assert!(
+            short_start_pts[0].grade_pct.abs() < 5.0,
+            "endpoint grade must span >= 40m instead of blowing up on 2m segment, got {}",
+            short_start_pts[0].grade_pct
         );
     }
 }

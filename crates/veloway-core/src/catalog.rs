@@ -1,14 +1,19 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::{Cursor, Write};
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use futures::StreamExt;
+use quick_xml::events::Event;
+use quick_xml::Reader;
 use serde::Deserialize;
+use tokio::io::AsyncWriteExt;
 
 use crate::demo::generate_route_thumbnail_svg;
 use crate::elevation::{
     assign_slope_weighted_video_times, bearing_deg, compute_grades_and_gain, haversine_distance_m,
+    smooth_elevation_savgol_with_distances, ElevationStats,
 };
 use crate::french_catalog::{
     find_french_youtube_spec, french_youtube_catalog_entries, install_youtube_hd_route,
@@ -791,7 +796,20 @@ fn interpolate_video_mapping(table: &[(f64, f64)], dist_m: f64) -> Option<f64> {
     if table.is_empty() {
         return None;
     }
-    if table.len() == 1 || dist_m <= table[0].0 {
+    if table.len() == 1 {
+        return Some(table[0].1);
+    }
+    if dist_m <= table[0].0 {
+        if table[0].0 > 0.0 && dist_m < table[0].0 {
+            for pair in table.windows(2) {
+                let dd = pair[1].0 - pair[0].0;
+                let dt = pair[1].1 - pair[0].1;
+                if dd > 1e-3 && dt > 1e-3 {
+                    let speed = dd / dt;
+                    return Some((table[0].1 - (table[0].0 - dist_m) / speed).max(0.0));
+                }
+            }
+        }
         return Some(table[0].1);
     }
     let last = table[table.len() - 1];
@@ -809,6 +827,88 @@ fn interpolate_video_mapping(table: &[(f64, f64)], dist_m: f64) -> Option<f64> {
         let frac = (dist_m - d0) / (d1 - d0);
         Some(t0 + (t1 - t0) * frac)
     }
+}
+
+fn resample_incyclist_points(points: &[RoutePoint], step_m: f64) -> Vec<RoutePoint> {
+    if points.len() < 2 {
+        return points.to_vec();
+    }
+    let total_dist = points.last().map(|p| p.dist_m).unwrap_or(0.0);
+    if total_dist < 1.0 {
+        return points.to_vec();
+    }
+
+    let step = step_m.max(1.0);
+    let mut targets = Vec::new();
+    let mut d = 0.0;
+    while d < total_dist {
+        targets.push(d);
+        d += step;
+    }
+    if targets.last().is_none_or(|last| (total_dist - *last) > 0.5) {
+        targets.push(total_dist);
+    }
+
+    let mut out = Vec::with_capacity(targets.len());
+    let mut seg_idx = 0usize;
+    for target_d in targets {
+        while seg_idx + 1 < points.len() - 1 && points[seg_idx + 1].dist_m < target_d {
+            seg_idx += 1;
+        }
+        let p0 = &points[seg_idx];
+        let p1 = &points[seg_idx + 1];
+        let span = p1.dist_m - p0.dist_m;
+        let t = if span > 1e-6 {
+            ((target_d - p0.dist_m) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let video_sec = match (p0.video_sec, p1.video_sec) {
+            (Some(v0), Some(v1)) => Some(v0 + (v1 - v0) * t),
+            (Some(v0), None) => Some(v0),
+            (None, Some(v1)) => Some(v1),
+            (None, None) => None,
+        };
+        let pano_url = if t < 0.5 {
+            p0.pano_url.clone().or_else(|| p1.pano_url.clone())
+        } else {
+            p1.pano_url.clone().or_else(|| p0.pano_url.clone())
+        };
+        out.push(RoutePoint {
+            dist_m: target_d,
+            lat: p0.lat + (p1.lat - p0.lat) * t,
+            lon: p0.lon + (p1.lon - p0.lon) * t,
+            alt_m: p0.alt_m + (p1.alt_m - p0.alt_m) * t,
+            grade_pct: 0.0,
+            bearing_deg: p0.bearing_deg,
+            video_sec,
+            pano_url,
+        });
+    }
+
+    for i in 0..out.len() {
+        if i + 1 < out.len() {
+            if (out[i + 1].lat - out[i].lat).abs() > 1e-9
+                || (out[i + 1].lon - out[i].lon).abs() > 1e-9
+            {
+                out[i].bearing_deg =
+                    bearing_deg(out[i].lat, out[i].lon, out[i + 1].lat, out[i + 1].lon);
+            }
+        } else if i > 0 {
+            out[i].bearing_deg = out[i - 1].bearing_deg;
+        }
+    }
+
+    out
+}
+
+struct ParsedIncyclistPoint {
+    dist_m: f64,
+    lat: f64,
+    lon: f64,
+    alt_opt: Option<f64>,
+    slope_opt: Option<f64>,
+    heading: f64,
 }
 
 fn build_manifest_from_incyclist_detail(
@@ -846,10 +946,9 @@ fn build_manifest_from_incyclist_detail(
         ));
     }
 
-    let mut points = Vec::with_capacity(raw_points.len());
+    let mut raw_parsed: Vec<ParsedIncyclistPoint> = Vec::with_capacity(raw_points.len());
     let mut cum_dist = 0.0_f64;
     let mut prev_coords: Option<(f64, f64)> = None;
-    let mut has_explicit_slopes = false;
 
     for raw in &raw_points {
         let lat = raw.lat.unwrap_or(0.0);
@@ -868,96 +967,118 @@ fn build_manifest_from_incyclist_detail(
         };
         prev_coords = Some((lat, lon));
 
-        let slope = raw
+        let alt_opt = raw.elevation.filter(|e| e.is_finite());
+        let slope_opt = raw
             .slope
             .filter(|s| s.is_finite())
             .map(|s| s.clamp(-25.0, 25.0));
-        if slope.is_some_and(|s| s.abs() > 1e-4) {
-            has_explicit_slopes = true;
-        }
-
-        let alt_m = raw.elevation.filter(|e| e.is_finite()).unwrap_or(0.0);
         let heading = raw
             .heading
             .filter(|h| h.is_finite())
             .map(|h| h.rem_euclid(360.0))
             .unwrap_or(f64::NAN);
 
-        points.push(RoutePoint {
+        raw_parsed.push(ParsedIncyclistPoint {
             dist_m,
             lat,
             lon,
+            alt_opt,
+            slope_opt,
+            heading,
+        });
+    }
+
+    let total_dist = raw_parsed.last().map(|p| p.dist_m).unwrap_or(0.0);
+    if !total_dist.is_finite() || total_dist > 1_000_000.0 {
+        return Err(VelowayError::InvalidRoute(format!(
+            "Distance totale du parcours API invalide ({total_dist:.0} m)"
+        )));
+    }
+
+    let valid_eles: Vec<(usize, f64, f64)> = raw_parsed
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, p)| p.alt_opt.map(|a| (idx, p.dist_m, a)))
+        .collect();
+    let has_any_elevation = !valid_eles.is_empty();
+
+    let mut initial_points = Vec::with_capacity(raw_parsed.len());
+    let mut integrated_alt = 0.0_f64;
+    for (idx, p) in raw_parsed.iter().enumerate() {
+        let alt_m = if let Some(alt) = p.alt_opt {
+            alt
+        } else if has_any_elevation {
+            let pos = valid_eles.partition_point(|&(vi, _, _)| vi < idx);
+            if pos == 0 {
+                valid_eles[0].2
+            } else if pos >= valid_eles.len() {
+                valid_eles[valid_eles.len() - 1].2
+            } else {
+                let (_, d0, a0) = valid_eles[pos - 1];
+                let (_, d1, a1) = valid_eles[pos];
+                let span = d1 - d0;
+                if span > 1e-6 {
+                    a0 + (a1 - a0) * ((p.dist_m - d0) / span)
+                } else {
+                    0.5 * (a0 + a1)
+                }
+            }
+        } else {
+            if idx > 0 {
+                let seg_d = (p.dist_m - raw_parsed[idx - 1].dist_m).max(0.0);
+                let prev_g = raw_parsed[idx - 1].slope_opt.unwrap_or(0.0);
+                let curr_g = p.slope_opt.unwrap_or(prev_g);
+                integrated_alt += seg_d * (0.5 * (prev_g + curr_g) / 100.0);
+            }
+            integrated_alt
+        };
+
+        initial_points.push(RoutePoint {
+            dist_m: p.dist_m,
+            lat: p.lat,
+            lon: p.lon,
             alt_m,
-            grade_pct: slope.unwrap_or(0.0),
-            bearing_deg: heading,
+            grade_pct: 0.0,
+            bearing_deg: p.heading,
             video_sec: None,
             pano_url: None,
         });
     }
 
-    for i in 0..points.len() {
-        if !points[i].bearing_deg.is_finite() {
-            if i + 1 < points.len() {
-                points[i].bearing_deg = bearing_deg(
-                    points[i].lat,
-                    points[i].lon,
-                    points[i + 1].lat,
-                    points[i + 1].lon,
+    for i in 0..initial_points.len() {
+        if !initial_points[i].bearing_deg.is_finite() {
+            if i + 1 < initial_points.len() {
+                initial_points[i].bearing_deg = bearing_deg(
+                    initial_points[i].lat,
+                    initial_points[i].lon,
+                    initial_points[i + 1].lat,
+                    initial_points[i + 1].lon,
                 );
             } else if i > 0 {
-                points[i].bearing_deg = points[i - 1].bearing_deg;
+                initial_points[i].bearing_deg = initial_points[i - 1].bearing_deg;
             } else {
-                points[i].bearing_deg = 0.0;
+                initial_points[i].bearing_deg = 0.0;
             }
         }
     }
 
-    let (elevation_gain_m, max_grade_pct, avg_grade_pct, difficulty) = if has_explicit_slopes {
-        let mut max_g = 0.0_f64;
-        for pt in &points {
-            if pt.grade_pct > max_g {
-                max_g = pt.grade_pct;
-            }
-        }
-        let mut gain = 0.0_f64;
-        let mut ref_alt = points[0].alt_m;
-        for pt in &points[1..] {
-            if pt.alt_m >= ref_alt + 1.5 {
-                gain += pt.alt_m - ref_alt;
-                ref_alt = pt.alt_m;
-            } else if pt.alt_m <= ref_alt - 1.5 {
-                ref_alt = pt.alt_m;
-            }
-        }
-        let total_gain = if gain > 1.0 {
-            gain
-        } else {
-            detail.elevation.unwrap_or(0.0).max(0.0)
-        };
-        let total_dist = points
-            .last()
-            .map(|p| p.dist_m)
-            .unwrap_or(detail.distance.unwrap_or(1.0))
-            .max(1.0);
-        let avg_g = (total_gain / total_dist) * 100.0;
-        let gain_per_km = total_gain / (total_dist / 1000.0);
-        let diff = if total_gain >= 500.0 || max_g >= 9.0 || gain_per_km >= 30.0 {
-            Difficulty::Montagne
-        } else if total_gain >= 150.0 || max_g >= 5.0 || gain_per_km >= 10.0 {
-            Difficulty::Vallonne
-        } else {
-            Difficulty::Plat
-        };
-        (total_gain, max_g, avg_g, diff)
+    let mut points = resample_incyclist_points(&initial_points, 20.0);
+    let dists: Vec<f64> = points.iter().map(|p| p.dist_m).collect();
+    let alts: Vec<f64> = points.iter().map(|p| p.alt_m).collect();
+    let smoothed = smooth_elevation_savgol_with_distances(&dists, &alts);
+    for (pt, alt) in points.iter_mut().zip(smoothed) {
+        pt.alt_m = alt;
+    }
+
+    let stats = compute_grades_and_gain(&mut points);
+    let elevation_gain_m = if stats.total_gain_m > 1.0 || has_any_elevation {
+        stats.total_gain_m
     } else {
-        let stats = compute_grades_and_gain(&mut points);
-        (
-            stats.total_gain_m,
-            stats.max_grade_pct,
-            stats.avg_grade_pct,
-            stats.difficulty,
-        )
+        detail.elevation.unwrap_or(0.0).max(0.0)
     };
+    let max_grade_pct = stats.max_grade_pct;
+    let avg_grade_pct = stats.avg_grade_pct;
+    let difficulty = stats.difficulty;
 
     let mut mapping_table: Vec<(f64, f64)> = detail
         .video
@@ -1731,6 +1852,224 @@ async fn download_thumbnail_image(
     Some(filename)
 }
 
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+struct ExtractedZipRoute {
+    video_file: Option<String>,
+    thumbnail_file: Option<String>,
+    parsed_points: Option<Vec<RoutePoint>>,
+    from_epm_or_rlv: bool,
+    xml_duration_sec: Option<f64>,
+}
+
+fn parse_vangestel_xml_duration(xml: &str) -> Option<f64> {
+    let mut reader = Reader::from_str(xml);
+    let mut current_tag = String::new();
+    let mut framerate: Option<f64> = None;
+    let mut start_frame: Option<f64> = None;
+    let mut end_frame: Option<f64> = None;
+    let mut explicit_duration: Option<f64> = None;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                let name = e.local_name();
+                current_tag = String::from_utf8_lossy(name.as_ref()).to_ascii_lowercase();
+                for attr in e.attributes().flatten() {
+                    let key = attr.key.local_name();
+                    if let Ok(val) = attr.unescape_value() {
+                        if let Ok(num) = val.trim().replace(',', ".").parse::<f64>() {
+                            if num.is_finite() {
+                                if key.as_ref().eq_ignore_ascii_case(b"framerate")
+                                    || key.as_ref().eq_ignore_ascii_case(b"fps")
+                                {
+                                    framerate = Some(num);
+                                } else if key.as_ref().eq_ignore_ascii_case(b"duration")
+                                    && num > 10.0
+                                {
+                                    explicit_duration = Some(num);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Text(e)) => {
+                if let Ok(text) = e.unescape() {
+                    let parsed = text.trim().replace(',', ".").parse::<f64>().ok();
+                    if let Some(val) = parsed.filter(|v| v.is_finite()) {
+                        match current_tag.as_str() {
+                            "framerate" => framerate = Some(val),
+                            "start-frame" => start_frame = Some(val),
+                            "end-frame" => end_frame = Some(val),
+                            "duration" if val > 10.0 => explicit_duration = Some(val),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(_)) => current_tag.clear(),
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+
+    if let (Some(fps), Some(end)) = (
+        framerate.filter(|&f| f > 1.0),
+        end_frame.filter(|&f| f > 0.0),
+    ) {
+        let start = start_frame.unwrap_or(0.0).max(0.0);
+        let frames = (end - start).max(1.0);
+        let duration = frames / fps;
+        if duration.is_finite() && duration > 10.0 {
+            return Some(duration);
+        }
+    }
+
+    explicit_duration.filter(|&d| d.is_finite() && d > 10.0)
+}
+
+fn stats_from_explicit_grades(points: &mut [RoutePoint]) -> ElevationStats {
+    let n = points.len();
+    if n < 2 {
+        return ElevationStats {
+            total_gain_m: 0.0,
+            total_loss_m: 0.0,
+            max_grade_pct: 0.0,
+            avg_grade_pct: 0.0,
+            difficulty: Difficulty::Plat,
+        };
+    }
+
+    let mut min_alt = f64::INFINITY;
+    let mut max_alt = f64::NEG_INFINITY;
+    for pt in points.iter() {
+        min_alt = min_alt.min(pt.alt_m);
+        max_alt = max_alt.max(pt.alt_m);
+    }
+    if (max_alt - min_alt) < 1e-3 {
+        for i in 1..n {
+            let seg_d = (points[i].dist_m - points[i - 1].dist_m).max(0.0);
+            let seg_g = 0.5 * (points[i - 1].grade_pct + points[i].grade_pct);
+            points[i].alt_m = points[i - 1].alt_m + seg_d * (seg_g / 100.0);
+        }
+    }
+
+    let mut max_grade_pct = 0.0_f64;
+    for pt in points.iter() {
+        if pt.grade_pct > max_grade_pct {
+            max_grade_pct = pt.grade_pct;
+        }
+    }
+
+    let mut total_gain_m = 0.0;
+    let mut total_loss_m = 0.0;
+    let mut ref_alt = points[0].alt_m;
+    for pt in &points[1..] {
+        if pt.alt_m >= ref_alt + 1.5 {
+            total_gain_m += pt.alt_m - ref_alt;
+            ref_alt = pt.alt_m;
+        } else if pt.alt_m <= ref_alt - 1.5 {
+            total_loss_m += ref_alt - pt.alt_m;
+            ref_alt = pt.alt_m;
+        }
+    }
+
+    let total_dist = (points[n - 1].dist_m - points[0].dist_m).max(1.0);
+    let avg_grade_pct = (total_gain_m / total_dist) * 100.0;
+    let gain_per_km = total_gain_m / (total_dist / 1000.0);
+    let difficulty = if total_gain_m >= 500.0 || max_grade_pct >= 9.0 || gain_per_km >= 30.0 {
+        Difficulty::Montagne
+    } else if total_gain_m >= 150.0 || max_grade_pct >= 5.0 || gain_per_km >= 10.0 {
+        Difficulty::Vallonne
+    } else {
+        Difficulty::Plat
+    };
+
+    ElevationStats {
+        total_gain_m,
+        total_loss_m,
+        max_grade_pct,
+        avg_grade_pct,
+        difficulty,
+    }
+}
+
+fn extract_zip_route_from_file(archive_path: &Path, dir: &Path) -> Result<ExtractedZipRoute> {
+    let archive_file = fs::File::open(archive_path)?;
+    let mut archive = zip::ZipArchive::new(archive_file)?;
+    let mut video_file: Option<String> = None;
+    let mut thumbnail_file: Option<String> = None;
+    let mut parsed_points = None;
+    let mut from_epm_or_rlv = false;
+    let mut xml_duration_sec: Option<f64> = None;
+
+    for idx in 0..archive.len() {
+        let mut file = archive.by_index(idx)?;
+        if file.is_dir() {
+            continue;
+        }
+        let lower = file.name().to_ascii_lowercase();
+
+        if lower.ends_with(".mp4") || lower.ends_with(".mkv") || lower.ends_with(".webm") {
+            let target = dir.join("video.mp4");
+            let mut out = fs::File::create(&target)?;
+            std::io::copy(&mut file, &mut out)?;
+            video_file = Some("video.mp4".to_string());
+        } else if thumbnail_file.is_none()
+            && (lower.ends_with(".jpg")
+                || lower.ends_with(".jpeg")
+                || lower.ends_with(".png")
+                || lower.ends_with(".webp"))
+        {
+            let ext = if lower.ends_with(".png") {
+                "png"
+            } else if lower.ends_with(".webp") {
+                "webp"
+            } else {
+                "jpg"
+            };
+            let fname = format!("thumb.{ext}");
+            let mut out = fs::File::create(dir.join(&fname))?;
+            std::io::copy(&mut file, &mut out)?;
+            thumbnail_file = Some(fname);
+        } else if lower.ends_with(".epm") || lower.ends_with(".xml") {
+            let mut text = String::new();
+            if file.read_to_string(&mut text).is_ok() {
+                if xml_duration_sec.is_none() {
+                    xml_duration_sec = parse_vangestel_xml_duration(&text);
+                }
+                if let Ok(pts) = parse_epm_or_rlv_xml(&text) {
+                    parsed_points = Some(pts);
+                    from_epm_or_rlv = true;
+                }
+            }
+        } else if lower.ends_with(".gpx") && parsed_points.is_none() {
+            let mut text = String::new();
+            if file.read_to_string(&mut text).is_ok() {
+                if let Ok(pts) = parse_gpx(&text) {
+                    parsed_points = Some(pts);
+                    from_epm_or_rlv = false;
+                }
+            }
+        }
+    }
+
+    Ok(ExtractedZipRoute {
+        video_file,
+        thumbnail_file,
+        parsed_points,
+        from_epm_or_rlv,
+        xml_duration_sec,
+    })
+}
+
 async fn resolve_vangestel_zip_and_thumb(
     client: &reqwest::Client,
     page_url: &str,
@@ -1920,24 +2259,32 @@ where
             return Err(VelowayError::InvalidRoute(msg));
         }
 
+        let route_id = slugify(&entry.id);
+        let dir = library.route_dir(&route_id);
+        fs::create_dir_all(&dir)?;
+        let archive_tmp_path = dir.join("archive.zip.tmp");
+        let _archive_guard = TempFileGuard(archive_tmp_path.clone());
+
         let total_bytes = resp.content_length().unwrap_or(0);
         let mut received = 0u64;
-        let mut bytes = Vec::new();
         let mut stream = resp.bytes_stream();
-
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            received += chunk.len() as u64;
-            bytes.extend_from_slice(&chunk);
-            if total_bytes > 0 {
-                let pct = ((received as f64 / total_bytes as f64) * 80.0).min(80.0);
-                on_progress(DownloadProgress {
-                    catalog_id: entry.id.clone(),
-                    status: DownloadStatus::Downloading,
-                    progress_pct: pct,
-                    message: format!("Téléchargement ({:.0} %)…", pct),
-                });
+        {
+            let mut tmp_file = tokio::fs::File::create(&archive_tmp_path).await?;
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk?;
+                received += chunk.len() as u64;
+                tmp_file.write_all(&chunk).await?;
+                if total_bytes > 0 {
+                    let pct = ((received as f64 / total_bytes as f64) * 80.0).min(80.0);
+                    on_progress(DownloadProgress {
+                        catalog_id: entry.id.clone(),
+                        status: DownloadStatus::Downloading,
+                        progress_pct: pct,
+                        message: format!("Téléchargement ({:.0} %)…", pct),
+                    });
+                }
             }
+            tmp_file.flush().await?;
         }
 
         on_progress(DownloadProgress {
@@ -1947,78 +2294,54 @@ where
             message: "Extraction de l'archive…".to_string(),
         });
 
-        let route_id = slugify(&entry.id);
-        let dir = library.route_dir(&route_id);
-        fs::create_dir_all(&dir)?;
+        let archive_for_extract = archive_tmp_path.clone();
+        let dir_for_extract = dir.clone();
+        let extracted = tokio::task::spawn_blocking(move || {
+            extract_zip_route_from_file(&archive_for_extract, &dir_for_extract)
+        })
+        .await
+        .map_err(|err| VelowayError::InvalidRoute(format!("Échec d'extraction ZIP : {err}")))??;
 
-        let mut video_file: Option<String> = None;
-        let mut thumbnail_file: Option<String> = None;
-        let mut parsed_points = None;
+        let _ = fs::remove_file(&archive_tmp_path);
 
-        let cursor = Cursor::new(bytes);
-        let mut archive = zip::ZipArchive::new(cursor)?;
-        for idx in 0..archive.len() {
-            let mut file = archive.by_index(idx)?;
-            if file.is_dir() {
-                continue;
-            }
-            let raw_name = file.name().to_string();
-            let lower = raw_name.to_ascii_lowercase();
-            let mut buf = Vec::new();
-            std::io::Read::read_to_end(&mut file, &mut buf)?;
-
-            if lower.ends_with(".mp4") || lower.ends_with(".mkv") || lower.ends_with(".webm") {
-                let target = dir.join("video.mp4");
-                let mut out = fs::File::create(&target)?;
-                out.write_all(&buf)?;
-                video_file = Some("video.mp4".to_string());
-            } else if thumbnail_file.is_none()
-                && (lower.ends_with(".jpg")
-                    || lower.ends_with(".jpeg")
-                    || lower.ends_with(".png")
-                    || lower.ends_with(".webp"))
-            {
-                let ext = if lower.ends_with(".png") {
-                    "png"
-                } else if lower.ends_with(".webp") {
-                    "webp"
-                } else {
-                    "jpg"
-                };
-                let fname = format!("thumb.{ext}");
-                let mut out = fs::File::create(dir.join(&fname))?;
-                out.write_all(&buf)?;
-                thumbnail_file = Some(fname);
-            } else if lower.ends_with(".epm") || lower.ends_with(".xml") {
-                if let Ok(text) = String::from_utf8(buf) {
-                    if let Ok(pts) = parse_epm_or_rlv_xml(&text) {
-                        parsed_points = Some(pts);
-                    }
-                }
-            } else if lower.ends_with(".gpx") && parsed_points.is_none() {
-                if let Ok(text) = String::from_utf8(buf) {
-                    if let Ok(pts) = parse_gpx(&text) {
-                        parsed_points = Some(pts);
-                    }
-                }
-            }
-        }
-
-        let mut points = parsed_points.ok_or_else(|| {
+        let mut video_file = extracted.video_file;
+        let mut thumbnail_file = extracted.thumbnail_file;
+        let mut points = extracted.parsed_points.ok_or_else(|| {
             VelowayError::InvalidRoute(
                 "Archive ZIP sans fichier EPM, XML ou GPX valide".to_string(),
             )
         })?;
-        let stats = compute_grades_and_gain(&mut points);
+
+        let has_explicit_epm_grades =
+            extracted.from_epm_or_rlv && points.iter().any(|p| p.grade_pct.abs() > 1e-6);
+        let stats = if has_explicit_epm_grades {
+            stats_from_explicit_grades(&mut points)
+        } else {
+            compute_grades_and_gain(&mut points)
+        };
         let distance_m = points.last().map(|p| p.dist_m).unwrap_or(entry.distance_m);
 
-        if video_file.is_some() && !points.iter().any(|p| p.video_sec.is_some()) {
-            let est_duration = (distance_m / 6.5).max(60.0);
-            assign_slope_weighted_video_times(&mut points, est_duration);
+        if let Some(raw_video_name) = video_file.as_deref() {
+            if !points.iter().any(|p| p.video_sec.is_some()) {
+                let raw_video_path = dir.join(raw_video_name);
+                let actual_duration = match extracted.xml_duration_sec {
+                    Some(d) => Some(d),
+                    None => {
+                        crate::video_cache::probe_video_duration_secs(
+                            library.routes_dir(),
+                            &raw_video_path,
+                        )
+                        .await
+                    }
+                };
+                let duration_sec = actual_duration.unwrap_or_else(|| (distance_m / 6.5).max(60.0));
+                assign_slope_weighted_video_times(&mut points, duration_sec);
+            }
         }
 
         if let Some(raw_video_name) = video_file.as_deref() {
-            if crate::video_cache::is_ffmpeg_available() {
+            let tools_dir = crate::video_cache::tools_dir_for_routes(library.routes_dir());
+            if crate::video_cache::is_ffmpeg_available_in(&tools_dir) {
                 let raw_video_path = dir.join(raw_video_name);
                 let estimated_duration_sec = points
                     .iter()
@@ -2259,9 +2582,175 @@ mod tests {
             manifest.thumbnail_url.as_deref(),
             Some("https://example.com/preview.png")
         );
-        assert_eq!(manifest.points.len(), 3);
-        assert!((manifest.points[1].video_sec.expect("video_sec") - 10.0).abs() < 1e-6);
-        assert!((manifest.points[1].grade_pct - 5.0).abs() < 1e-6);
+        assert_eq!(manifest.points.len(), 11);
+        assert!((manifest.points[5].video_sec.expect("video_sec") - 10.0).abs() < 1e-6);
+        assert!((manifest.points[5].grade_pct - 5.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn incyclist_detail_resamples_smooths_spikes_and_extrapolates_video_start() {
+        let mut decoded = Vec::new();
+        for i in 0..=20 {
+            let dist = (i as f64) * 20.0;
+            let ele = if i == 0 {
+                120.0
+            } else {
+                100.0 + (i as f64) * 0.4
+            };
+            let raw_slope = if i == 0 { -25.0 } else { 2.0 };
+            decoded.push(serde_json::json!({
+                "lat": 52.3 + (i as f64) * 0.00018,
+                "lng": 9.7,
+                "elevation": ele,
+                "routeDistance": dist,
+                "slope": raw_slope
+            }));
+        }
+        let payload = serde_json::json!({
+            "title": "RLV Gravel: Benther Berg",
+            "distance": 400.0,
+            "elevation": 8.0,
+            "country": "DE",
+            "decoded": decoded,
+            "video": {
+                "url": "https://example.com/benther.mp4",
+                "mappings": [
+                    { "time": 12.0, "distance": 100.0 },
+                    { "time": 24.0, "distance": 200.0 },
+                    { "time": 48.0, "distance": 400.0 }
+                ]
+            }
+        });
+        let detail: IncyclistDetailRoute = serde_json::from_value(payload).expect("detail");
+        let manifest = build_manifest_from_incyclist_detail(
+            detail,
+            "meisterlampe-benther",
+            "Benther Berg",
+            "Allemagne",
+            None,
+            None,
+        )
+        .expect("manifest");
+
+        assert!(
+            manifest.points.iter().all(|p| p.grade_pct.abs() < 5.0),
+            "raw -25% API slope spike must be smoothed away"
+        );
+        assert_eq!(manifest.difficulty, Difficulty::Vallonne);
+        assert!(
+            manifest.points[0].video_sec.expect("t0") < 0.5,
+            "video mapping must extrapolate backward toward 0s instead of flat-clamping to 12s"
+        );
+        assert!((manifest.points[2].video_sec.expect("t40") - 4.8).abs() < 0.2);
+    }
+
+    #[tokio::test]
+    async fn streaming_zip_install_preserves_explicit_epm_grades_uses_xml_duration_and_cleans_tmp()
+    {
+        use std::io::Write as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let library = RouteLibrary::new(dir.path().join("routes"));
+
+        let mut zip_buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut zip_buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            writer.start_file("route.epm", opts).expect("start epm");
+            writer
+                .write_all(
+                    br#"<?xml version="1.0" encoding="UTF-8"?>
+<ergoplanet>
+  <positions>
+    <position distance="0" grade="6.0" />
+    <position distance="500" grade="7.5" />
+    <position distance="1000" grade="8.0" />
+  </positions>
+</ergoplanet>"#,
+                )
+                .expect("write epm");
+            writer.start_file("meta.xml", opts).expect("start xml");
+            writer
+                .write_all(
+                    br#"<rlv><framerate>25</framerate><start-frame>0</start-frame><end-frame>15000</end-frame></rlv>"#,
+                )
+                .expect("write xml");
+            writer.finish().expect("finish zip");
+        }
+        let zip_bytes = zip_buf.into_inner();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req = [0u8; 1024];
+                let n = stream.read(&mut req).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&req[..n]);
+                let body = if req_text.contains("corrupt.zip") {
+                    b"not a zip file".to_vec()
+                } else {
+                    zip_bytes.clone()
+                };
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            }
+        });
+
+        let entry = CatalogEntry {
+            id: "vg-grade-only".to_string(),
+            name: "Grade Only Climb".to_string(),
+            region: "Alpes".to_string(),
+            country: "France".to_string(),
+            distance_m: 1000.0,
+            elevation_gain_m: 70.0,
+            difficulty: Difficulty::Vallonne,
+            codec: "H.264 MP4".to_string(),
+            size_label: "10 MB".to_string(),
+            source_name: "Van Gestel RLV".to_string(),
+            page_url: format!("http://{addr}/grade-only"),
+            download_url: Some(format!("http://{addr}/grade-only.zip")),
+            installed: false,
+        };
+
+        let manifest = install_catalog_entry(&entry, &library, |_| {})
+            .await
+            .expect("install grade-only zip");
+        assert!(!library
+            .route_dir(&manifest.id)
+            .join("archive.zip.tmp")
+            .exists());
+        assert!((manifest.points[0].grade_pct - 6.0).abs() < 1e-6);
+        assert!((manifest.points[2].grade_pct - 8.0).abs() < 1e-6);
+        assert!(manifest.elevation_gain_m > 65.0);
+
+        let dur = parse_vangestel_xml_duration(
+            r#"<rlv><framerate>25</framerate><start-frame>0</start-frame><end-frame>15000</end-frame></rlv>"#,
+        );
+        assert_eq!(dur, Some(600.0));
+
+        let bad_entry = CatalogEntry {
+            id: "vg-corrupt-zip".to_string(),
+            download_url: Some(format!("http://{addr}/corrupt.zip")),
+            ..entry
+        };
+        assert!(install_catalog_entry(&bad_entry, &library, |_| {})
+            .await
+            .is_err());
+        assert!(!library
+            .route_dir("vg-corrupt-zip")
+            .join("archive.zip.tmp")
+            .exists());
+
+        server.abort();
     }
 
     #[test]
@@ -2462,5 +2951,30 @@ mod tests {
             targets[2].video_url.as_deref(),
             Some("https://cycling.vangestel.online/incyclist/FR_Valdrome_Part_3.mp4")
         );
+    }
+
+    #[test]
+    fn build_manifest_rejects_incyclist_route_over_1000km() {
+        let json = r#"{
+            "title": "Absurd Route",
+            "distance": 1500000,
+            "elevation": 1000,
+            "country": "FR",
+            "decoded": [
+                { "lat": 44.0, "lng": 5.0, "elevation": 500.0, "routeDistance": 0.0 },
+                { "lat": 45.0, "lng": 6.0, "elevation": 600.0, "routeDistance": 1500000.0 }
+            ],
+            "video": { "url": "https://example.com/huge.mp4" }
+        }"#;
+        let detail: IncyclistDetailRoute = serde_json::from_str(json).expect("detail");
+        let res = build_manifest_from_incyclist_detail(
+            detail,
+            "incyclist-absurd",
+            "Absurd",
+            "France",
+            None,
+            None,
+        );
+        assert!(matches!(res, Err(VelowayError::InvalidRoute(_))));
     }
 }

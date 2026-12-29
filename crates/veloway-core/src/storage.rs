@@ -89,7 +89,19 @@ impl Storage {
             routes_dir: self.routes_dir().to_string_lossy().into_owned(),
             ..UserProfile::default()
         };
-        let mut profile = self.read_json_or_default(&self.profile_path(), default_profile)?;
+        let path = self.profile_path();
+        if !path.exists() {
+            return Ok(default_profile);
+        }
+        let content = fs::read_to_string(&path)?;
+        let mut profile = match serde_json::from_str::<UserProfile>(&content) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                let backup_path = path.with_file_name("profile.json.corrupt");
+                let _ = fs::rename(&path, &backup_path);
+                return Ok(default_profile);
+            }
+        };
         if profile.routes_dir.is_empty() {
             profile.routes_dir = self.routes_dir().to_string_lossy().into_owned();
         }
@@ -237,34 +249,13 @@ pub fn select_best_ride(
     route_distance_m: f64,
 ) -> Option<RideRecord> {
     let completion_threshold = (route_distance_m * 0.98).max(1.0);
-    let mut matching: Vec<&RideRecord> = records
+    records
         .iter()
-        .filter(|r| r.route_id == route_id && r.duration_sec > 0.0)
-        .collect();
-
-    if matching.is_empty() {
-        return None;
-    }
-
-    let completed: Vec<&RideRecord> = matching
-        .iter()
-        .copied()
-        .filter(|r| r.distance_m >= completion_threshold)
-        .collect();
-
-    if !completed.is_empty() {
-        let best = completed
-            .into_iter()
-            .min_by(|a, b| a.duration_sec.total_cmp(&b.duration_sec))?;
-        return Some(best.clone());
-    }
-
-    matching.sort_by(|a, b| {
-        b.distance_m
-            .total_cmp(&a.distance_m)
-            .then_with(|| a.duration_sec.total_cmp(&b.duration_sec))
-    });
-    matching.first().map(|r| (*r).clone())
+        .filter(|r| {
+            r.route_id == route_id && r.duration_sec > 0.0 && r.distance_m >= completion_threshold
+        })
+        .min_by(|a, b| a.duration_sec.total_cmp(&b.duration_sec))
+        .cloned()
 }
 
 #[cfg(test)]
@@ -414,5 +405,61 @@ mod tests {
         let unchanged = storage.delete_ride("non-existent").expect("delete missing");
         assert_eq!(unchanged.len(), 1);
         assert_eq!(unchanged[0].id, "ride-2");
+    }
+
+    #[test]
+    fn corrupt_profile_is_backed_up_and_returns_default() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Storage::new(dir.path().to_path_buf());
+        fs::write(dir.path().join("profile.json"), "{ invalid json").expect("write corrupt");
+
+        let profile = storage.load_profile().expect("recover default profile");
+        assert_eq!(profile.weight_kg, 75.0);
+        assert!(!dir.path().join("profile.json").exists());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("profile.json.corrupt")).expect("read backup"),
+            "{ invalid json"
+        );
+    }
+
+    #[test]
+    fn select_best_ride_only_accepts_completed_rides() {
+        let make = |id: &str, distance_m: f64, duration_sec: f64| RideRecord {
+            id: id.to_string(),
+            route_id: "col-test".to_string(),
+            route_name: "Col Test".to_string(),
+            started_at_iso: "2026-01-01T10:00:00Z".to_string(),
+            duration_sec,
+            distance_m,
+            elevation_gain_m: 100.0,
+            avg_speed_kmh: 20.0,
+            avg_power_w: 220.0,
+            max_power_w: 300.0,
+            avg_hr_bpm: None,
+            max_hr_bpm: None,
+            is_personal_best: false,
+            previous_best_sec: None,
+            samples: Vec::new(),
+            normalized_power_w: 220.0,
+            kilojoules: 100.0,
+            avg_cadence_rpm: 85.0,
+            hr_zone_sec: [0.0; 5],
+            workout_name: None,
+            paused_sec: 0.0,
+            pause_count: 0,
+        };
+
+        let partial = make("partial", 5_000.0, 600.0);
+        assert!(select_best_ride(&[partial.clone()], "col-test", 10_000.0).is_none());
+
+        let slow_complete = make("complete-slow", 9_900.0, 1_800.0);
+        let fast_complete = make("complete-fast", 10_000.0, 1_500.0);
+        let best = select_best_ride(
+            &[partial, slow_complete, fast_complete],
+            "col-test",
+            10_000.0,
+        )
+        .expect("completed best");
+        assert_eq!(best.id, "complete-fast");
     }
 }

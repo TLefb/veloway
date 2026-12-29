@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::demo::generate_route_thumbnail_svg;
 use crate::elevation::{
-    compute_grades_and_gain, haversine_distance_m, resample_track, smooth_elevation_savgol,
-    RawTrackPoint,
+    compute_grades_and_gain, haversine_distance_m, resample_track,
+    smooth_elevation_savgol_with_distances, RawTrackPoint,
 };
 use crate::physics::CyclingPhysics;
 use crate::storage::select_best_ride;
@@ -156,25 +156,66 @@ pub fn sample_at_distance(points: &[RoutePoint], dist_m: f64) -> Option<SampledP
 
     let d_lo = (clamped_d - 60.0).max(min_d);
     let d_hi = (clamped_d + 60.0).min(max_d);
-    let window_span = d_hi - d_lo;
-    let window_speed = if window_span > 1e-3 {
-        match (
-            interpolate_video_sec_at(points, d_lo),
-            interpolate_video_sec_at(points, d_hi),
-        ) {
-            (Some(v_lo), Some(v_hi)) => {
-                let dv = v_hi - v_lo;
-                if dv > 1e-3 {
-                    Some((window_span / dv).clamp(0.8, 25.0))
-                } else {
-                    None
+
+    let mut seg_speeds = Vec::new();
+    let first_idx = points
+        .partition_point(|p| p.dist_m < d_lo)
+        .saturating_sub(1);
+    let mut k = first_idx;
+    while k + 1 < points.len() {
+        let a = &points[k];
+        let b = &points[k + 1];
+        if a.dist_m >= d_hi {
+            break;
+        }
+        if b.dist_m > d_lo {
+            if let (Some(v0), Some(v1)) = (a.video_sec, b.video_sec) {
+                let dd = b.dist_m - a.dist_m;
+                let dv = v1 - v0;
+                if dd > 1e-4 && dv > 0.01 {
+                    let speed = dd / dv;
+                    if (1.0..=25.0).contains(&speed) {
+                        seg_speeds.push(speed);
+                    }
                 }
             }
-            _ => None,
+        }
+        k += 1;
+    }
+
+    let median_seg_speed = if !seg_speeds.is_empty() {
+        seg_speeds.sort_by(|a, b| a.total_cmp(b));
+        let mid = seg_speeds.len() / 2;
+        if seg_speeds.len() % 2 == 1 {
+            Some(seg_speeds[mid])
+        } else {
+            Some(0.5 * (seg_speeds[mid - 1] + seg_speeds[mid]))
         }
     } else {
         None
     };
+
+    let window_span = d_hi - d_lo;
+    let window_speed = median_seg_speed.or_else(|| {
+        if window_span > 1e-3 {
+            match (
+                interpolate_video_sec_at(points, d_lo),
+                interpolate_video_sec_at(points, d_hi),
+            ) {
+                (Some(v_lo), Some(v_hi)) => {
+                    let dv = v_hi - v_lo;
+                    if dv > 1e-3 {
+                        Some((window_span / dv).clamp(0.8, 25.0))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        }
+    });
 
     let local_filmed_speed_mps = window_speed.or_else(|| match (p0.video_sec, p1.video_sec) {
         (Some(v0), Some(v1)) => {
@@ -259,7 +300,7 @@ pub fn parse_gpx(xml: &str) -> Result<Vec<RoutePoint>> {
 
 fn parse_gpx_with_step(xml: &str, step_m: f64) -> Result<Vec<RoutePoint>> {
     let mut reader = Reader::from_str(xml);
-    let mut raw_points: Vec<RawTrackPoint> = Vec::new();
+    let mut raw_parsed: Vec<(f64, f64, Option<f64>)> = Vec::new();
 
     let mut current_lat: Option<f64> = None;
     let mut current_lon: Option<f64> = None;
@@ -308,11 +349,7 @@ fn parse_gpx_with_step(xml: &str, step_m: f64) -> Result<Vec<RoutePoint>> {
                         }
                     }
                     if let (Some(lat), Some(lon)) = (lat, lon) {
-                        raw_points.push(RawTrackPoint {
-                            lat,
-                            lon,
-                            alt_m: 0.0,
-                        });
+                        raw_parsed.push((lat, lon, None));
                     }
                 }
             }
@@ -320,7 +357,9 @@ fn parse_gpx_with_step(xml: &str, step_m: f64) -> Result<Vec<RoutePoint>> {
                 if in_ele {
                     if let Ok(text) = e.unescape() {
                         if let Ok(val) = text.trim().parse::<f64>() {
-                            current_ele = Some(val);
+                            if val.is_finite() {
+                                current_ele = Some(val);
+                            }
                         }
                     }
                 }
@@ -332,11 +371,7 @@ fn parse_gpx_with_step(xml: &str, step_m: f64) -> Result<Vec<RoutePoint>> {
                     in_ele = false;
                 } else if tag.eq_ignore_ascii_case(b"trkpt") || tag.eq_ignore_ascii_case(b"rtept") {
                     if let (Some(lat), Some(lon)) = (current_lat, current_lon) {
-                        raw_points.push(RawTrackPoint {
-                            lat,
-                            lon,
-                            alt_m: current_ele.unwrap_or(0.0),
-                        });
+                        raw_parsed.push((lat, lon, current_ele));
                     }
                     in_point = false;
                     in_ele = false;
@@ -348,15 +383,56 @@ fn parse_gpx_with_step(xml: &str, step_m: f64) -> Result<Vec<RoutePoint>> {
         }
     }
 
-    if raw_points.len() < 2 {
+    if raw_parsed.len() < 2 {
         return Err(VelowayError::InvalidRoute(
             "Le fichier GPX doit contenir au moins 2 points".to_string(),
         ));
     }
 
+    let mut cum_dist = Vec::with_capacity(raw_parsed.len());
+    cum_dist.push(0.0);
+    for pair in raw_parsed.windows(2) {
+        let seg = haversine_distance_m(pair[0].0, pair[0].1, pair[1].0, pair[1].1);
+        let prev = cum_dist.last().copied().unwrap_or(0.0);
+        cum_dist.push(prev + seg);
+    }
+
+    let valid_eles: Vec<(usize, f64, f64)> = raw_parsed
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &(_, _, ele))| ele.map(|alt| (idx, cum_dist[idx], alt)))
+        .collect();
+
+    let mut raw_points = Vec::with_capacity(raw_parsed.len());
+    for (idx, &(lat, lon, opt_ele)) in raw_parsed.iter().enumerate() {
+        let alt_m = if let Some(alt) = opt_ele {
+            alt
+        } else if valid_eles.is_empty() {
+            0.0
+        } else {
+            let pos = valid_eles.partition_point(|&(vi, _, _)| vi < idx);
+            if pos == 0 {
+                valid_eles[0].2
+            } else if pos >= valid_eles.len() {
+                valid_eles[valid_eles.len() - 1].2
+            } else {
+                let (_, d0, a0) = valid_eles[pos - 1];
+                let (_, d1, a1) = valid_eles[pos];
+                let span = d1 - d0;
+                if span > 1e-6 {
+                    a0 + (a1 - a0) * ((cum_dist[idx] - d0) / span)
+                } else {
+                    0.5 * (a0 + a1)
+                }
+            }
+        };
+        raw_points.push(RawTrackPoint { lat, lon, alt_m });
+    }
+
     let mut resampled = resample_track(&raw_points, step_m);
+    let dists: Vec<f64> = resampled.iter().map(|p| p.dist_m).collect();
     let altitudes: Vec<f64> = resampled.iter().map(|p| p.alt_m).collect();
-    let smoothed = smooth_elevation_savgol(&altitudes);
+    let smoothed = smooth_elevation_savgol_with_distances(&dists, &altitudes);
     for (pt, alt) in resampled.iter_mut().zip(smoothed) {
         pt.alt_m = alt;
     }
@@ -2081,6 +2157,63 @@ mod tests {
         assert!(
             (speed_neighbor - 8.0).abs() < 0.05,
             "expected smoothed neighbor speed near 8.0 m/s, got {speed_neighbor}"
+        );
+    }
+
+    #[test]
+    fn sample_at_distance_median_speed_ignores_43s_filmer_stop() {
+        let mut points = Vec::new();
+        let mut dist_m = 0.0;
+        let mut video_sec = 0.0;
+        for i in 0..=30 {
+            points.push(RoutePoint {
+                dist_m,
+                lat: 45.0,
+                lon: 6.0,
+                alt_m: 500.0,
+                grade_pct: 2.0,
+                bearing_deg: 0.0,
+                video_sec: Some(video_sec),
+                pano_url: None,
+            });
+            if i == 15 {
+                dist_m += 1.0;
+                video_sec += 43.0;
+            } else {
+                dist_m += 20.0;
+                video_sec += 2.5;
+            }
+        }
+
+        let sampled = sample_at_distance(&points, 300.5).expect("sample around filmer stop");
+        let speed = sampled.local_filmed_speed_mps.expect("filmed speed");
+        assert!(
+            (speed - 8.0).abs() < 0.2,
+            "filmer stop must not drag local speed down, expected ~8.0 m/s, got {speed}"
+        );
+    }
+
+    #[test]
+    fn parse_gpx_interpolates_missing_ele_tags_without_zero_drop() {
+        let gpx = r#"<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1">
+  <trk><name>Missing Ele</name><trkseg>
+    <trkpt lat="45.0000" lon="6.0000"/>
+    <trkpt lat="45.0010" lon="6.0000"><ele>500.0</ele></trkpt>
+    <trkpt lat="45.0020" lon="6.0000"/>
+    <trkpt lat="45.0030" lon="6.0000"><ele>520.0</ele></trkpt>
+    <trkpt lat="45.0040" lon="6.0000"/>
+  </trkseg></trk>
+</gpx>"#;
+
+        let points = parse_gpx(gpx).expect("parse gpx with missing ele");
+        assert!(
+            points.iter().all(|p| p.alt_m >= 495.0 && p.alt_m <= 525.0),
+            "missing <ele> must be interpolated instead of defaulting to 0m"
+        );
+        assert!(
+            points.iter().all(|p| p.grade_pct.abs() < 15.0),
+            "missing <ele> must not cause extreme grade spikes"
         );
     }
 }

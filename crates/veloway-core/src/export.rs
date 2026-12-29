@@ -146,6 +146,7 @@ pub fn export_ride_tcx(record: &RideRecord, route: Option<&RouteManifest>) -> Ex
     let _ = writeln!(xml, "        <TriggerMethod>Manual</TriggerMethod>");
     let _ = writeln!(xml, "        <Track>");
 
+    let first_dist = record.samples.first().map(|s| s.distance_m).unwrap_or(0.0);
     for sample in &record.samples {
         let (lat, lon) = sample_coords(route, sample.distance_m);
         let sample_dt =
@@ -154,6 +155,7 @@ pub fn export_ride_tcx(record: &RideRecord, route: Option<&RouteManifest>) -> Ex
         let speed_mps = (sample.speed_kmh / 3.6).max(0.0);
         let watts = sample.power_w.max(0.0).round() as u32;
         let cadence = sample.cadence_rpm.clamp(0.0, 254.0).round() as u8;
+        let trackpoint_dist_m = (sample.distance_m - first_dist).max(0.0);
 
         let _ = writeln!(xml, "          <Trackpoint>");
         let _ = writeln!(xml, "            <Time>{sample_iso}</Time>");
@@ -174,8 +176,7 @@ pub fn export_ride_tcx(record: &RideRecord, route: Option<&RouteManifest>) -> Ex
         );
         let _ = writeln!(
             xml,
-            "            <DistanceMeters>{:.1}</DistanceMeters>",
-            sample.distance_m.max(0.0)
+            "            <DistanceMeters>{trackpoint_dist_m:.1}</DistanceMeters>"
         );
         if let Some(hr) = sample.heart_rate_bpm {
             let _ = writeln!(
@@ -352,5 +353,31 @@ mod tests {
             .contains("<HeartRateBpm><Value>158</Value></HeartRateBpm>"));
         assert!(file.content.contains("<Cadence>88</Cadence>"));
         assert!(file.content.contains("<ns3:Watts>255</ns3:Watts>"));
+    }
+
+    #[test]
+    fn tcx_export_offsets_checkpoint_trackpoint_distance_while_keeping_gps_position() {
+        let route = sample_manifest();
+        let mut record = sample_record();
+        record.distance_m = 400.0;
+        record.samples[0].distance_m = 500.0;
+        record.samples[1].distance_m = 900.0;
+
+        let file = export_ride_tcx(&record, Some(&route));
+        assert!(file
+            .content
+            .contains("<DistanceMeters>0.0</DistanceMeters>"));
+        assert!(file
+            .content
+            .contains("<DistanceMeters>400.0</DistanceMeters>"));
+        assert!(!file
+            .content
+            .contains("<DistanceMeters>900.0</DistanceMeters>"));
+        assert!(file
+            .content
+            .contains("<LatitudeDegrees>45.055000</LatitudeDegrees>"));
+        assert!(file
+            .content
+            .contains("<LatitudeDegrees>45.059000</LatitudeDegrees>"));
     }
 }

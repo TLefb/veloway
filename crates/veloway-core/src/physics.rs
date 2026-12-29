@@ -5,7 +5,7 @@ pub const DEFAULT_CDA: f64 = 0.41;
 pub const DEFAULT_AIR_DENSITY: f64 = 1.225;
 pub const GRAVITY_MPS2: f64 = 9.80665;
 pub const DRIVETRAIN_EFFICIENCY: f64 = 0.97;
-const MIN_PROPULSION_SPEED_MPS: f64 = 1.0;
+const MIN_PROPULSION_SPEED_MPS: f64 = 0.25;
 const MAX_SPEED_MPS: f64 = 35.0;
 const MAX_SUBSTEP_SEC: f64 = 0.02;
 
@@ -257,5 +257,21 @@ mod tests {
         assert_eq!(heart_rate_zone(150, 180, 60), 3);
         assert_eq!(heart_rate_zone(162, 180, 60), 4);
         assert_eq!(heart_rate_zone(175, 180, 60), 5);
+    }
+
+    #[test]
+    fn low_power_on_steep_climb_sustains_forward_speed() {
+        let physics = CyclingPhysics::default();
+        let eq = physics.equilibrium_speed_mps(90.0, 12.0);
+        assert!(eq > 0.7, "equilibrium speed should be positive, got {eq}");
+
+        let mut v = 0.0;
+        for _ in 0..300 {
+            v = physics.step_speed_mps(v, 90.0, 12.0, 0.1);
+        }
+        assert!(
+            v > 0.7 && (v - eq).abs() < 0.05,
+            "90W on +12% climb must sustain positive forward speed ~{eq} m/s, got {v} m/s"
+        );
     }
 }
