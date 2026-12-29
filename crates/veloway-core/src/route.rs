@@ -1580,44 +1580,11 @@ impl RouteLibrary {
         manifest: &RouteManifest,
         media_base_url: Option<&str>,
     ) -> Option<String> {
-        let local_file = manifest
+        manifest
             .video_file
             .as_deref()
-            .filter(|file| self.route_dir(&manifest.id).join(file).is_file());
-        if let Some(file) = local_file {
-            return Some(Self::format_local_media_url(
-                &manifest.id,
-                file,
-                media_base_url,
-            ));
-        }
-        let remote = manifest
-            .video_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|url| !url.is_empty())?;
-        if remote.starts_with("zipstream://") {
-            if let Some(base) = media_base_url {
-                return Some(format!(
-                    "{}/zip-stream/{}",
-                    base.trim_end_matches('/'),
-                    manifest.id
-                ));
-            }
-        }
-        if remote.starts_with("youtube://") {
-            return Some(remote.to_string());
-        }
-        if remote.starts_with("http://") || remote.starts_with("https://") {
-            if let Some(base) = media_base_url {
-                return Some(format!(
-                    "{}/remote-stream/{}",
-                    base.trim_end_matches('/'),
-                    manifest.id
-                ));
-            }
-        }
-        Some(remote.to_string())
+            .filter(|file| self.route_dir(&manifest.id).join(file).is_file())
+            .map(|file| Self::format_local_media_url(&manifest.id, file, media_base_url))
     }
 
     pub fn build_summary(
@@ -1817,10 +1784,7 @@ mod tests {
             detail.summary.thumbnail_url.as_deref(),
             Some("https://videos.incyclist.com/FR_Landes_preview.png")
         );
-        assert_eq!(
-            detail.video_url.as_deref(),
-            Some("/media/remote-stream/test-route")
-        );
+        assert_eq!(detail.video_url, None);
         assert!(!detail.summary.video_cached_local);
         assert!(!detail.summary.video_optimized_60fps);
 
@@ -1861,7 +1825,7 @@ mod tests {
     }
 
     #[test]
-    fn detail_resolves_zipstream_and_preserves_youtube_urls() {
+    fn detail_returns_none_for_non_local_video_sources() {
         let dir = tempfile::tempdir().expect("tempdir");
         let library = RouteLibrary::new(dir.path().join("routes"));
         let favs = HashSet::new();
@@ -1886,20 +1850,14 @@ mod tests {
             points: Vec::new(),
         };
         let zip_detail = library.build_detail(&zip_manifest, &favs, &[], Some("/media"));
-        assert_eq!(
-            zip_detail.video_url.as_deref(),
-            Some("/media/zip-stream/zipstream-fr-col-de-pennes")
-        );
+        assert_eq!(zip_detail.video_url, None);
         let zip_tauri = library.build_detail(
             &zip_manifest,
             &favs,
             &[],
             Some("http://127.0.0.1:42000/media/"),
         );
-        assert_eq!(
-            zip_tauri.video_url.as_deref(),
-            Some("http://127.0.0.1:42000/media/zip-stream/zipstream-fr-col-de-pennes")
-        );
+        assert_eq!(zip_tauri.video_url, None);
 
         let yt_manifest = RouteManifest {
             id: "yt-alpe-dhuez".to_string(),
@@ -1919,10 +1877,7 @@ mod tests {
             points: Vec::new(),
         };
         let yt_detail = library.build_detail(&yt_manifest, &favs, &[], Some("/media"));
-        assert_eq!(
-            yt_detail.video_url.as_deref(),
-            Some("youtube://X9pjATWhGas?start=24")
-        );
+        assert_eq!(yt_detail.video_url, None);
     }
 
     #[test]

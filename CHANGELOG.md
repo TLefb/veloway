@@ -3,6 +3,14 @@
 Toutes les évolutions notables de **Veloway** sont documentées dans ce fichier.
 Ce projet suit la gestion de version sémantique ([SemVer](https://semver.org/lang/fr/)).
 
+## [1.2.0] - 2026-12-29
+
+### 100 % vidéo locale automatique — zéro streaming, zéro bouton manuel
+- **Suppression totale du streaming** : suppression complète du lecteur YouTube IFrame et des proxys HTTP de streaming (`/media/remote-stream`, `/media/zip-stream`), avec garde stricte côté moteur (`start_ride` refuse toute sortie vidéo sans fichier MP4 local sur disque) et vérification défensive dans `VideoStage`.
+- **Préparation locale 1080p · 60 fps 100 % automatique** : suppression du bouton manuel **« Télécharger en local »**. Au premier clic sur **« Démarrer la sortie »** (ou dès l'installation depuis le catalogue), Veloway télécharge et prépare automatiquement la vidéo en local (`video_60fps.mp4`) avec barre de progression, puis démarre la sortie dès qu'elle est prête. Les départs suivants sont instantanés et hors-ligne.
+- **Annulation fiable et reprise immédiate** : bouton explicite **« Annuler le téléchargement »** pendant la préparation (touche `Échap` protégée contre la perte accidentelle d'un téléchargement), arrêt propre de l'arbre de processus (`taskkill /F /T` sous Windows, groupe de processus sous Unix), sérialisation par parcours, rollback sûr ne supprimant jamais un parcours déjà fonctionnel, et fallback automatique vers `video.mp4` local si le transcodage `ffmpeg` échoue.
+- **Catalogue simplifié 100 % local** : suppression des filtres et libellés « Streaming HD » / « YouTube », remplacés par les filtres cyclisme (`Tous`, `France`, `Montagne`, `Vallonné`, `Plat`) et badges `1080p · Local`, avec téléchargement sans timeout global de 10 min sur les grosses archives Van Gestel.
+
 ## [1.1.0] - 2026-12-29
 
 ### Vidéo 100 % locale 1080p · 60 fps pour tous les circuits & grand durcissement qualité

@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -436,8 +437,8 @@ pub fn curated_catalog_entries() -> Vec<CatalogEntry> {
             distance_m: spec.distance_m,
             elevation_gain_m: spec.elevation_gain_m,
             difficulty: spec.difficulty,
-            codec: "H.264 Streaming".to_string(),
-            size_label: "Streaming HD".to_string(),
+            codec: "H.264 1080p".to_string(),
+            size_label: "Vidéo locale 1080p".to_string(),
             source_name: spec.source_name.to_string(),
             page_url: spec.page_url.to_string(),
             download_url: Some(format!("{}/{}", spec.base_api_url, spec.remote_id)),
@@ -721,8 +722,8 @@ fn parse_incyclist_api_list(
             distance_m,
             elevation_gain_m,
             difficulty,
-            codec: "H.264 Streaming".to_string(),
-            size_label: "Streaming HD".to_string(),
+            codec: "H.264 1080p".to_string(),
+            size_label: "Vidéo locale 1080p".to_string(),
             source_name: source_name.to_string(),
             page_url,
             download_url: Some(format!(
@@ -927,9 +928,7 @@ fn build_manifest_from_incyclist_detail(
         .or_else(|| fallback_video_url.filter(|u| is_playable_mp4_url(u)))
         .map(ToString::to_string)
         .ok_or_else(|| {
-            VelowayError::InvalidRoute(
-                "Aucune URL vidéo MP4 valide pour ce parcours streaming".to_string(),
-            )
+            VelowayError::InvalidRoute("Aucune URL vidéo MP4 valide pour ce parcours".to_string())
         })?;
 
     let preview_url = detail
@@ -2001,7 +2000,75 @@ fn stats_from_explicit_grades(points: &mut [RoutePoint]) -> ElevationStats {
     }
 }
 
-fn extract_zip_route_from_file(archive_path: &Path, dir: &Path) -> Result<ExtractedZipRoute> {
+struct RouteInstallRollbackGuard {
+    library: RouteLibrary,
+    route_id: String,
+    armed: bool,
+}
+
+impl RouteInstallRollbackGuard {
+    fn new(library: &RouteLibrary, route_id: String, armed: bool) -> Self {
+        Self {
+            library: library.clone(),
+            route_id,
+            armed,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RouteInstallRollbackGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.library.delete_route(&self.route_id);
+        }
+    }
+}
+
+fn resolve_catalog_route_id(entry: &CatalogEntry) -> String {
+    if entry.id.starts_with("yt-") {
+        find_french_youtube_spec(&entry.id)
+            .map(|spec| spec.id.to_string())
+            .unwrap_or_else(|| slugify(&entry.id))
+    } else if entry.id.starts_with("zipstream-") {
+        find_zip_stream_spec(&entry.id)
+            .map(|spec| slugify(spec.id))
+            .unwrap_or_else(|| slugify(&entry.id))
+    } else {
+        slugify(&entry.id)
+    }
+}
+
+fn copy_zip_entry_cancellable<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    cancel: &crate::video_cache::RouteCancelToken,
+) -> Result<()> {
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        if cancel.is_cancelled() {
+            return Err(crate::video_cache::route_cancel_error());
+        }
+        let read_bytes = reader.read(&mut buf)?;
+        if read_bytes == 0 {
+            break;
+        }
+        writer.write_all(&buf[..read_bytes])?;
+    }
+    Ok(())
+}
+
+fn extract_zip_route_from_file(
+    archive_path: &Path,
+    dir: &Path,
+    cancel: &crate::video_cache::RouteCancelToken,
+) -> Result<ExtractedZipRoute> {
+    if cancel.is_cancelled() {
+        return Err(crate::video_cache::route_cancel_error());
+    }
     let archive_file = fs::File::open(archive_path)?;
     let mut archive = zip::ZipArchive::new(archive_file)?;
     let mut video_file: Option<String> = None;
@@ -2011,6 +2078,9 @@ fn extract_zip_route_from_file(archive_path: &Path, dir: &Path) -> Result<Extrac
     let mut xml_duration_sec: Option<f64> = None;
 
     for idx in 0..archive.len() {
+        if cancel.is_cancelled() {
+            return Err(crate::video_cache::route_cancel_error());
+        }
         let mut file = archive.by_index(idx)?;
         if file.is_dir() {
             continue;
@@ -2020,7 +2090,7 @@ fn extract_zip_route_from_file(archive_path: &Path, dir: &Path) -> Result<Extrac
         if lower.ends_with(".mp4") || lower.ends_with(".mkv") || lower.ends_with(".webm") {
             let target = dir.join("video.mp4");
             let mut out = fs::File::create(&target)?;
-            std::io::copy(&mut file, &mut out)?;
+            copy_zip_entry_cancellable(&mut file, &mut out, cancel)?;
             video_file = Some("video.mp4".to_string());
         } else if thumbnail_file.is_none()
             && (lower.ends_with(".jpg")
@@ -2037,7 +2107,7 @@ fn extract_zip_route_from_file(archive_path: &Path, dir: &Path) -> Result<Extrac
             };
             let fname = format!("thumb.{ext}");
             let mut out = fs::File::create(dir.join(&fname))?;
-            std::io::copy(&mut file, &mut out)?;
+            copy_zip_entry_cancellable(&mut file, &mut out, cancel)?;
             thumbnail_file = Some(fname);
         } else if lower.ends_with(".epm") || lower.ends_with(".xml") {
             let mut text = String::new();
@@ -2092,6 +2162,60 @@ async fn resolve_vangestel_zip_and_thumb(
     Ok((zip_url, thumb_url))
 }
 
+async fn finalize_catalog_local_video<F>(
+    entry_id: &str,
+    entry_name: &str,
+    manifest_id: &str,
+    library: &RouteLibrary,
+    cancel: &crate::video_cache::RouteCancelToken,
+    on_progress: &F,
+) -> Result<RouteManifest>
+where
+    F: Fn(DownloadProgress) + Send + Sync,
+{
+    if cancel.is_cancelled() {
+        return Err(crate::video_cache::route_cancel_error());
+    }
+
+    on_progress(DownloadProgress {
+        catalog_id: entry_id.to_string(),
+        status: DownloadStatus::Downloading,
+        progress_pct: 10.0,
+        message: format!("Téléchargement de la vidéo locale de {entry_name}…"),
+    });
+
+    let catalog_id_owned = entry_id.to_string();
+    let updated = crate::video_cache::cache_and_optimize_route_video_locked(
+        library,
+        manifest_id,
+        cancel,
+        move |mut progress| {
+            if matches!(
+                progress.status,
+                DownloadStatus::Error | DownloadStatus::Ready
+            ) {
+                return;
+            }
+            progress.catalog_id = catalog_id_owned.clone();
+            progress.progress_pct = 10.0 + (progress.progress_pct.clamp(0.0, 100.0) * 0.9);
+            on_progress(progress);
+        },
+    )
+    .await?;
+
+    if cancel.is_cancelled() {
+        return Err(crate::video_cache::route_cancel_error());
+    }
+
+    on_progress(DownloadProgress {
+        catalog_id: entry_id.to_string(),
+        status: DownloadStatus::Ready,
+        progress_pct: 100.0,
+        message: "Parcours local prêt".to_string(),
+    });
+    Ok(updated)
+}
+
 pub async fn install_catalog_entry<F>(
     entry: &CatalogEntry,
     library: &RouteLibrary,
@@ -2100,34 +2224,118 @@ pub async fn install_catalog_entry<F>(
 where
     F: Fn(DownloadProgress) + Send + Sync,
 {
+    let cancel_guard = crate::video_cache::begin_route_operation(&entry.id);
+    let cancel = cancel_guard.token();
+    install_catalog_entry_with_cancel(entry, library, &cancel, on_progress).await
+}
+
+pub async fn install_catalog_entry_with_cancel<F>(
+    entry: &CatalogEntry,
+    library: &RouteLibrary,
+    cancel: &crate::video_cache::RouteCancelToken,
+    on_progress: F,
+) -> Result<RouteManifest>
+where
+    F: Fn(DownloadProgress) + Send + Sync,
+{
+    let error_emitted = AtomicBool::new(false);
+    let tracked_progress = |progress: DownloadProgress| {
+        if progress.status == DownloadStatus::Error {
+            error_emitted.store(true, Ordering::Release);
+        }
+        on_progress(progress);
+    };
+
+    let result = install_catalog_entry_inner(entry, library, cancel, &tracked_progress).await;
+    if let Err(ref err) = result {
+        if !error_emitted.swap(true, Ordering::AcqRel) {
+            on_progress(DownloadProgress {
+                catalog_id: entry.id.clone(),
+                status: DownloadStatus::Error,
+                progress_pct: 0.0,
+                message: err.to_string(),
+            });
+        }
+    }
+    result
+}
+
+async fn install_catalog_entry_inner<F>(
+    entry: &CatalogEntry,
+    library: &RouteLibrary,
+    cancel: &crate::video_cache::RouteCancelToken,
+    on_progress: &F,
+) -> Result<RouteManifest>
+where
+    F: Fn(DownloadProgress) + Send + Sync,
+{
+    if cancel.is_cancelled() {
+        return Err(crate::video_cache::route_cancel_error());
+    }
+
+    let route_id = resolve_catalog_route_id(entry);
+    let op_lock = crate::video_cache::route_operation_lock(&route_id);
+    let _op_guard = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(crate::video_cache::route_cancel_error()),
+        guard = op_lock.lock() => guard,
+    };
+    if cancel.is_cancelled() {
+        return Err(crate::video_cache::route_cancel_error());
+    }
+
+    let existed_before = library.manifest_path(&route_id).exists();
+    let mut rollback_guard =
+        RouteInstallRollbackGuard::new(library, route_id.clone(), !existed_before);
+
+    if existed_before {
+        if let Ok(existing) = library.load_manifest(&route_id) {
+            let existing_dir = library.route_dir(&existing.id);
+            let has_local_video = existing
+                .video_file
+                .as_deref()
+                .is_some_and(|file| existing_dir.join(file).is_file());
+            if has_local_video {
+                let updated = finalize_catalog_local_video(
+                    &entry.id,
+                    &entry.name,
+                    &existing.id,
+                    library,
+                    cancel,
+                    on_progress,
+                )
+                .await?;
+                rollback_guard.disarm();
+                return Ok(updated);
+            }
+        }
+    }
+
     if entry.id.starts_with("zipstream-") {
         let spec = find_zip_stream_spec(&entry.id)
             .ok_or_else(|| VelowayError::CatalogNotFound(entry.id.clone()))?;
         on_progress(DownloadProgress {
             catalog_id: entry.id.clone(),
             status: DownloadStatus::Downloading,
-            progress_pct: 25.0,
-            message: format!("Indexation du flux HD de {}…", entry.name),
+            progress_pct: 5.0,
+            message: format!("Préparation du parcours {}…", entry.name),
         });
-        let manifest = match install_remote_zip_stream_route(spec, library).await {
-            Ok(m) => m,
-            Err(err) => {
-                on_progress(DownloadProgress {
-                    catalog_id: entry.id.clone(),
-                    status: DownloadStatus::Error,
-                    progress_pct: 0.0,
-                    message: err.to_string(),
-                });
-                return Err(err);
-            }
-        };
-        on_progress(DownloadProgress {
-            catalog_id: entry.id.clone(),
-            status: DownloadStatus::Ready,
-            progress_pct: 100.0,
-            message: "Parcours streaming HD prêt".to_string(),
-        });
-        return Ok(manifest);
+        let manifest = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(crate::video_cache::route_cancel_error()),
+            res = install_remote_zip_stream_route(spec, library) => res,
+        }?;
+        let updated = finalize_catalog_local_video(
+            &entry.id,
+            &entry.name,
+            &manifest.id,
+            library,
+            cancel,
+            on_progress,
+        )
+        .await?;
+        rollback_guard.disarm();
+        return Ok(updated);
     }
 
     if entry.id.starts_with("yt-") {
@@ -2136,28 +2344,25 @@ where
         on_progress(DownloadProgress {
             catalog_id: entry.id.clone(),
             status: DownloadStatus::Downloading,
-            progress_pct: 25.0,
-            message: format!("Téléchargement du tracé et relief SRTM de {}…", entry.name),
+            progress_pct: 5.0,
+            message: format!("Téléchargement du tracé et relief de {}…", entry.name),
         });
-        let manifest = match install_youtube_hd_route(spec, library).await {
-            Ok(m) => m,
-            Err(err) => {
-                on_progress(DownloadProgress {
-                    catalog_id: entry.id.clone(),
-                    status: DownloadStatus::Error,
-                    progress_pct: 0.0,
-                    message: err.to_string(),
-                });
-                return Err(err);
-            }
-        };
-        on_progress(DownloadProgress {
-            catalog_id: entry.id.clone(),
-            status: DownloadStatus::Ready,
-            progress_pct: 100.0,
-            message: "Parcours vidéo HD prêt".to_string(),
-        });
-        return Ok(manifest);
+        let manifest = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(crate::video_cache::route_cancel_error()),
+            res = install_youtube_hd_route(spec, library) => res,
+        }?;
+        let updated = finalize_catalog_local_video(
+            &entry.id,
+            &entry.name,
+            &manifest.id,
+            library,
+            cancel,
+            on_progress,
+        )
+        .await?;
+        rollback_guard.disarm();
+        return Ok(updated);
     }
 
     if entry.id.starts_with("incyclist-") || entry.id.starts_with("meisterlampe-") {
@@ -2167,38 +2372,33 @@ where
         on_progress(DownloadProgress {
             catalog_id: entry.id.clone(),
             status: DownloadStatus::Downloading,
-            progress_pct: 25.0,
-            message: format!("Récupération du profil et du flux HD de {}…", entry.name),
+            progress_pct: 5.0,
+            message: format!("Récupération du profil de {}…", entry.name),
         });
-        let manifest = match install_incyclist_api_route(
-            detail_url,
+        let manifest = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(crate::video_cache::route_cancel_error()),
+            res = install_incyclist_api_route(
+                detail_url,
+                &entry.id,
+                &entry.name,
+                &entry.country,
+                known_video_url_for_id(&entry.id),
+                known_preview_url_for_id(&entry.id),
+                library,
+            ) => res,
+        }?;
+        let updated = finalize_catalog_local_video(
             &entry.id,
             &entry.name,
-            &entry.country,
-            known_video_url_for_id(&entry.id),
-            known_preview_url_for_id(&entry.id),
+            &manifest.id,
             library,
+            cancel,
+            on_progress,
         )
-        .await
-        {
-            Ok(m) => m,
-            Err(err) => {
-                on_progress(DownloadProgress {
-                    catalog_id: entry.id.clone(),
-                    status: DownloadStatus::Error,
-                    progress_pct: 0.0,
-                    message: err.to_string(),
-                });
-                return Err(err);
-            }
-        };
-        on_progress(DownloadProgress {
-            catalog_id: entry.id.clone(),
-            status: DownloadStatus::Ready,
-            progress_pct: 100.0,
-            message: "Parcours streaming HD prêt".to_string(),
-        });
-        return Ok(manifest);
+        .await?;
+        rollback_guard.disarm();
+        return Ok(updated);
     }
 
     let mut resolved_zip_url = entry.download_url.clone();
@@ -2216,24 +2416,20 @@ where
             .timeout(Duration::from_secs(15))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        match resolve_vangestel_zip_and_thumb(&scrape_client, &entry.page_url).await {
-            Ok((zip_url, thumb_url)) => {
-                resolved_zip_url = Some(zip_url);
-                scraped_thumb_url = thumb_url;
-            }
-            Err(err) => {
-                on_progress(DownloadProgress {
-                    catalog_id: entry.id.clone(),
-                    status: DownloadStatus::Error,
-                    progress_pct: 0.0,
-                    message: err.to_string(),
-                });
-                return Err(err);
-            }
-        }
+        let (zip_url, thumb_url) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(crate::video_cache::route_cancel_error()),
+            res = resolve_vangestel_zip_and_thumb(&scrape_client, &entry.page_url) => res,
+        }?;
+        resolved_zip_url = Some(zip_url);
+        scraped_thumb_url = thumb_url;
     }
 
     if let Some(ref download_url) = resolved_zip_url {
+        if cancel.is_cancelled() {
+            return Err(crate::video_cache::route_cancel_error());
+        }
+
         on_progress(DownloadProgress {
             catalog_id: entry.id.clone(),
             status: DownloadStatus::Downloading,
@@ -2243,23 +2439,23 @@ where
 
         let client = reqwest::Client::builder()
             .user_agent("Veloway/0.1 (indoor cycling simulator)")
-            .timeout(Duration::from_secs(600))
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(30))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
-        let resp = client.get(download_url).send().await?;
+        let resp = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(crate::video_cache::route_cancel_error()),
+            res = client.get(download_url).send() => res.map_err(VelowayError::from),
+        }?;
         if !resp.status().is_success() {
-            let msg = format!("Échec du téléchargement (HTTP {})", resp.status());
-            on_progress(DownloadProgress {
-                catalog_id: entry.id.clone(),
-                status: DownloadStatus::Error,
-                progress_pct: 0.0,
-                message: msg.clone(),
-            });
-            return Err(VelowayError::InvalidRoute(msg));
+            return Err(VelowayError::InvalidRoute(format!(
+                "Échec du téléchargement (HTTP {})",
+                resp.status()
+            )));
         }
 
-        let route_id = slugify(&entry.id);
         let dir = library.route_dir(&route_id);
         fs::create_dir_all(&dir)?;
         let archive_tmp_path = dir.join("archive.zip.tmp");
@@ -2270,8 +2466,21 @@ where
         let mut stream = resp.bytes_stream();
         {
             let mut tmp_file = tokio::fs::File::create(&archive_tmp_path).await?;
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk?;
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(crate::video_cache::route_cancel_error());
+                }
+                let next_chunk = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        return Err(crate::video_cache::route_cancel_error());
+                    }
+                    item = stream.next() => item,
+                };
+                let Some(chunk_res) = next_chunk else {
+                    break;
+                };
+                let chunk = chunk_res?;
                 received += chunk.len() as u64;
                 tmp_file.write_all(&chunk).await?;
                 if total_bytes > 0 {
@@ -2287,6 +2496,10 @@ where
             tmp_file.flush().await?;
         }
 
+        if cancel.is_cancelled() {
+            return Err(crate::video_cache::route_cancel_error());
+        }
+
         on_progress(DownloadProgress {
             catalog_id: entry.id.clone(),
             status: DownloadStatus::Extracting,
@@ -2296,13 +2509,30 @@ where
 
         let archive_for_extract = archive_tmp_path.clone();
         let dir_for_extract = dir.clone();
-        let extracted = tokio::task::spawn_blocking(move || {
-            extract_zip_route_from_file(&archive_for_extract, &dir_for_extract)
-        })
-        .await
-        .map_err(|err| VelowayError::InvalidRoute(format!("Échec d'extraction ZIP : {err}")))??;
+        let cancel_for_extract = cancel.clone();
+        let extract_handle = tokio::task::spawn_blocking(move || {
+            extract_zip_route_from_file(&archive_for_extract, &dir_for_extract, &cancel_for_extract)
+        });
+        let extract_join = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(crate::video_cache::route_cancel_error()),
+            res = extract_handle => res,
+        };
+        let extracted = match extract_join {
+            Ok(Ok(data)) => data,
+            Ok(Err(err)) => return Err(err),
+            Err(join_err) => {
+                return Err(VelowayError::InvalidRoute(format!(
+                    "Échec d'extraction ZIP : {join_err}"
+                )));
+            }
+        };
 
         let _ = fs::remove_file(&archive_tmp_path);
+
+        if cancel.is_cancelled() {
+            return Err(crate::video_cache::route_cancel_error());
+        }
 
         let mut video_file = extracted.video_file;
         let mut thumbnail_file = extracted.thumbnail_file;
@@ -2321,27 +2551,53 @@ where
         };
         let distance_m = points.last().map(|p| p.dist_m).unwrap_or(entry.distance_m);
 
+        let ffmpeg_available = if video_file.is_some() {
+            let tools_dir = crate::video_cache::tools_dir_for_routes(library.routes_dir());
+            let mut provision_progress = |mut p: DownloadProgress| {
+                p.catalog_id = entry.id.clone();
+                p.progress_pct = 85.0 + (p.progress_pct.clamp(0.0, 10.0) * 0.2);
+                on_progress(p);
+            };
+            let (ffmpeg_bin, _) = crate::video_cache::resolve_or_provision_ffmpeg(
+                &tools_dir,
+                &entry.id,
+                cancel,
+                &mut provision_progress,
+            )
+            .await;
+            if cancel.is_cancelled() {
+                return Err(crate::video_cache::route_cancel_error());
+            }
+            ffmpeg_bin.is_some()
+        } else {
+            false
+        };
+
         if let Some(raw_video_name) = video_file.as_deref() {
             if !points.iter().any(|p| p.video_sec.is_some()) {
                 let raw_video_path = dir.join(raw_video_name);
                 let actual_duration = match extracted.xml_duration_sec {
                     Some(d) => Some(d),
                     None => {
-                        crate::video_cache::probe_video_duration_secs(
+                        crate::video_cache::probe_video_duration_secs_with_cancel(
                             library.routes_dir(),
                             &raw_video_path,
+                            &route_id,
+                            cancel,
                         )
                         .await
                     }
                 };
+                if cancel.is_cancelled() {
+                    return Err(crate::video_cache::route_cancel_error());
+                }
                 let duration_sec = actual_duration.unwrap_or_else(|| (distance_m / 6.5).max(60.0));
                 assign_slope_weighted_video_times(&mut points, duration_sec);
             }
         }
 
         if let Some(raw_video_name) = video_file.as_deref() {
-            let tools_dir = crate::video_cache::tools_dir_for_routes(library.routes_dir());
-            if crate::video_cache::is_ffmpeg_available_in(&tools_dir) {
+            if ffmpeg_available {
                 let raw_video_path = dir.join(raw_video_name);
                 let estimated_duration_sec = points
                     .iter()
@@ -2350,19 +2606,40 @@ where
                     .filter(|&d| d.is_finite() && d > 1.0)
                     .unwrap_or(1800.0);
                 let mut forward_progress = |p: DownloadProgress| on_progress(p);
-                let optimized_name = crate::video_cache::optimize_local_video_file(
+                let optimized_res = crate::video_cache::optimize_local_video_file_with_cancel(
                     &raw_video_path,
                     &dir,
                     estimated_duration_sec,
                     &entry.id,
-                    85.0,
+                    87.0,
                     99.0,
+                    cancel,
                     &mut forward_progress,
                 )
-                .await?;
-                let _ = fs::remove_file(&raw_video_path);
-                video_file = Some(optimized_name);
+                .await;
+                match optimized_res {
+                    Ok(optimized_name) => {
+                        if optimized_name != raw_video_name {
+                            let _ = fs::remove_file(&raw_video_path);
+                        }
+                        video_file = Some(optimized_name);
+                    }
+                    Err(err) => {
+                        if cancel.is_cancelled() {
+                            return Err(crate::video_cache::route_cancel_error());
+                        }
+                        tracing::warn!(
+                            route_id = %route_id,
+                            error = %err,
+                            "video optimization failed after ZIP extraction, keeping raw local MP4"
+                        );
+                    }
+                }
             }
+        }
+
+        if cancel.is_cancelled() {
+            return Err(crate::video_cache::route_cancel_error());
         }
 
         if thumbnail_file.is_none() {
@@ -2404,27 +2681,21 @@ where
             fs::write(dir.join("thumb.svg"), svg)?;
         }
         library.save_manifest(&manifest)?;
+        rollback_guard.disarm();
 
         on_progress(DownloadProgress {
             catalog_id: entry.id.clone(),
             status: DownloadStatus::Ready,
             progress_pct: 100.0,
-            message: "Parcours installé".to_string(),
+            message: "Parcours local prêt".to_string(),
         });
         return Ok(manifest);
     }
 
-    let msg = format!(
+    Err(VelowayError::InvalidRoute(format!(
         "Aucune source vidéo téléchargeable disponible pour {}",
         entry.name
-    );
-    on_progress(DownloadProgress {
-        catalog_id: entry.id.clone(),
-        status: DownloadStatus::Error,
-        progress_pct: 0.0,
-        message: msg.clone(),
-    });
-    Err(VelowayError::InvalidRoute(msg))
+    )))
 }
 
 #[cfg(test)]
@@ -2530,8 +2801,8 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].id, "incyclist-ddd");
         assert_eq!(entries[0].country, "France");
-        assert_eq!(entries[0].codec, "H.264 Streaming");
-        assert_eq!(entries[0].size_label, "Streaming HD");
+        assert_eq!(entries[0].codec, "H.264 1080p");
+        assert_eq!(entries[0].size_label, "Vidéo locale 1080p");
         assert_eq!(
             entries[0].download_url.as_deref(),
             Some("https://dlws.incyclist.com/api/v1/routes/ddd")
@@ -2872,7 +3143,8 @@ mod tests {
         let entries = curated_catalog_entries();
         assert_eq!(entries.len(), 17);
         assert!(entries.iter().all(|e| !e.id.starts_with("preset-")));
-        assert!(entries.iter().all(|e| e.codec == "H.264 Streaming"));
+        assert!(entries.iter().all(|e| e.codec == "H.264 1080p"));
+        assert!(entries.iter().all(|e| e.size_label == "Vidéo locale 1080p"));
         assert!(entries.iter().all(|e| e.download_url.is_some()));
         assert_eq!(entries[0].name, "Col de Pennes — Double ascension");
         assert_eq!(entries[1].name, "Le Petit Menglonnais — Vercors");
@@ -2976,5 +3248,334 @@ mod tests {
             None,
         );
         assert!(matches!(res, Err(VelowayError::InvalidRoute(_))));
+    }
+
+    #[tokio::test]
+    async fn install_catalog_entry_incyclist_downloads_video_locally_and_rolls_back_on_error() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let library = RouteLibrary::new(dir.path().join("routes"));
+        let has_ffmpeg = crate::video_cache::is_ffmpeg_available();
+        let mp4_bytes: Vec<u8> = if has_ffmpeg {
+            let sample = dir.path().join("incyclist_sample.mp4");
+            let status = std::process::Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=duration=1:size=320x180:rate=25",
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                ])
+                .arg(&sample)
+                .status()
+                .expect("generate sample mp4");
+            assert!(status.success());
+            std::fs::read(&sample).expect("read sample mp4")
+        } else {
+            b"fake-incyclist-mp4-data".to_vec()
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mp4_for_server = mp4_bytes.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req = [0u8; 2048];
+                let n = stream.read(&mut req).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&req[..n]);
+                let path = req_text
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if path == "/routes/ok" {
+                    let body = format!(
+                        r#"{{
+                            "title": "Test Local Climb",
+                            "distance": 400,
+                            "elevation": 20,
+                            "country": "FR",
+                            "decoded": [
+                                {{ "lat": 44.660, "lng": 5.420, "elevation": 500.0, "routeDistance": 0.0 }},
+                                {{ "lat": 44.662, "lng": 5.422, "elevation": 520.0, "routeDistance": 400.0 }}
+                            ],
+                            "video": {{
+                                "url": "http://{addr}/media/ok.mp4",
+                                "mappings": [
+                                    {{ "time": 0.0, "distance": 0.0 }},
+                                    {{ "time": 1.0, "distance": 400.0 }}
+                                ]
+                            }}
+                        }}"#
+                    );
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(body.as_bytes()).await;
+                } else if path == "/media/ok.mp4" {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        mp4_for_server.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&mp4_for_server).await;
+                } else if path == "/routes/broken" {
+                    let body = format!(
+                        r#"{{
+                            "title": "Test Broken Video",
+                            "distance": 400,
+                            "elevation": 20,
+                            "country": "FR",
+                            "decoded": [
+                                {{ "lat": 44.660, "lng": 5.420, "elevation": 500.0, "routeDistance": 0.0 }},
+                                {{ "lat": 44.662, "lng": 5.422, "elevation": 520.0, "routeDistance": 400.0 }}
+                            ],
+                            "video": {{
+                                "url": "http://{addr}/media/missing.mp4",
+                                "mappings": [
+                                    {{ "time": 0.0, "distance": 0.0 }},
+                                    {{ "time": 1.0, "distance": 400.0 }}
+                                ]
+                            }}
+                        }}"#
+                    );
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(body.as_bytes()).await;
+                } else {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            }
+        });
+
+        let ok_entry = CatalogEntry {
+            id: "incyclist-ok-local".to_string(),
+            name: "Test Local Climb".to_string(),
+            region: "Alpes".to_string(),
+            country: "France".to_string(),
+            distance_m: 400.0,
+            elevation_gain_m: 20.0,
+            difficulty: Difficulty::Plat,
+            codec: "H.264 1080p".to_string(),
+            size_label: "Vidéo locale 1080p".to_string(),
+            source_name: "Incyclist RLV".to_string(),
+            page_url: format!("http://{addr}/routes/ok"),
+            download_url: Some(format!("http://{addr}/routes/ok")),
+            installed: false,
+        };
+
+        let events: Arc<Mutex<Vec<DownloadProgress>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let manifest = install_catalog_entry(&ok_entry, &library, move |p| {
+            events_cb.lock().unwrap_or_else(|e| e.into_inner()).push(p);
+        })
+        .await
+        .expect("install local incyclist route");
+
+        let expected_file = if has_ffmpeg {
+            "video_60fps.mp4"
+        } else {
+            "video.mp4"
+        };
+        assert_eq!(manifest.video_file.as_deref(), Some(expected_file));
+        assert!(library
+            .route_dir(&manifest.id)
+            .join(expected_file)
+            .is_file());
+        {
+            let recorded = events.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(recorded
+                .iter()
+                .all(|p| p.catalog_id == "incyclist-ok-local"));
+            assert!(recorded
+                .iter()
+                .any(|p| p.progress_pct >= 10.0 && p.progress_pct < 100.0));
+            assert_eq!(
+                recorded.last().map(|p| p.status),
+                Some(DownloadStatus::Ready)
+            );
+        }
+
+        let broken_entry = CatalogEntry {
+            id: "incyclist-broken-local".to_string(),
+            download_url: Some(format!("http://{addr}/routes/broken")),
+            ..ok_entry
+        };
+        let err_events: Arc<Mutex<Vec<DownloadProgress>>> = Arc::new(Mutex::new(Vec::new()));
+        let err_events_cb = Arc::clone(&err_events);
+        let err = install_catalog_entry(&broken_entry, &library, move |p| {
+            err_events_cb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(p);
+        })
+        .await
+        .expect_err("broken video download must fail");
+        assert!(err.to_string().contains("404"));
+        assert!(!library.route_dir("incyclist-broken-local").exists());
+        {
+            let recorded = err_events.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                recorded.last().map(|p| p.status),
+                Some(DownloadStatus::Error)
+            );
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn early_cancel_on_begin_route_operation_aborts_install_cleanly() {
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let library = RouteLibrary::new(dir.path().join("routes"));
+        let entry = CatalogEntry {
+            id: "incyclist-early-cancel".to_string(),
+            name: "Early Cancel Route".to_string(),
+            region: "Alpes".to_string(),
+            country: "France".to_string(),
+            distance_m: 1000.0,
+            elevation_gain_m: 50.0,
+            difficulty: Difficulty::Plat,
+            codec: "H.264 1080p".to_string(),
+            size_label: "Vidéo locale 1080p".to_string(),
+            source_name: "Incyclist RLV".to_string(),
+            page_url: "http://127.0.0.1:9/unused".to_string(),
+            download_url: Some("http://127.0.0.1:9/unused".to_string()),
+            installed: false,
+        };
+
+        let cancel_guard = crate::video_cache::begin_route_operation(&entry.id);
+        crate::video_cache::cancel_route_video_download(&entry.id);
+        assert!(cancel_guard.is_cancelled());
+
+        let events: Arc<Mutex<Vec<DownloadProgress>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let cancel_token = cancel_guard.token();
+        let err = install_catalog_entry_with_cancel(&entry, &library, &cancel_token, move |p| {
+            events_cb.lock().unwrap_or_else(|e| e.into_inner()).push(p);
+        })
+        .await
+        .expect_err("early cancelled install must fail");
+
+        assert!(err.to_string().contains("Téléchargement annulé."));
+        assert!(!library.route_dir("incyclist-early-cancel").exists());
+        let recorded = events.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            recorded.last().map(|p| p.status),
+            Some(DownloadStatus::Error)
+        );
+    }
+
+    #[tokio::test]
+    async fn reinstalling_existing_route_with_local_video_never_wipes_video_on_cancel_or_ready() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let library = RouteLibrary::new(dir.path().join("routes"));
+        let route_id = "incyclist-existing-safe";
+        let route_dir = library.route_dir(route_id);
+        std::fs::create_dir_all(&route_dir).expect("mkdir route");
+        std::fs::write(route_dir.join("video_60fps.mp4"), b"existing-60fps-bytes")
+            .expect("write existing 60fps");
+
+        let existing_manifest = RouteManifest {
+            id: route_id.to_string(),
+            name: "Existing Local Route".to_string(),
+            region: "Alpes".to_string(),
+            country: "France".to_string(),
+            visual_mode: VisualMode::Video,
+            distance_m: 1000.0,
+            elevation_gain_m: 50.0,
+            max_grade_pct: 5.0,
+            avg_grade_pct: 2.5,
+            difficulty: Difficulty::Plat,
+            video_file: Some("video_60fps.mp4".to_string()),
+            video_url: Some("http://127.0.0.1:9/unreachable.mp4".to_string()),
+            thumbnail_file: None,
+            thumbnail_url: None,
+            points: vec![
+                RoutePoint {
+                    dist_m: 0.0,
+                    lat: 45.0,
+                    lon: 6.0,
+                    alt_m: 500.0,
+                    grade_pct: 2.5,
+                    bearing_deg: 0.0,
+                    video_sec: Some(0.0),
+                    pano_url: None,
+                },
+                RoutePoint {
+                    dist_m: 1000.0,
+                    lat: 45.01,
+                    lon: 6.0,
+                    alt_m: 525.0,
+                    grade_pct: 2.5,
+                    bearing_deg: 0.0,
+                    video_sec: Some(60.0),
+                    pano_url: None,
+                },
+            ],
+        };
+        library
+            .save_manifest(&existing_manifest)
+            .expect("save existing manifest");
+
+        let entry = CatalogEntry {
+            id: route_id.to_string(),
+            name: "Existing Local Route".to_string(),
+            region: "Alpes".to_string(),
+            country: "France".to_string(),
+            distance_m: 1000.0,
+            elevation_gain_m: 50.0,
+            difficulty: Difficulty::Plat,
+            codec: "H.264 1080p".to_string(),
+            size_label: "Vidéo locale 1080p".to_string(),
+            source_name: "Incyclist RLV".to_string(),
+            page_url: "http://127.0.0.1:9/unreachable".to_string(),
+            download_url: Some("http://127.0.0.1:9/unreachable".to_string()),
+            installed: true,
+        };
+
+        let cancel_guard = crate::video_cache::begin_route_operation(route_id);
+        crate::video_cache::cancel_route_video_download(route_id);
+        let cancel_token = cancel_guard.token();
+        let cancel_err = install_catalog_entry_with_cancel(&entry, &library, &cancel_token, |_| {})
+            .await
+            .expect_err("cancelled reinstall must return Err");
+        assert!(cancel_err.to_string().contains("Téléchargement annulé."));
+        assert!(library.manifest_path(route_id).is_file());
+        assert_eq!(
+            std::fs::read(route_dir.join("video_60fps.mp4")).expect("existing video intact"),
+            b"existing-60fps-bytes"
+        );
+        drop(cancel_guard);
+
+        let updated = install_catalog_entry(&entry, &library, |_| {})
+            .await
+            .expect("reinstall of already-optimized route must return Ready without network");
+        assert_eq!(updated.video_file.as_deref(), Some("video_60fps.mp4"));
+        assert_eq!(
+            std::fs::read(route_dir.join("video_60fps.mp4")).expect("existing video still intact"),
+            b"existing-60fps-bytes"
+        );
     }
 }

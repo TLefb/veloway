@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -17,6 +17,8 @@ const screenshotDir =
 fs.mkdirSync(screenshotDir, { recursive: true });
 
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "veloway-e2e-"));
+const mockVideoDir = fs.mkdtempSync(path.join(os.tmpdir(), "veloway-mock-video-"));
+const mockVideoPath = path.join(mockVideoDir, "test-ride.mp4");
 const port = 3864;
 const baseUrl = `http://127.0.0.1:${port}`;
 
@@ -37,6 +39,29 @@ function findHeadlessChrome() {
   return undefined;
 }
 
+function generateMockMp4(outputPath) {
+  execFileSync(
+    "ffmpeg",
+    [
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      "testsrc2=duration=30:size=1280x720:rate=30",
+      "-c:v",
+      "libx264",
+      "-pix_fmt",
+      "yuv420p",
+      "-movflags",
+      "+faststart",
+      outputPath,
+    ],
+    { stdio: "pipe" }
+  );
+  const stat = fs.statSync(outputPath);
+  assert(stat.size > 10000, `Generated mock MP4 is unexpectedly small: ${stat.size}B`);
+}
+
 async function waitForServer(url, timeoutMs = 60000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -50,6 +75,9 @@ async function waitForServer(url, timeoutMs = 60000) {
   }
   throw new Error(`Server at ${url} did not become ready in ${timeoutMs}ms`);
 }
+
+generateMockMp4(mockVideoPath);
+const mockVideoBuffer = fs.readFileSync(mockVideoPath);
 
 const serverProc = spawn(
   path.join(repoRoot, "target", "debug", "veloway-cli"),
@@ -73,7 +101,96 @@ const serverProc = spawn(
 
 let browser;
 let homyServer;
+let mockVideoServer;
 try {
+  let mockVideoDownloads = 0;
+  let mockSlowVideoDownloads = 0;
+  mockVideoServer = http.createServer((req, res) => {
+    if (
+      (req.url === "/test-ride.mp4" || req.url === "/slow-ride.mp4") &&
+      (req.method === "GET" || req.method === "HEAD")
+    ) {
+      const isSlow = req.url === "/slow-ride.mp4";
+      const totalSize = mockVideoBuffer.length;
+      const rangeHeader = req.headers.range;
+      if (req.method === "GET") {
+        if (isSlow) {
+          mockSlowVideoDownloads += 1;
+        } else {
+          mockVideoDownloads += 1;
+        }
+      }
+      let slice = mockVideoBuffer;
+      let statusCode = 200;
+      const headers = {
+        "Content-Type": "video/mp4",
+        "Accept-Ranges": "bytes",
+      };
+      if (rangeHeader && rangeHeader.startsWith("bytes=")) {
+        const parts = rangeHeader.replace("bytes=", "").split("-");
+        const start = Number.parseInt(parts[0], 10);
+        const end = parts[1] ? Number.parseInt(parts[1], 10) : totalSize - 1;
+        const clampedStart = Number.isFinite(start) ? Math.max(0, start) : 0;
+        const clampedEnd = Number.isFinite(end) ? Math.min(totalSize - 1, end) : totalSize - 1;
+        slice = mockVideoBuffer.subarray(clampedStart, clampedEnd + 1);
+        statusCode = 206;
+        headers["Content-Range"] = `bytes ${clampedStart}-${clampedEnd}/${totalSize}`;
+      }
+      headers["Content-Length"] = String(slice.length);
+      res.writeHead(statusCode, headers);
+      if (req.method === "HEAD") {
+        res.end();
+        return;
+      }
+      if (!isSlow) {
+        res.end(slice);
+        return;
+      }
+      const chunkSize = Math.max(8192, Math.min(65536, Math.floor(slice.length / 40)));
+      let offset = 0;
+      let timer = null;
+      const cleanup = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      };
+      const sendNextChunk = () => {
+        if (res.destroyed || res.writableEnded) {
+          cleanup();
+          return;
+        }
+        if (offset >= slice.length) {
+          cleanup();
+          res.end();
+          return;
+        }
+        const nextEnd = Math.min(slice.length, offset + chunkSize);
+        const chunk = slice.subarray(offset, nextEnd);
+        offset = nextEnd;
+        res.write(chunk);
+        if (offset >= slice.length) {
+          cleanup();
+          res.end();
+          return;
+        }
+        timer = setTimeout(sendNextChunk, 150);
+      };
+      req.on("close", cleanup);
+      res.on("close", cleanup);
+      res.on("error", cleanup);
+      sendNextChunk();
+      return;
+    }
+    res.writeHead(404, { "Content-Type": "text/plain" });
+    res.end("Not found");
+  });
+  await new Promise((resolve) => mockVideoServer.listen(0, "127.0.0.1", resolve));
+  const mockVideoAddress = mockVideoServer.address();
+  const mockVideoUrl = `http://127.0.0.1:${mockVideoAddress.port}/test-ride.mp4`;
+  const mockSlowVideoUrl = `http://127.0.0.1:${mockVideoAddress.port}/slow-ride.mp4`;
+  console.log(`MOCK_VIDEO_SERVER_OK: ${mockVideoUrl} (${mockVideoBuffer.length}B)`);
+
   const homyReceived = [];
   homyServer = http.createServer((req, res) => {
     const chunks = [];
@@ -108,6 +225,7 @@ try {
 
   const sysCaps = await fetch(`${baseUrl}/api/system/capabilities`).then((r) => r.json());
   assert.equal(typeof sysCaps.ffmpegAvailable, "boolean", "System capabilities must report ffmpegAvailable");
+  assert.equal(sysCaps.ffmpegAvailable, true, "Expected ffmpegAvailable to be true for 1080p60 optimization");
   assert.equal(sysCaps.appVersion, expectedAppVersion, `Expected appVersion ${expectedAppVersion}, got ${sysCaps.appVersion}`);
   assert.equal(sysCaps.updaterSupported, false, `Expected updaterSupported false in web server mode, got ${sysCaps.updaterSupported}`);
   const updateCheck = await fetch(`${baseUrl}/api/system/update-check`).then((r) => r.json());
@@ -148,6 +266,75 @@ try {
     `STARTER_LIBRARY_OK: ${routes.length} real HD video routes ready (${franceStarterCount} in France)`
   );
 
+  const landesRoute = routes.find((r) => r.name.includes("Landes de Gascogne"));
+  assert(landesRoute, "Starter library must contain Landes de Gascogne");
+  const valdromeStarter = routes.find((r) => r.name.includes("Valdrôme 1"));
+  assert(valdromeStarter, "Starter library must contain Valdrôme 1");
+
+  const uncachedDetail = await fetch(`${baseUrl}/api/routes/${landesRoute.id}`).then((r) => r.json());
+  assert.equal(
+    uncachedDetail.videoUrl,
+    null,
+    `Uncached route must have videoUrl === null, got ${uncachedDetail.videoUrl}`
+  );
+  assert.equal(
+    uncachedDetail.videoCachedLocal,
+    false,
+    `Uncached route must have videoCachedLocal === false, got ${uncachedDetail.videoCachedLocal}`
+  );
+
+  const remoteStreamRes = await fetch(`${baseUrl}/media/remote-stream/${landesRoute.id}`);
+  assert.equal(
+    remoteStreamRes.status,
+    404,
+    `GET /media/remote-stream/${landesRoute.id} must return 404, got ${remoteStreamRes.status}`
+  );
+  const zipStreamRes = await fetch(`${baseUrl}/media/zip-stream/${landesRoute.id}`);
+  assert.equal(
+    zipStreamRes.status,
+    404,
+    `GET /media/zip-stream/${landesRoute.id} must return 404, got ${zipStreamRes.status}`
+  );
+  const directStartUncachedRes = await fetch(`${baseUrl}/api/ride/start`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ routeId: landesRoute.id, ghost: { mode: "none" } }),
+  });
+  assert.equal(
+    directStartUncachedRes.status,
+    400,
+    `POST /api/ride/start on uncached video route must return 400, got ${directStartUncachedRes.status}`
+  );
+  console.log(
+    `ZERO_STREAMING_API_OK: route=${landesRoute.id}, videoUrl=null, remoteStream=404, zipStream=404, startUncached=400`
+  );
+
+  const routesDir = path.join(dataDir, "routes");
+  const landesDir = path.join(routesDir, landesRoute.id);
+  const landesManifestPath = path.join(landesDir, "route.json");
+  const landesManifest = JSON.parse(fs.readFileSync(landesManifestPath, "utf8"));
+  landesManifest.videoUrl = mockSlowVideoUrl;
+  landesManifest.videoFile = null;
+  fs.writeFileSync(landesManifestPath, JSON.stringify(landesManifest, null, 2));
+  fs.rmSync(path.join(landesDir, "zip_stream.json"), { force: true });
+
+  const valdromeDir = path.join(routesDir, valdromeStarter.id);
+  fs.copyFileSync(mockVideoPath, path.join(valdromeDir, "video_60fps.mp4"));
+  const valdromeManifestPath = path.join(valdromeDir, "route.json");
+  const valdromeManifest = JSON.parse(fs.readFileSync(valdromeManifestPath, "utf8"));
+  valdromeManifest.videoFile = "video_60fps.mp4";
+  fs.writeFileSync(valdromeManifestPath, JSON.stringify(valdromeManifest, null, 2));
+
+  const valdromeDetailCheck = await fetch(`${baseUrl}/api/routes/${valdromeStarter.id}`).then((r) => r.json());
+  assert.equal(valdromeDetailCheck.videoCachedLocal, true, "Pre-populated Valdrôme 1 must be cached local");
+  assert.equal(valdromeDetailCheck.videoOptimized60fps, true, "Pre-populated Valdrôme 1 must report videoOptimized60fps");
+  assert(
+    valdromeDetailCheck.videoUrl &&
+      valdromeDetailCheck.videoUrl.includes("/media/") &&
+      valdromeDetailCheck.videoUrl.includes("video_60fps.mp4"),
+    `Valdrôme 1 videoUrl must point to local /media/.../video_60fps.mp4, got ${valdromeDetailCheck.videoUrl}`
+  );
+
   const executablePath = findHeadlessChrome();
   browser = await chromium.launch({
     headless: true,
@@ -168,13 +355,27 @@ try {
   const consoleErrors = [];
   const pageErrors = [];
   const failedUrls = [];
+  let expectedCancelledCacheUrl = null;
+  let allowedCancelledConsoleErrors = 0;
   page.on("response", (res) => {
     if (res.status() >= 400) {
+      if (expectedCancelledCacheUrl && res.url().includes(expectedCancelledCacheUrl)) {
+        return;
+      }
       failedUrls.push(`${res.status()} ${res.url()}`);
     }
   });
   page.on("console", (msg) => {
     if (msg.type() === "error") {
+      if (
+        expectedCancelledCacheUrl &&
+        allowedCancelledConsoleErrors > 0 &&
+        (msg.location()?.url?.includes(expectedCancelledCacheUrl) ||
+          msg.text().includes("Failed to load resource"))
+      ) {
+        allowedCancelledConsoleErrors -= 1;
+        return;
+      }
       consoleErrors.push(msg.text());
     }
   });
@@ -305,7 +506,46 @@ try {
     catalogCount >= 110,
     `Expected >= 110 real video routes in catalog, got ${catalogCount}`
   );
-  await page.locator("dialog[open]").getByRole("button", { name: /^France\b/i }).click();
+
+  const catalogFilterButtonsText = await page
+    .locator("dialog[open] .catalog-filter-bar button")
+    .allTextContents();
+  const catalogBadgesText = await page
+    .locator("dialog[open] .codec-badge")
+    .allTextContents();
+  const visibleCatalogPanelText =
+    (await page.locator("dialog[open] [role='tabpanel']:not([hidden])").textContent()) || "";
+  for (const forbidden of ["Streaming HD", "Téléchargement local", "YouTube"]) {
+    assert(
+      !catalogFilterButtonsText.some((txt) => txt.includes(forbidden)),
+      `Catalog filter bar must not contain '${forbidden}': ${catalogFilterButtonsText.join(", ")}`
+    );
+    assert(
+      !catalogBadgesText.some((txt) => txt.includes(forbidden)),
+      `Catalog badges must not contain '${forbidden}'`
+    );
+    assert(
+      !visibleCatalogPanelText.includes(forbidden),
+      `Catalog tabpanel must not contain '${forbidden}'`
+    );
+  }
+
+  await page.locator("dialog[open] .catalog-filter-bar").getByRole("button", { name: /^Montagne\b/i }).click();
+  await page.waitForTimeout(150);
+  const montagneCount = await page.locator("dialog[open] li.catalog-row").count();
+  assert(montagneCount > 0, `Expected > 0 routes for Montagne filter, got ${montagneCount}`);
+
+  await page.locator("dialog[open] .catalog-filter-bar").getByRole("button", { name: /^Vallonné/i }).click();
+  await page.waitForTimeout(150);
+  const vallonneCount = await page.locator("dialog[open] li.catalog-row").count();
+  assert(vallonneCount > 0, `Expected > 0 routes for Vallonné filter, got ${vallonneCount}`);
+
+  await page.locator("dialog[open] .catalog-filter-bar").getByRole("button", { name: /^Plat\b/i }).click();
+  await page.waitForTimeout(150);
+  const platCount = await page.locator("dialog[open] li.catalog-row").count();
+  assert(platCount > 0, `Expected > 0 routes for Plat filter, got ${platCount}`);
+
+  await page.locator("dialog[open] .catalog-filter-bar").getByRole("button", { name: /^France\b/i }).click();
   await page.waitForTimeout(200);
   const franceCatalogCount = await page.locator("dialog[open] li.catalog-row").count();
   assert(
@@ -339,13 +579,7 @@ try {
   );
   await searchInput.fill("");
   await page.waitForTimeout(150);
-  await page.locator("dialog[open]").getByRole("button", { name: /Téléchargement local/i }).click();
-  await page.waitForTimeout(200);
-  const localCount = await page.locator("dialog[open] li.catalog-row").count();
-  assert(
-    localCount >= 18,
-    `Expected >= 18 downloadable Van Gestel RLV video routes, got ${localCount}`
-  );
+
   await page.locator("dialog[open]").getByRole("tab", { name: /Séances \(\.zwo\)/i }).click();
   await page.waitForTimeout(200);
   const zwoXml = `<workout_file><name>Prépa Ventoux</name><description>Test ZWO</description><category>Montagne</category><workout><Warmup Duration="300" PowerLow="0.50" PowerHigh="0.70"/><SteadyState Duration="600" Power="0.85" Cadence="80"/><Cooldown Duration="300" PowerLow="0.65" PowerHigh="0.45"/></workout></workout_file>`;
@@ -365,7 +599,7 @@ try {
   await page.keyboard.press("Escape");
   await page.waitForTimeout(200);
   console.log(
-    `CATALOG_OK: ${catalogCount} total real video routes (${franceCatalogCount} in France, Pyrénées=${pyreneesCount}, Provence=${provenceCount}, ${localCount} Van Gestel RLVs, ${allWorkouts.length} workouts)`
+    `CATALOG_OK: ${catalogCount} total local-only routes (France=${franceCatalogCount}, Pyrénées=${pyreneesCount}, Provence=${provenceCount}, Ventoux=${ventouxCount}, Montagne=${montagneCount}, Vallonné=${vallonneCount}, Plat=${platCount}, workouts=${allWorkouts.length})`
   );
 
   await page
@@ -383,257 +617,263 @@ try {
   await page.getByRole("button", { name: /^Tous/i }).click();
   await page.waitForTimeout(200);
 
-  async function verifyVideoRide(routeLabel, screenshotName, fullCheck) {
-    await page
-      .locator("li.route-card", { hasText: routeLabel })
-      .locator(".route-card-body")
-      .click();
-    await page.waitForSelector("dialog[open]");
-    if (fullCheck) {
-      await page.screenshot({ path: path.join(screenshotDir, "04-start-ride-dialog.png") });
-      await page.locator("dialog[open]").getByRole("button", { name: /Lièvre/i }).click();
-    }
-    await page
-      .locator("dialog[open]")
-      .getByRole("button", { name: /Démarrer la sortie/i })
-      .click();
+  await page
+    .locator("li.route-card", { hasText: "Landes de Gascogne" })
+    .locator(".route-card-body")
+    .click();
+  await page.waitForSelector("dialog[open]");
+  assert.equal(
+    await page.locator("dialog[open]").getByRole("button", { name: /Télécharger en local/i }).count(),
+    0,
+    "StartRideDialog must not expose a manual Télécharger en local button"
+  );
+  assert.equal(
+    await page.locator("dialog[open]").getByRole("button", { name: /Optimiser en 1080p/i }).count(),
+    0,
+    "StartRideDialog must not expose a manual Optimiser en 1080p button"
+  );
+  const startDialogStatusText = (await page.locator("dialog[open]").textContent()) || "";
+  assert(
+    startDialogStatusText.includes("préparée automatiquement en local"),
+    `StartRideDialog must explain automatic local preparation, got: ${startDialogStatusText}`
+  );
+  await page.screenshot({ path: path.join(screenshotDir, "04-start-ride-dialog.png") });
+  await page.locator("dialog[open]").getByRole("button", { name: /Lièvre/i }).click();
 
-    await page.waitForFunction(
-      () => {
-        const v = document.querySelector("video");
-        return Boolean(v && v.readyState >= 3 && v.videoWidth >= 640 && v.currentTime > 0.25);
-      },
-      null,
-      { timeout: 25000 }
-    );
+  expectedCancelledCacheUrl = `/api/routes/${landesRoute.id}/cache-video`;
+  allowedCancelledConsoleErrors = 1;
+  await page
+    .locator("dialog[open]")
+    .getByRole("button", { name: /Démarrer la sortie/i })
+    .click();
 
-    const frameA = await page.screenshot({ clip: { x: 320, y: 240, width: 640, height: 320 } });
-    const ticks = fullCheck ? 10 : 5;
-    let prevTime = -1;
-    let freezes = 0;
-    let jumps = 0;
-    let maxDrift = 0;
-    let lastRate = 0;
-    let videoRes = "";
+  const startDialogProgress = page.locator("dialog[open] progress");
+  const cancelDownloadBtn = page
+    .locator("dialog[open]")
+    .getByRole("button", { name: /Annuler le téléchargement/i });
+  await startDialogProgress.waitFor({ state: "visible", timeout: 10000 });
+  await cancelDownloadBtn.waitFor({ state: "visible", timeout: 10000 });
 
-    for (let i = 0; i < ticks; i++) {
-      await page.waitForTimeout(500);
-      const snap = await page.evaluate(async () => {
-        const t = await fetch("/api/ride/telemetry").then((r) => r.json());
-        const v = document.querySelector("video");
-        const q = v && typeof v.getVideoPlaybackQuality === "function" ? v.getVideoPlaybackQuality() : null;
-        return {
-          vTarget: t.videoTargetSec,
-          vTime: v ? v.currentTime : 0,
-          vRate: v ? v.playbackRate : 0,
-          w: v ? v.videoWidth : 0,
-          h: v ? v.videoHeight : 0,
-          dropped: q ? q.droppedVideoFrames : 0,
-          total: q ? q.totalVideoFrames : 0,
-        };
-      });
-      if (prevTime >= 0) {
-        const dt = snap.vTime - prevTime;
-        if (dt <= 0.001) freezes++;
-        if (Math.abs(dt) > 1.8) jumps++;
-      }
-      prevTime = snap.vTime;
-      if (snap.vTarget !== null) {
-        maxDrift = Math.max(maxDrift, Math.abs(snap.vTime - snap.vTarget));
-      }
-      lastRate = snap.vRate;
-      videoRes = `${snap.w}x${snap.h}`;
-    }
-
-    const frameB = await page.screenshot({ clip: { x: 320, y: 240, width: 640, height: 320 } });
-    assert(!frameA.equals(frameB), `${routeLabel}: video frames must visually advance`);
-    assert.equal(freezes, 0, `${routeLabel}: expected 0 freezes, got ${freezes}`);
-    assert.equal(jumps, 0, `${routeLabel}: expected 0 jumps, got ${jumps}`);
-    assert(maxDrift < 2.5, `${routeLabel}: expected maxDrift < 2.5s, got ${maxDrift.toFixed(2)}s`);
-
-    if (fullCheck) {
-      await page.waitForFunction(
-        () => {
-          const tiles = Array.from(document.querySelectorAll("img.minimap-tile"));
-          return tiles.length > 0 && tiles.some((img) => img.complete && img.naturalWidth > 0);
-        },
-        null,
-        { timeout: 10000 }
-      );
-      const mapPolyCount = await page.locator(".minimap-overlay polyline").count();
-      assert(mapPolyCount >= 1, "Maps minimap must render GPS route polyline");
-      assert.equal(
-        await page.locator(".elevation-zoom-btn").count(),
-        0,
-        `${routeLabel}: live ride HUD must not expose .elevation-zoom-btn`
-      );
-      assert.equal(
-        await page.locator(".minimap-controls").count(),
-        0,
-        `${routeLabel}: live ride HUD must not expose .minimap-controls`
-      );
-
-      await page.getByRole("button", { name: /^Ouvrir$/i }).click();
-      await page.waitForTimeout(100);
-      await page.getByRole("button", { name: /Sprint 360 W/i }).click();
-      await page.waitForTimeout(3000);
-      const sprintRate = await page.evaluate(() => {
-        const v = document.querySelector("video");
-        return v ? v.playbackRate : 0;
-      });
-      assert(
-        sprintRate > lastRate,
-        `${routeLabel}: Sprint 360 W must raise playbackRate (${lastRate.toFixed(2)} -> ${sprintRate.toFixed(2)})`
-      );
-      await page.getByRole("button", { name: /^Réduire$/i }).click();
-      await page.waitForTimeout(150);
-    }
-
-    if (screenshotName) {
-      await page.screenshot({ path: path.join(screenshotDir, screenshotName) });
-    }
-    console.log(
-      `VIDEO_VERIFIED [${routeLabel}]: ${videoRes}, freezes=${freezes}, jumps=${jumps}, maxDrift=${maxDrift.toFixed(2)}s`
-    );
-
-    if (fullCheck) {
-      await page.keyboard.press("Space");
-      await page.waitForTimeout(350);
-      assert(
-        await page.evaluate(() => Boolean(document.querySelector("video")?.paused)),
-        "Space must pause video"
-      );
-      await page.screenshot({ path: path.join(screenshotDir, "06-ride-paused.png") });
-      await page.getByRole("button", { name: /^Reprendre$/i }).click();
-      await page.waitForTimeout(600);
-
-      await page.mouse.move(640, 400);
-      await page.waitForTimeout(200);
-      await page.getByRole("button", { name: /Terminer/i }).first().click();
-      await page.waitForSelector("dialog[open]");
-      await page
-        .locator("dialog[open]")
-        .getByRole("button", { name: /Terminer la sortie/i })
-        .click();
-      await page.waitForSelector("text=Retour aux parcours", { timeout: 10000 });
-      await page.waitForTimeout(400);
-      await page.screenshot({ path: path.join(screenshotDir, "07-summary.png") });
-      await page.getByRole("button", { name: /Retour aux parcours/i }).click();
-      await page.waitForSelector("li.route-card");
-
-      await page
-        .locator("li.route-card", { hasText: routeLabel })
-        .locator(".route-card-body")
-        .click();
-      await page.waitForSelector("dialog[open]");
-      const pbBtn = page.locator("dialog[open]").getByRole("button", { name: /Mon record/i });
-      assert(await pbBtn.isDisabled(), "Mon record ghost should remain locked after partial ride");
-      await page.keyboard.press("Escape");
-      await page.waitForTimeout(200);
-    } else {
-      await fetch(`${baseUrl}/api/ride/finish`, { method: "POST" });
-      await page.goto(baseUrl, { waitUntil: "networkidle" });
-      await page.waitForSelector("li.route-card");
-    }
+  const slowRequestDeadline = Date.now() + 5000;
+  while (mockSlowVideoDownloads === 0 && Date.now() < slowRequestDeadline) {
+    await page.waitForTimeout(50);
   }
+  assert(
+    mockSlowVideoDownloads > 0,
+    "Throttled /slow-ride.mp4 endpoint must have received the download request before cancel"
+  );
 
-  async function verifyYouTubeVideoRide(routeLabel, screenshotName) {
-    await page
-      .locator("li.route-card", { hasText: routeLabel })
-      .locator(".route-card-body")
-      .click();
-    await page.waitForSelector("dialog[open]");
-    await page
-      .locator("dialog[open]")
-      .getByRole("button", { name: /Démarrer la sortie/i })
-      .click();
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(150);
+  assert(
+    await page.locator("dialog[open]").isVisible(),
+    "Escape must not dismiss StartRideDialog during active video download"
+  );
 
-    await page.waitForFunction(
-      () => {
-        const stage = document.querySelector(".video-stage[data-player-type='youtube']");
-        if (!stage) return false;
-        const state = stage.getAttribute("data-yt-state");
-        const t = Number(stage.getAttribute("data-yt-time") || "0");
-        return state === "1" && t > 24.5;
-      },
-      null,
-      { timeout: 30000 }
-    );
+  await cancelDownloadBtn.click();
+  const retryStartBtn = page
+    .locator("dialog[open]")
+    .getByRole("button", { name: /Démarrer la sortie/i });
+  await retryStartBtn.waitFor({ state: "visible", timeout: 10000 });
+  await startDialogProgress.waitFor({ state: "hidden", timeout: 10000 });
+  await page.waitForTimeout(300);
+  assert.equal(
+    await page.locator("dialog[open] [role='alert']").count(),
+    0,
+    "Cancelling video preparation must leave StartRideDialog clean with no error alert"
+  );
+  assert(
+    await retryStartBtn.isEnabled(),
+    "Start ride button must be re-enabled immediately after cancelling download"
+  );
 
-    await page.waitForFunction(
-      () => {
-        const tiles = Array.from(document.querySelectorAll("img.minimap-tile"));
-        return tiles.length > 0 && tiles.some((img) => img.complete && img.naturalWidth > 0);
-      },
-      null,
-      { timeout: 10000 }
-    );
-    assert.equal(
-      await page.locator(".elevation-zoom-btn").count(),
-      0,
-      `${routeLabel}: live ride HUD must not expose .elevation-zoom-btn`
-    );
-    assert.equal(
-      await page.locator(".minimap-controls").count(),
-      0,
-      `${routeLabel}: live ride HUD must not expose .minimap-controls`
-    );
+  landesManifest.videoUrl = mockVideoUrl;
+  landesManifest.videoFile = null;
+  fs.writeFileSync(landesManifestPath, JSON.stringify(landesManifest, null, 2));
 
-    const frameA = await page.screenshot({ clip: { x: 320, y: 240, width: 640, height: 320 } });
-    const tStart = await page.evaluate(() =>
-      Number(document.querySelector(".video-stage[data-player-type='youtube']")?.getAttribute("data-yt-time") || "0")
-    );
-    await page.waitForTimeout(3000);
-    const snapEnd = await page.evaluate(() => {
-      const stage = document.querySelector(".video-stage[data-player-type='youtube']");
+  const mockDownloadsBeforeAuto = mockVideoDownloads;
+  await retryStartBtn.click();
+
+  await page.waitForFunction(
+    () => {
+      const v = document.querySelector("video");
+      return Boolean(v && v.readyState >= 3 && v.videoWidth >= 640 && v.currentTime > 0.25);
+    },
+    null,
+    { timeout: 120000 }
+  );
+  expectedCancelledCacheUrl = null;
+  allowedCancelledConsoleErrors = 0;
+
+  assert(
+    mockVideoDownloads > mockDownloadsBeforeAuto,
+    "Auto-download retry must have fetched MP4 from local mock HTTP server"
+  );
+  console.log(
+    `CANCEL_AND_RETRY_OK [Landes de Gascogne]: slowDownloads=${mockSlowVideoDownloads}, retryDownloads=${mockVideoDownloads - mockDownloadsBeforeAuto}`
+  );
+  const landesVideoMeta = await page.evaluate(() => {
+    const v = document.querySelector("video");
+    return {
+      src: v ? v.currentSrc || v.getAttribute("src") || "" : "",
+      ytCount: document.querySelectorAll("[data-player-type='youtube']").length,
+      iframeCount: document.querySelectorAll("iframe").length,
+    };
+  });
+  assert(
+    landesVideoMeta.src.includes("/media/") && landesVideoMeta.src.includes("video_60fps.mp4"),
+    `Landes de Gascogne must play local /media/.../video_60fps.mp4, got: ${landesVideoMeta.src}`
+  );
+  assert.equal(landesVideoMeta.ytCount, 0, "Zero YouTube players allowed");
+  assert.equal(landesVideoMeta.iframeCount, 0, "Zero iframe elements allowed");
+
+  const frameA = await page.screenshot({ clip: { x: 320, y: 240, width: 640, height: 320 } });
+  let prevTime = -1;
+  let freezes = 0;
+  let jumps = 0;
+  let maxDrift = 0;
+  let lastRate = 0;
+  let videoRes = "";
+
+  for (let i = 0; i < 10; i++) {
+    await page.waitForTimeout(500);
+    const snap = await page.evaluate(async () => {
+      const t = await fetch("/api/ride/telemetry").then((r) => r.json());
+      const v = document.querySelector("video");
       return {
-        state: stage?.getAttribute("data-yt-state"),
-        t: Number(stage?.getAttribute("data-yt-time") || "0"),
-        rate: Number(stage?.getAttribute("data-yt-rate") || "0"),
+        vTarget: t.videoTargetSec,
+        vTime: v ? v.currentTime : 0,
+        vRate: v ? v.playbackRate : 0,
+        w: v ? v.videoWidth : 0,
+        h: v ? v.videoHeight : 0,
       };
     });
-    const frameB = await page.screenshot({ clip: { x: 320, y: 240, width: 640, height: 320 } });
-    assert.equal(snapEnd.state, "1", `${routeLabel}: YouTube HD player must remain playing`);
-    assert(
-      snapEnd.t > tStart + 0.8,
-      `${routeLabel}: YouTube HD time must advance (${tStart.toFixed(2)}s -> ${snapEnd.t.toFixed(2)}s)`
-    );
-    assert(!frameA.equals(frameB), `${routeLabel}: YouTube HD video frames must visually advance`);
-
-    if (screenshotName) {
-      await page.screenshot({ path: path.join(screenshotDir, screenshotName) });
+    if (prevTime >= 0) {
+      const dt = snap.vTime - prevTime;
+      if (dt <= 0.001) freezes++;
+      if (Math.abs(dt) > 1.8) jumps++;
     }
-    console.log(
-      `YOUTUBE_HD_VERIFIED [${routeLabel}]: t=${tStart.toFixed(1)}s->${snapEnd.t.toFixed(1)}s, rate=${snapEnd.rate.toFixed(2)}x`
-    );
-
-    await fetch(`${baseUrl}/api/ride/finish`, { method: "POST" });
-    await page.goto(baseUrl, { waitUntil: "networkidle" });
-    await page.waitForSelector("li.route-card");
+    prevTime = snap.vTime;
+    if (snap.vTarget !== null) {
+      maxDrift = Math.max(maxDrift, Math.abs(snap.vTime - snap.vTarget));
+    }
+    lastRate = snap.vRate;
+    videoRes = `${snap.w}x${snap.h}`;
   }
 
-  await verifyVideoRide("Landes de Gascogne", "05-ride-video-cockpit.png", true);
-  await verifyVideoRide("Valdrôme 1", "08-ride-valdrome-video.png", false);
-  await verifyVideoRide("Col de Pennes", "09-ride-col-de-pennes-zipstream.png", false);
-  await verifyYouTubeVideoRide("Alpe d'Huez", "10-ride-alpe-dhuez-youtube-hd.png");
-  await verifyYouTubeVideoRide("Mont Ventoux par Bédoin", "11-ride-ventoux-youtube-hd.png");
+  const frameB = await page.screenshot({ clip: { x: 320, y: 240, width: 640, height: 320 } });
+  assert(!frameA.equals(frameB), "Landes de Gascogne: video frames must visually advance");
+  assert.equal(freezes, 0, `Landes de Gascogne: expected 0 freezes, got ${freezes}`);
+  assert.equal(jumps, 0, `Landes de Gascogne: expected 0 jumps, got ${jumps}`);
+  assert(maxDrift < 2.5, `Landes de Gascogne: expected maxDrift < 2.5s, got ${maxDrift.toFixed(2)}s`);
 
-  const installRes = await fetch(`${baseUrl}/api/catalog/install`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ catalogId: "yt-aspin-arreau" }),
+  await page.waitForFunction(
+    () => {
+      const tiles = Array.from(document.querySelectorAll("img.minimap-tile"));
+      return tiles.length > 0 && tiles.some((img) => img.complete && img.naturalWidth > 0);
+    },
+    null,
+    { timeout: 10000 }
+  );
+  const mapPolyCount = await page.locator(".minimap-overlay polyline").count();
+  assert(mapPolyCount >= 1, "Maps minimap must render GPS route polyline");
+  assert.equal(
+    await page.locator(".elevation-zoom-btn").count(),
+    0,
+    "Live ride HUD must not expose .elevation-zoom-btn"
+  );
+  assert.equal(
+    await page.locator(".minimap-controls").count(),
+    0,
+    "Live ride HUD must not expose .minimap-controls"
+  );
+
+  await page.getByRole("button", { name: /^Ouvrir$/i }).click();
+  await page.waitForTimeout(100);
+  await page.getByRole("button", { name: /Sprint 360 W/i }).click();
+  await page.waitForTimeout(3000);
+  const sprintRate = await page.evaluate(() => {
+    const v = document.querySelector("video");
+    return v ? v.playbackRate : 0;
   });
-  assert.equal(installRes.status, 200, "1-click install of French YouTube HD climb must succeed");
-  const installedAspin = await installRes.json();
-  assert.equal(installedAspin.id, "yt-aspin-arreau");
-  assert.equal(installedAspin.country, "France");
-  console.log(`CATALOG_INSTALL_OK: ${installedAspin.name} (${(installedAspin.distanceM / 1000).toFixed(1)} km, +${Math.round(installedAspin.elevationGainM)} m)`);
+  assert(
+    sprintRate > lastRate,
+    `Landes de Gascogne: Sprint 360 W must raise playbackRate (${lastRate.toFixed(2)} -> ${sprintRate.toFixed(2)})`
+  );
+  await page.getByRole("button", { name: /^Réduire$/i }).click();
+  await page.waitForTimeout(150);
+
+  await page.screenshot({ path: path.join(screenshotDir, "05-ride-video-cockpit.png") });
+  console.log(
+    `FLOW1_AUTO_DOWNLOAD_OK [Landes de Gascogne]: ${videoRes}, src=${landesVideoMeta.src}, freezes=${freezes}, jumps=${jumps}, maxDrift=${maxDrift.toFixed(2)}s`
+  );
+
+  await page.keyboard.press("Space");
+  await page.waitForTimeout(350);
+  assert(
+    await page.evaluate(() => Boolean(document.querySelector("video")?.paused)),
+    "Space must pause video"
+  );
+  await page.screenshot({ path: path.join(screenshotDir, "06-ride-paused.png") });
+  await page.getByRole("button", { name: /^Reprendre$/i }).click();
+  await page.waitForTimeout(600);
+
+  await page.mouse.move(640, 400);
+  await page.waitForTimeout(200);
+  await page.getByRole("button", { name: /Terminer/i }).first().click();
+  await page.waitForSelector("dialog[open]");
+  await page
+    .locator("dialog[open]")
+    .getByRole("button", { name: /Terminer la sortie/i })
+    .click();
+  await page.waitForSelector("text=Retour aux parcours", { timeout: 10000 });
+  await page.waitForTimeout(400);
+  await page.screenshot({ path: path.join(screenshotDir, "07-summary.png") });
+  await page.getByRole("button", { name: /Retour aux parcours/i }).click();
+  await page.waitForSelector("li.route-card");
+  await page.waitForTimeout(300);
+
+  const landesCardText =
+    (await page.locator("li.route-card", { hasText: "Landes de Gascogne" }).textContent()) || "";
+  assert(
+    landesCardText.includes("Local 60 fps"),
+    `Landes de Gascogne card must show 'Local 60 fps' badge after auto-download, got: ${landesCardText}`
+  );
+  const landesAfterDetail = await fetch(`${baseUrl}/api/routes/${landesRoute.id}`).then((r) => r.json());
+  assert.equal(landesAfterDetail.videoCachedLocal, true, "Landes de Gascogne must report videoCachedLocal === true");
+  assert.equal(landesAfterDetail.videoOptimized60fps, true, "Landes de Gascogne must report videoOptimized60fps === true");
+  assert(
+    landesAfterDetail.videoUrl &&
+      landesAfterDetail.videoUrl.includes("/media/") &&
+      landesAfterDetail.videoUrl.includes("video_60fps.mp4"),
+    `Landes de Gascogne videoUrl must now be /media/.../video_60fps.mp4, got: ${landesAfterDetail.videoUrl}`
+  );
+
+  await page
+    .locator("li.route-card", { hasText: "Landes de Gascogne" })
+    .locator(".route-card-body")
+    .click();
+  await page.waitForSelector("dialog[open]");
+  const pbBtn = page.locator("dialog[open]").getByRole("button", { name: /Mon record/i });
+  assert(await pbBtn.isDisabled(), "Mon record ghost should remain locked after partial ride");
+  const landesReadyDialogText = (await page.locator("dialog[open]").textContent()) || "";
+  assert(
+    landesReadyDialogText.includes("Vidéo locale prête · 1080p 60 fps"),
+    `Expected ready 1080p 60 fps badge in StartRideDialog, got: ${landesReadyDialogText}`
+  );
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(200);
 
   await page
     .locator("li.route-card", { hasText: "Valdrôme 1" })
     .locator(".route-card-body")
     .click();
   await page.waitForSelector("dialog[open]");
+  const valdromeDialogText = (await page.locator("dialog[open]").textContent()) || "";
+  assert(
+    valdromeDialogText.includes("Vidéo locale prête · 1080p 60 fps"),
+    `Expected Valdrôme 1 to show local 1080p 60 fps ready status, got: ${valdromeDialogText}`
+  );
   const startSlider = page.locator("dialog[open] input[type='range']").first();
   await startSlider.fill("3000");
   await page.waitForTimeout(150);
@@ -650,8 +890,22 @@ try {
       return Boolean(v && v.readyState >= 3 && v.videoWidth >= 640);
     },
     null,
-    { timeout: 25000 }
+    { timeout: 15000 }
   );
+  const valdromeVideoMeta = await page.evaluate(() => {
+    const v = document.querySelector("video");
+    return {
+      src: v ? v.currentSrc || v.getAttribute("src") || "" : "",
+      ytCount: document.querySelectorAll("[data-player-type='youtube']").length,
+      iframeCount: document.querySelectorAll("iframe").length,
+    };
+  });
+  assert(
+    valdromeVideoMeta.src.includes("/media/") && valdromeVideoMeta.src.includes("video_60fps.mp4"),
+    `Valdrôme 1 must play local /media/.../video_60fps.mp4, got: ${valdromeVideoMeta.src}`
+  );
+  assert.equal(valdromeVideoMeta.ytCount, 0, "Zero YouTube players allowed on Valdrôme 1");
+  assert.equal(valdromeVideoMeta.iframeCount, 0, "Zero iframes allowed on Valdrôme 1");
   await page.waitForTimeout(1500);
 
   const ergTelBefore = await fetch(`${baseUrl}/api/ride/telemetry`).then((r) => r.json());
@@ -742,16 +996,41 @@ try {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ powerW: 240, cadenceRpm: 88, heartRateBpm: 145 }),
   });
+  const mockDownloadsBeforeRepeat = mockVideoDownloads;
+  const repeatStartMs = Date.now();
   await page
     .locator("li.route-card", { hasText: "Landes de Gascogne" })
     .locator(".route-card-body")
     .click();
   await page.waitForSelector("dialog[open]");
+  const resetStartBtnFlow3 = page.locator("dialog[open]").getByRole("button", { name: /Depuis le départ/i });
+  if (await resetStartBtnFlow3.count()) {
+    await resetStartBtnFlow3.click();
+    await page.waitForTimeout(100);
+  }
   await page
     .locator("dialog[open]")
     .getByRole("button", { name: /Démarrer la sortie/i })
     .click();
-  await page.waitForSelector(".hud-primary-speed", { timeout: 15000 });
+  await page.waitForSelector(".hud-primary-speed", { timeout: 10000 });
+  await page.waitForFunction(
+    () => {
+      const v = document.querySelector("video");
+      return Boolean(v && v.readyState >= 3 && v.videoWidth >= 640);
+    },
+    null,
+    { timeout: 10000 }
+  );
+  const repeatElapsedMs = Date.now() - repeatStartMs;
+  assert.equal(
+    mockVideoDownloads,
+    mockDownloadsBeforeRepeat,
+    "Subsequent ride on Landes de Gascogne must NOT re-download video"
+  );
+  assert(
+    repeatElapsedMs < 10000,
+    `Subsequent ride on already-local Landes de Gascogne must start instantly, took ${repeatElapsedMs}ms`
+  );
   assert.equal(
     await page.locator(".elevation-zoom-btn").count(),
     0,
@@ -830,145 +1109,110 @@ try {
     `Expected pausedSec in [1.0, 4.5), got ${pauseRide.pausedSec}`
   );
   console.log(
-    `AUTOPAUSE_SUMMARY_OK: pauseCount=${pauseRide.pauseCount}, pausedSec=${pauseRide.pausedSec.toFixed(2)}s, durationSec=${pauseRide.durationSec.toFixed(2)}s`
+    `AUTOPAUSE_SUMMARY_OK: instantStartMs=${repeatElapsedMs}, pauseCount=${pauseRide.pauseCount}, pausedSec=${pauseRide.pausedSec.toFixed(2)}s, durationSec=${pauseRide.durationSec.toFixed(2)}s`
   );
 
-  async function verifyZeroSpeedStationaryVideo(routeLabel, playerType) {
-    await page.goto(baseUrl, { waitUntil: "networkidle" });
-    await page.waitForSelector("li.route-card");
-    await fetch(`${baseUrl}/api/simulator/input`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ powerW: 0, cadenceRpm: 0, heartRateBpm: 95 }),
-    });
-    await page.waitForTimeout(250);
+  await page.goto(baseUrl, { waitUntil: "networkidle" });
+  await page.waitForSelector("li.route-card");
+  await fetch(`${baseUrl}/api/simulator/input`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ powerW: 0, cadenceRpm: 0, heartRateBpm: 95 }),
+  });
+  await page.waitForTimeout(250);
 
-    await page
-      .locator("li.route-card", { hasText: routeLabel })
-      .locator(".route-card-body")
-      .click();
-    await page.waitForSelector("dialog[open]");
-    await page
-      .locator("dialog[open]")
-      .getByRole("button", { name: /Démarrer la sortie/i })
-      .click();
-    await page.waitForSelector(".hud-primary-speed", { timeout: 15000 });
-    if (playerType === "youtube") {
-      await page.waitForSelector(".video-stage[data-player-type='youtube'] iframe", {
-        timeout: 15000,
-      });
-    } else {
-      await page.waitForSelector("video", { timeout: 15000 });
-    }
-    await page.waitForTimeout(2500);
-
-    const stationaryTel = await fetch(`${baseUrl}/api/ride/telemetry`).then((r) => r.json());
-    assert.equal(
-      stationaryTel.speedKmh,
-      0,
-      `${routeLabel}: speedKmh must stay 0 without pedaling, got ${stationaryTel.speedKmh}`
-    );
-    assert.equal(
-      stationaryTel.distanceM,
-      0,
-      `${routeLabel}: distanceM must stay 0 without pedaling, got ${stationaryTel.distanceM}`
-    );
-
-    if (playerType === "mp4") {
-      const mp4Snap = await page.evaluate(() => {
-        const v = document.querySelector("video");
-        return {
-          exists: Boolean(v),
-          paused: v ? v.paused : false,
-          currentTime: v ? v.currentTime : -1,
-        };
-      });
-      assert(mp4Snap.exists, `${routeLabel}: MP4 video element must exist`);
-      assert.equal(
-        mp4Snap.paused,
-        true,
-        `${routeLabel}: MP4 video must remain paused at 0 km/h`
-      );
-      assert(
-        mp4Snap.currentTime < 0.5,
-        `${routeLabel}: MP4 currentTime must stay < 0.5s at 0 km/h, got ${mp4Snap.currentTime}`
-      );
-    } else {
-      const ytState = await page.evaluate(() => {
-        const stage = document.querySelector(".video-stage[data-player-type='youtube']");
-        return Number(stage?.getAttribute("data-yt-state") ?? "-1");
-      });
-      assert.notEqual(
-        ytState,
-        1,
-        `${routeLabel}: YouTube player must not auto-play at 0 km/h (ytState=${ytState})`
-      );
-    }
-
-    await fetch(`${baseUrl}/api/simulator/input`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ powerW: 280, cadenceRpm: 88, heartRateBpm: 145 }),
-    });
-
-    if (playerType === "mp4") {
-      await page.waitForFunction(
-        () => {
-          const v = document.querySelector("video");
-          return Boolean(v && !v.paused && v.currentTime > 0.25);
-        },
-        null,
-        { timeout: 15000 }
-      );
-    } else {
-      await page.waitForFunction(
-        () => {
-          const stage = document.querySelector(".video-stage[data-player-type='youtube']");
-          return stage?.getAttribute("data-yt-state") === "1";
-        },
-        null,
-        { timeout: 20000 }
-      );
-      const tBefore = await page.evaluate(() =>
-        Number(
-          document
-            .querySelector(".video-stage[data-player-type='youtube']")
-            ?.getAttribute("data-yt-time") || "0"
-        )
-      );
-      await page.waitForTimeout(3000);
-      const ytAfter = await page.evaluate(() => {
-        const stage = document.querySelector(".video-stage[data-player-type='youtube']");
-        return {
-          state: Number(stage?.getAttribute("data-yt-state") ?? "-1"),
-          t: Number(stage?.getAttribute("data-yt-time") || "0"),
-        };
-      });
-      assert.equal(
-        ytAfter.state,
-        1,
-        `${routeLabel}: YouTube player must play once pedaling starts (ytState=${ytAfter.state})`
-      );
-      assert(
-        ytAfter.t > tBefore + 0.4,
-        `${routeLabel}: YouTube time must advance after pedaling starts (${tBefore.toFixed(2)}s -> ${ytAfter.t.toFixed(2)}s)`
-      );
-    }
-
-    console.log(`ZERO_SPEED_STATIONARY_OK [${routeLabel}] (${playerType})`);
-    await fetch(`${baseUrl}/api/ride/finish`, { method: "POST" });
+  await page
+    .locator("li.route-card", { hasText: "Landes de Gascogne" })
+    .locator(".route-card-body")
+    .click();
+  await page.waitForSelector("dialog[open]");
+  const resetStartBtnFlow4 = page.locator("dialog[open]").getByRole("button", { name: /Depuis le départ/i });
+  if (await resetStartBtnFlow4.count()) {
+    await resetStartBtnFlow4.click();
+    await page.waitForTimeout(100);
   }
+  await page
+    .locator("dialog[open]")
+    .getByRole("button", { name: /Démarrer la sortie/i })
+    .click();
+  await page.waitForSelector(".hud-primary-speed", { timeout: 15000 });
+  await page.waitForSelector("video", { timeout: 15000 });
+  assert.equal(
+    mockVideoDownloads,
+    mockDownloadsBeforeRepeat,
+    "Zero-speed ride on local Landes de Gascogne must not re-download video"
+  );
+  assert.equal(
+    await page.locator("[data-player-type='youtube']").count(),
+    0,
+    "Zero YouTube players allowed in Flow 4"
+  );
+  assert.equal(
+    await page.locator("iframe").count(),
+    0,
+    "Zero iframes allowed in Flow 4"
+  );
+  await page.waitForTimeout(2500);
 
-  await verifyZeroSpeedStationaryVideo("Landes de Gascogne", "mp4");
-  await verifyZeroSpeedStationaryVideo("Alpe d'Huez", "youtube");
+  const stationaryTel = await fetch(`${baseUrl}/api/ride/telemetry`).then((r) => r.json());
+  assert.equal(
+    stationaryTel.speedKmh,
+    0,
+    `Landes de Gascogne: speedKmh must stay 0 without pedaling, got ${stationaryTel.speedKmh}`
+  );
+  assert.equal(
+    stationaryTel.distanceM,
+    0,
+    `Landes de Gascogne: distanceM must stay 0 without pedaling, got ${stationaryTel.distanceM}`
+  );
+
+  const mp4Snap = await page.evaluate(() => {
+    const v = document.querySelector("video");
+    return {
+      exists: Boolean(v),
+      paused: v ? v.paused : false,
+      currentTime: v ? v.currentTime : -1,
+      src: v ? v.currentSrc || v.getAttribute("src") || "" : "",
+    };
+  });
+  assert(mp4Snap.exists, "Landes de Gascogne: local MP4 video element must exist");
+  assert(
+    mp4Snap.src.includes("/media/") && mp4Snap.src.includes("video_60fps.mp4"),
+    `Landes de Gascogne Flow 4 must play local MP4, got: ${mp4Snap.src}`
+  );
+  assert.equal(
+    mp4Snap.paused,
+    true,
+    "Landes de Gascogne: MP4 video must remain paused at 0 km/h"
+  );
+  assert(
+    mp4Snap.currentTime < 0.5,
+    `Landes de Gascogne: MP4 currentTime must stay < 0.5s at 0 km/h, got ${mp4Snap.currentTime}`
+  );
+
+  await fetch(`${baseUrl}/api/simulator/input`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ powerW: 280, cadenceRpm: 88, heartRateBpm: 145 }),
+  });
+
+  await page.waitForFunction(
+    () => {
+      const v = document.querySelector("video");
+      return Boolean(v && !v.paused && v.currentTime > 0.25);
+    },
+    null,
+    { timeout: 15000 }
+  );
+
+  console.log("ZERO_SPEED_STATIONARY_OK [Landes de Gascogne] (local-mp4)");
+  await fetch(`${baseUrl}/api/ride/finish`, { method: "POST" });
 
   assert.equal(pageErrors.length, 0, `Page errors: ${pageErrors.join("; ")}`);
   const realConsoleErrors = consoleErrors.filter(
     (e) =>
       !e.includes("fonts.googleapis.com") &&
-      !e.includes("fonts.gstatic.com") &&
-      !e.includes("youtube.com") &&
-      !e.includes("ytimg.com")
+      !e.includes("fonts.gstatic.com")
   );
   assert.equal(
     realConsoleErrors.length,
@@ -984,6 +1228,11 @@ try {
   if (homyServer) {
     await new Promise((resolve) => homyServer.close(resolve));
   }
+  if (mockVideoServer) {
+    mockVideoServer.closeAllConnections?.();
+    await new Promise((resolve) => mockVideoServer.close(resolve));
+  }
   serverProc.kill("SIGTERM");
   fs.rmSync(dataDir, { recursive: true, force: true });
+  fs.rmSync(mockVideoDir, { recursive: true, force: true });
 }

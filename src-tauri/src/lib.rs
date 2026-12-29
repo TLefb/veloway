@@ -14,10 +14,11 @@ use tauri_plugin_updater::UpdaterExt;
 use tokio::sync::Notify;
 use tokio::time::MissedTickBehavior;
 use veloway_core::{
-    all_workouts, cache_and_optimize_route_video, cleanup_stale_temp_files,
-    curated_catalog_entries, ensure_demo_routes, ensure_starter_routes, export_ride_gpx,
-    export_ride_tcx, fetch_catalog as fetch_remote_catalog, format_ride_debug_line,
-    french_youtube_catalog_entries, install_catalog_entry, is_ffmpeg_available_in,
+    all_workouts, begin_route_operation, cache_and_optimize_route_video_with_cancel,
+    cancel_route_video_download, cleanup_stale_temp_files, curated_catalog_entries,
+    ensure_demo_routes, ensure_starter_routes, export_ride_gpx, export_ride_tcx,
+    fetch_catalog as fetch_remote_catalog, format_ride_debug_line, french_youtube_catalog_entries,
+    install_catalog_entry_with_cancel, is_ffmpeg_available_in, route_cancel_error,
     terminate_active_video_processes, tools_dir_for_routes, CatalogEntry, DebugLogSnapshot,
     DownloadProgress, DownloadStatus, ExportedRideFile, GhostConfig, PanoramaxClient, RideEngine,
     RideRecord, RideState, RideTelemetry, RouteDetail, RouteLibrary, RoutePoint, RouteSummary,
@@ -186,16 +187,23 @@ async fn cache_route_video(
     state: State<'_, AppState>,
     route_id: String,
 ) -> Result<RouteSummary, String> {
+    let cancel_guard = begin_route_operation(&route_id);
+    let cancel_token = cancel_guard.token();
     let library = state.current_library();
     let progress_app = app.clone();
     let error_emitted = Arc::new(AtomicBool::new(false));
     let error_emitted_cb = Arc::clone(&error_emitted);
-    let manifest = cache_and_optimize_route_video(&library, &route_id, move |progress| {
-        if progress.status == DownloadStatus::Error {
-            error_emitted_cb.store(true, Ordering::Release);
-        }
-        let _ = progress_app.emit(EVENT_DOWNLOAD_PROGRESS, progress);
-    })
+    let manifest = cache_and_optimize_route_video_with_cancel(
+        &library,
+        &route_id,
+        &cancel_token,
+        move |progress| {
+            if progress.status == DownloadStatus::Error {
+                error_emitted_cb.store(true, Ordering::Release);
+            }
+            let _ = progress_app.emit(EVENT_DOWNLOAD_PROGRESS, progress);
+        },
+    )
     .await
     .map_err(|e| {
         let msg = e.to_string();
@@ -225,6 +233,11 @@ async fn cache_route_video(
     RouteLibrary::apply_checkpoint(&mut summary, &checkpoints);
     let _ = app.emit(EVENT_ROUTES_CHANGED, ());
     Ok(summary)
+}
+
+#[tauri::command]
+async fn cancel_route_video(route_id: String) {
+    let _ = tokio::task::spawn_blocking(move || cancel_route_video_download(&route_id)).await;
 }
 
 #[tauri::command]
@@ -495,6 +508,20 @@ async fn start_ride(
     start_distance_m: Option<f64>,
     workout_id: Option<String>,
 ) -> Result<RideTelemetry, String> {
+    let library = state.current_library();
+    let manifest = library
+        .load_manifest(&route_id)
+        .map_err(|e| e.to_string())?;
+    if manifest.visual_mode == VisualMode::Video {
+        let has_local_video = manifest
+            .video_file
+            .as_deref()
+            .is_some_and(|f| library.route_dir(&manifest.id).join(f).is_file());
+        if !has_local_video {
+            return Err("La vidéo locale de ce parcours n'est pas encore prête.".to_string());
+        }
+    }
+
     let start_dist = start_distance_m.unwrap_or(0.0);
     let (mut telemetry, context) = {
         let mut engine = state.engine.lock().unwrap_or_else(|e| e.into_inner());
@@ -673,6 +700,8 @@ async fn install_catalog_route(
     state: State<'_, AppState>,
     catalog_id: String,
 ) -> Result<RouteSummary, String> {
+    let cancel_guard = begin_route_operation(&catalog_id);
+    let cancel_token = cancel_guard.token();
     let library = state.current_library();
     let cached_entry = {
         let cache = state
@@ -692,7 +721,36 @@ async fn install_catalog_route(
             {
                 preset
             } else {
-                let entries = fetch_remote_catalog(&library, None).await;
+                let entries = tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => {
+                        let msg = route_cancel_error().to_string();
+                        let _ = app.emit(
+                            EVENT_DOWNLOAD_PROGRESS,
+                            DownloadProgress {
+                                catalog_id: catalog_id.clone(),
+                                status: DownloadStatus::Error,
+                                progress_pct: 0.0,
+                                message: msg.clone(),
+                            },
+                        );
+                        return Err(msg);
+                    }
+                    entries = fetch_remote_catalog(&library, None) => entries,
+                };
+                if cancel_guard.is_cancelled() {
+                    let msg = route_cancel_error().to_string();
+                    let _ = app.emit(
+                        EVENT_DOWNLOAD_PROGRESS,
+                        DownloadProgress {
+                            catalog_id: catalog_id.clone(),
+                            status: DownloadStatus::Error,
+                            progress_pct: 0.0,
+                            message: msg.clone(),
+                        },
+                    );
+                    return Err(msg);
+                }
                 let found = entries.iter().find(|e| e.id == catalog_id).cloned();
                 {
                     let mut cache = state
@@ -718,31 +776,46 @@ async fn install_catalog_route(
         }
     };
 
+    if cancel_guard.is_cancelled() {
+        let msg = route_cancel_error().to_string();
+        let _ = app.emit(
+            EVENT_DOWNLOAD_PROGRESS,
+            DownloadProgress {
+                catalog_id: catalog_id.clone(),
+                status: DownloadStatus::Error,
+                progress_pct: 0.0,
+                message: msg.clone(),
+            },
+        );
+        return Err(msg);
+    }
+
     let progress_app = app.clone();
     let error_emitted = Arc::new(AtomicBool::new(false));
     let error_emitted_cb = Arc::clone(&error_emitted);
-    let manifest = install_catalog_entry(&entry, &library, move |progress| {
-        if progress.status == DownloadStatus::Error {
-            error_emitted_cb.store(true, Ordering::Release);
-        }
-        let _ = progress_app.emit(EVENT_DOWNLOAD_PROGRESS, progress);
-    })
-    .await
-    .map_err(|e| {
-        let msg = e.to_string();
-        if !error_emitted.swap(true, Ordering::AcqRel) {
-            let _ = app.emit(
-                EVENT_DOWNLOAD_PROGRESS,
-                DownloadProgress {
-                    catalog_id: catalog_id.clone(),
-                    status: DownloadStatus::Error,
-                    progress_pct: 0.0,
-                    message: msg.clone(),
-                },
-            );
-        }
-        msg
-    })?;
+    let manifest =
+        install_catalog_entry_with_cancel(&entry, &library, &cancel_token, move |progress| {
+            if progress.status == DownloadStatus::Error {
+                error_emitted_cb.store(true, Ordering::Release);
+            }
+            let _ = progress_app.emit(EVENT_DOWNLOAD_PROGRESS, progress);
+        })
+        .await
+        .map_err(|e| {
+            let msg = e.to_string();
+            if !error_emitted.swap(true, Ordering::AcqRel) {
+                let _ = app.emit(
+                    EVENT_DOWNLOAD_PROGRESS,
+                    DownloadProgress {
+                        catalog_id: catalog_id.clone(),
+                        status: DownloadStatus::Error,
+                        progress_pct: 0.0,
+                        message: msg.clone(),
+                    },
+                );
+            }
+            msg
+        })?;
 
     let favorites = state.storage.load_favorites().map_err(|e| e.to_string())?;
     let history = state.storage.load_history().map_err(|e| e.to_string())?;
@@ -1117,6 +1190,7 @@ pub fn run() {
             check_for_update,
             install_update,
             cache_route_video,
+            cancel_route_video,
             get_profile,
             save_profile,
             get_sensor_state,

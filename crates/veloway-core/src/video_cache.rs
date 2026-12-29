@@ -1,8 +1,9 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
-use std::sync::{Mutex as StdMutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -10,7 +11,7 @@ use tokio::fs::File;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-use crate::route::{RouteLibrary, RouteManifest};
+use crate::route::{slugify, RouteLibrary, RouteManifest};
 use crate::types::{DownloadProgress, DownloadStatus};
 use crate::zip_stream::load_zip_stream_config;
 use crate::{Result, VelowayError};
@@ -29,6 +30,7 @@ const YTDLP_FORMAT_SELECTOR: &str = "bestvideo[height<=1080][vcodec^=avc1][fps>=
 const VIDEO_OPTIMIZE_VF: &str = "scale=-2:1080:flags=lanczos,unsharp=3:3:0.25:3:3:0.0,framerate=fps=60:interp_start=0:interp_end=255:scene=100";
 const VIDEO_OPTIMIZE_MSG: &str = "Upscale 1080p & fluidification 60 fps…";
 const VIDEO_FAST_REMUX_MSG: &str = "Finalisation MP4 local 1080p · 60 fps…";
+const DOWNLOAD_CANCELLED_MSG: &str = "Téléchargement annulé.";
 
 const MIN_TOOL_BINARY_BYTES: u64 = 100 * 1024;
 
@@ -57,9 +59,128 @@ const WINDOWS_FFMPEG_ZIP_URL: &str =
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-fn active_child_pids() -> &'static StdMutex<HashSet<u32>> {
-    static ACTIVE_PIDS: OnceLock<StdMutex<HashSet<u32>>> = OnceLock::new();
-    ACTIVE_PIDS.get_or_init(|| StdMutex::new(HashSet::new()))
+#[derive(Clone)]
+pub struct RouteCancelToken {
+    flag: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl RouteCancelToken {
+    fn new() -> Self {
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+fn cancel_registry() -> &'static StdMutex<HashMap<String, Arc<RouteCancelToken>>> {
+    static REGISTRY: OnceLock<StdMutex<HashMap<String, Arc<RouteCancelToken>>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+pub struct RouteCancelGuard {
+    keys: Vec<String>,
+    token: Arc<RouteCancelToken>,
+}
+
+impl RouteCancelGuard {
+    pub(crate) fn begin(route_id: &str) -> Self {
+        let token = Arc::new(RouteCancelToken::new());
+        let slug = slugify(route_id);
+        let mut keys = vec![route_id.to_string()];
+        if slug != route_id {
+            keys.push(slug);
+        }
+        {
+            let mut guard = cancel_registry().lock().unwrap_or_else(|e| e.into_inner());
+            for key in &keys {
+                guard.insert(key.clone(), Arc::clone(&token));
+            }
+        }
+        Self { keys, token }
+    }
+
+    pub fn token(&self) -> RouteCancelToken {
+        (*self.token).clone()
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.token.is_cancelled()
+    }
+
+    pub async fn cancelled(&self) {
+        self.token.cancelled().await;
+    }
+}
+
+impl Drop for RouteCancelGuard {
+    fn drop(&mut self) {
+        let mut guard = cancel_registry().lock().unwrap_or_else(|e| e.into_inner());
+        for key in &self.keys {
+            if guard
+                .get(key)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.token))
+            {
+                guard.remove(key);
+            }
+        }
+    }
+}
+
+pub fn begin_route_operation(route_id: &str) -> RouteCancelGuard {
+    RouteCancelGuard::begin(route_id)
+}
+
+pub fn route_cancel_error() -> VelowayError {
+    VelowayError::InvalidRoute(DOWNLOAD_CANCELLED_MSG.to_string())
+}
+
+fn route_operation_locks() -> &'static StdMutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>> {
+    static LOCKS: OnceLock<StdMutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    LOCKS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+pub(crate) fn route_operation_lock(route_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let key = slugify(route_id);
+    let mut guard = route_operation_locks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    guard.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
+fn active_child_pids() -> &'static StdMutex<HashMap<u32, Option<String>>> {
+    static ACTIVE_PIDS: OnceLock<StdMutex<HashMap<u32, Option<String>>>> = OnceLock::new();
+    ACTIVE_PIDS.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
 fn tool_provision_lock() -> &'static tokio::sync::Mutex<()> {
@@ -67,15 +188,64 @@ fn tool_provision_lock() -> &'static tokio::sync::Mutex<()> {
     TOOL_PROVISION_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+fn terminate_pid(pid: u32) {
+    #[cfg(windows)]
+    {
+        let mut cmd = StdCommand::new("taskkill");
+        configure_std_command(&mut cmd);
+        let _ = cmd
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        let pgid_arg = format!("-{pid}");
+        let pg_ok = StdCommand::new("kill")
+            .args(["-TERM", "--", &pgid_arg])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !pg_ok {
+            let _ = StdCommand::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+async fn kill_child_process_tree(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        let _ = tokio::task::spawn_blocking(move || terminate_pid(pid)).await;
+    }
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+}
+
 struct ActiveChildPidGuard(Option<u32>);
 
 impl ActiveChildPidGuard {
-    fn register(pid: Option<u32>) -> Self {
+    fn register(
+        route_id: Option<&str>,
+        pid: Option<u32>,
+        cancel: Option<&RouteCancelToken>,
+    ) -> Self {
         if let Some(id) = pid {
             active_child_pids()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(id);
+                .insert(id, route_id.map(ToString::to_string));
+            if cancel.is_some_and(RouteCancelToken::is_cancelled) {
+                active_child_pids()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+                terminate_pid(id);
+            }
         }
         Self(pid)
     }
@@ -92,32 +262,70 @@ impl Drop for ActiveChildPidGuard {
     }
 }
 
+fn take_matching_active_pids(route_id: &str, slug: &str) -> Vec<u32> {
+    let mut guard = active_child_pids()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let matching: Vec<u32> = guard
+        .iter()
+        .filter_map(|(&pid, owner)| {
+            owner
+                .as_deref()
+                .filter(|o| *o == route_id || *o == slug)
+                .map(|_| pid)
+        })
+        .collect();
+    for pid in &matching {
+        guard.remove(pid);
+    }
+    matching
+}
+
+pub fn cancel_route_video_download(route_id: &str) {
+    let slug = slugify(route_id);
+    for pid in take_matching_active_pids(route_id, &slug) {
+        terminate_pid(pid);
+    }
+    {
+        let guard = cancel_registry().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(token) = guard.get(route_id) {
+            token.cancel();
+        }
+        if slug != route_id {
+            if let Some(token) = guard.get(&slug) {
+                token.cancel();
+            }
+        }
+    }
+    for pid in take_matching_active_pids(route_id, &slug) {
+        terminate_pid(pid);
+    }
+}
+
 pub fn terminate_active_video_processes() {
-    let pids: Vec<u32> = {
+    let initial_pids: Vec<u32> = {
         let mut guard = active_child_pids()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        guard.drain().collect()
+        guard.drain().map(|(pid, _)| pid).collect()
     };
-    for pid in pids {
-        #[cfg(windows)]
-        {
-            let mut cmd = StdCommand::new("taskkill");
-            configure_std_command(&mut cmd);
-            let _ = cmd
-                .args(["/F", "/T", "/PID", &pid.to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+    for pid in initial_pids {
+        terminate_pid(pid);
+    }
+    {
+        let guard = cancel_registry().lock().unwrap_or_else(|e| e.into_inner());
+        for token in guard.values() {
+            token.cancel();
         }
-        #[cfg(unix)]
-        {
-            let _ = StdCommand::new("kill")
-                .args(["-TERM", &pid.to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
+    }
+    let trailing_pids: Vec<u32> = {
+        let mut guard = active_child_pids()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.drain().map(|(pid, _)| pid).collect()
+    };
+    for pid in trailing_pids {
+        terminate_pid(pid);
     }
 }
 
@@ -138,6 +346,7 @@ pub fn cleanup_stale_temp_files(routes_dir: &Path) {
                         continue;
                     };
                     if name.starts_with(VIDEO_RAW_TMP_FILENAME)
+                        || name == VIDEO_RAW_FILENAME
                         || name == VIDEO_60FPS_TMP_FILENAME
                         || name == "archive.zip.tmp"
                     {
@@ -202,6 +411,7 @@ struct BinaryDownloadSpec<'a> {
 }
 
 fn configure_std_command(cmd: &mut StdCommand) -> &mut StdCommand {
+    cmd.stdin(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -211,10 +421,15 @@ fn configure_std_command(cmd: &mut StdCommand) -> &mut StdCommand {
 }
 
 fn configure_tokio_command(cmd: &mut Command) -> &mut Command {
+    cmd.stdin(Stdio::null());
     cmd.kill_on_drop(true);
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
     }
     cmd
 }
@@ -329,11 +544,19 @@ pub fn resolve_ffprobe_bin_for_routes(routes_dir: &Path) -> PathBuf {
     resolve_ffprobe_bin(Some(&tools_dir)).unwrap_or_else(|| PathBuf::from("ffprobe"))
 }
 
-pub async fn probe_video_duration_secs(routes_dir: &Path, video_path: &Path) -> Option<f64> {
+async fn probe_video_duration_secs_inner(
+    routes_dir: &Path,
+    video_path: &Path,
+    route_id: Option<&str>,
+    cancel: Option<&RouteCancelToken>,
+) -> Option<f64> {
+    if cancel.is_some_and(RouteCancelToken::is_cancelled) {
+        return None;
+    }
     let ffprobe_bin = resolve_ffprobe_bin_for_routes(routes_dir);
     let mut cmd = Command::new(&ffprobe_bin);
     configure_tokio_command(&mut cmd);
-    let child = cmd
+    let mut child = cmd
         .args([
             "-v",
             "error",
@@ -347,18 +570,52 @@ pub async fn probe_video_duration_secs(routes_dir: &Path, video_path: &Path) -> 
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let _pid_guard = ActiveChildPidGuard::register(child.id());
-    let output = child.wait_with_output().await.ok()?;
-    if !output.status.success() {
+    let _pid_guard = ActiveChildPidGuard::register(route_id, child.id(), cancel);
+    let stdout_task = child.stdout.take().map(|mut stdout| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf).await;
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+    let status = if let Some(token) = cancel {
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => {
+                kill_child_process_tree(&mut child).await;
+                return None;
+            }
+            res = child.wait() => res.ok()?,
+        }
+    } else {
+        child.wait().await.ok()?
+    };
+    if !status.success() || cancel.is_some_and(RouteCancelToken::is_cancelled) {
         return None;
     }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = match stdout_task {
+        Some(handle) => handle.await.unwrap_or_default(),
+        None => String::new(),
+    };
     let duration = text.trim().parse::<f64>().ok()?;
     if duration.is_finite() && duration > 1.0 {
         Some(duration)
     } else {
         None
     }
+}
+
+pub async fn probe_video_duration_secs(routes_dir: &Path, video_path: &Path) -> Option<f64> {
+    probe_video_duration_secs_inner(routes_dir, video_path, None, None).await
+}
+
+pub(crate) async fn probe_video_duration_secs_with_cancel(
+    routes_dir: &Path,
+    video_path: &Path,
+    route_id: &str,
+    cancel: &RouteCancelToken,
+) -> Option<f64> {
+    probe_video_duration_secs_inner(routes_dir, video_path, Some(route_id), Some(cancel)).await
 }
 
 pub fn parse_youtube_video_id(video_url: &str) -> Option<String> {
@@ -477,11 +734,16 @@ fn build_download_client() -> reqwest::Client {
 
 async fn download_binary_to_file<F>(
     spec: &BinaryDownloadSpec<'_>,
+    cancel: &RouteCancelToken,
     on_progress: &mut F,
 ) -> Result<()>
 where
     F: FnMut(DownloadProgress),
 {
+    if cancel.is_cancelled() {
+        return Err(route_cancel_error());
+    }
+
     let start_pct = spec.progress_start_pct.clamp(0.0, 99.0);
     let span_pct = (spec.progress_end_pct.clamp(start_pct, 99.5) - start_pct).max(0.0);
 
@@ -493,7 +755,11 @@ where
     });
 
     let client = build_download_client();
-    let resp = client.get(spec.url).send().await?;
+    let resp = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(route_cancel_error()),
+        res = client.get(spec.url).send() => res?,
+    };
     let status = resp.status();
     if !status.is_success() {
         return Err(VelowayError::InvalidRoute(format!(
@@ -507,7 +773,24 @@ where
     let mut downloaded: u64 = 0;
     let mut last_reported_pct = start_pct;
 
-    while let Some(chunk_res) = stream.next().await {
+    loop {
+        if cancel.is_cancelled() {
+            drop(file);
+            let _ = tokio::fs::remove_file(spec.dest_path).await;
+            return Err(route_cancel_error());
+        }
+        let next_chunk = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                drop(file);
+                let _ = tokio::fs::remove_file(spec.dest_path).await;
+                return Err(route_cancel_error());
+            }
+            item = stream.next() => item,
+        };
+        let Some(chunk_res) = next_chunk else {
+            break;
+        };
         let chunk = chunk_res?;
         file.write_all(&chunk).await?;
         downloaded = downloaded.saturating_add(chunk.len() as u64);
@@ -527,6 +810,12 @@ where
         }
     }
 
+    if cancel.is_cancelled() {
+        drop(file);
+        let _ = tokio::fs::remove_file(spec.dest_path).await;
+        return Err(route_cancel_error());
+    }
+
     file.flush().await?;
     drop(file);
 
@@ -543,11 +832,16 @@ async fn download_ytdlp_bin_locked<F>(
     tools_dir: &Path,
     route_id: &str,
     label: &str,
+    cancel: &RouteCancelToken,
     on_progress: &mut F,
 ) -> Result<PathBuf>
 where
     F: FnMut(DownloadProgress),
 {
+    if cancel.is_cancelled() {
+        return Err(route_cancel_error());
+    }
+
     tokio::fs::create_dir_all(tools_dir).await?;
     let final_path = tools_dir.join(YTDLP_BINARY_NAME);
     let tmp_path = tools_dir.join(format!("{YTDLP_BINARY_NAME}.tmp"));
@@ -562,6 +856,7 @@ where
             progress_start_pct: 1.0,
             progress_end_pct: 6.0,
         },
+        cancel,
         on_progress,
     )
     .await;
@@ -597,12 +892,23 @@ where
 async fn ensure_ytdlp_bin<F>(
     tools_dir: &Path,
     route_id: &str,
+    cancel: &RouteCancelToken,
     on_progress: &mut F,
 ) -> Result<PathBuf>
 where
     F: FnMut(DownloadProgress),
 {
-    let _guard = tool_provision_lock().lock().await;
+    if cancel.is_cancelled() {
+        return Err(route_cancel_error());
+    }
+    let _guard = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(route_cancel_error()),
+        guard = tool_provision_lock().lock() => guard,
+    };
+    if cancel.is_cancelled() {
+        return Err(route_cancel_error());
+    }
     if let Some(existing) = resolve_ytdlp_bin(Some(tools_dir)) {
         return Ok(existing);
     }
@@ -611,6 +917,7 @@ where
         tools_dir,
         route_id,
         "Installation automatique de yt-dlp…",
+        cancel,
         on_progress,
     )
     .await
@@ -619,16 +926,28 @@ where
 async fn force_redownload_ytdlp_bin<F>(
     tools_dir: &Path,
     route_id: &str,
+    cancel: &RouteCancelToken,
     on_progress: &mut F,
 ) -> Result<PathBuf>
 where
     F: FnMut(DownloadProgress),
 {
-    let _guard = tool_provision_lock().lock().await;
+    if cancel.is_cancelled() {
+        return Err(route_cancel_error());
+    }
+    let _guard = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(route_cancel_error()),
+        guard = tool_provision_lock().lock() => guard,
+    };
+    if cancel.is_cancelled() {
+        return Err(route_cancel_error());
+    }
     download_ytdlp_bin_locked(
         tools_dir,
         route_id,
         "Mise à jour automatique de yt-dlp…",
+        cancel,
         on_progress,
     )
     .await
@@ -729,11 +1048,15 @@ fn extract_ffmpeg_executables_from_zip(
 async fn ensure_windows_ffmpeg_in_tools_dir<F>(
     tools_dir: &Path,
     route_id: &str,
+    cancel: &RouteCancelToken,
     on_progress: &mut F,
 ) -> Result<(PathBuf, Option<PathBuf>)>
 where
     F: FnMut(DownloadProgress),
 {
+    if cancel.is_cancelled() {
+        return Err(route_cancel_error());
+    }
     tokio::fs::create_dir_all(tools_dir).await?;
     let zip_tmp = tools_dir.join("ffmpeg.zip.tmp");
 
@@ -747,6 +1070,7 @@ where
             progress_start_pct: 1.0,
             progress_end_pct: 8.0,
         },
+        cancel,
         on_progress,
     )
     .await;
@@ -754,6 +1078,11 @@ where
     if let Err(err) = dl_res {
         let _ = tokio::fs::remove_file(&zip_tmp).await;
         return Err(err);
+    }
+
+    if cancel.is_cancelled() {
+        let _ = tokio::fs::remove_file(&zip_tmp).await;
+        return Err(route_cancel_error());
     }
 
     on_progress(DownloadProgress {
@@ -765,10 +1094,17 @@ where
 
     let zip_path_owned = zip_tmp.clone();
     let tools_dir_owned = tools_dir.to_path_buf();
-    let extract_res = tokio::task::spawn_blocking(move || {
+    let extract_handle = tokio::task::spawn_blocking(move || {
         extract_ffmpeg_executables_from_zip(&zip_path_owned, &tools_dir_owned)
-    })
-    .await;
+    });
+    let extract_res = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let _ = tokio::fs::remove_file(&zip_tmp).await;
+            return Err(route_cancel_error());
+        }
+        res = extract_handle => res,
+    };
 
     let _ = tokio::fs::remove_file(&zip_tmp).await;
 
@@ -781,24 +1117,32 @@ where
     }
 }
 
-async fn resolve_or_provision_ffmpeg<F>(
+pub(crate) async fn resolve_or_provision_ffmpeg<F>(
     tools_dir: &Path,
     route_id: &str,
+    cancel: &RouteCancelToken,
     on_progress: &mut F,
 ) -> (Option<PathBuf>, Option<PathBuf>)
 where
     F: FnMut(DownloadProgress),
 {
-    let _guard = tool_provision_lock().lock().await;
+    if cancel.is_cancelled() {
+        return (None, None);
+    }
+    let _guard = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return (None, None),
+        guard = tool_provision_lock().lock() => guard,
+    };
     let ffmpeg = resolve_ffmpeg_bin(Some(tools_dir));
     let ffprobe = resolve_ffprobe_bin(Some(tools_dir));
-    if ffmpeg.is_some() {
+    if ffmpeg.is_some() || cancel.is_cancelled() {
         return (ffmpeg, ffprobe);
     }
 
     #[cfg(windows)]
     {
-        match ensure_windows_ffmpeg_in_tools_dir(tools_dir, route_id, on_progress).await {
+        match ensure_windows_ffmpeg_in_tools_dir(tools_dir, route_id, cancel, on_progress).await {
             Ok((ff, fp)) => return (Some(ff), fp.or(ffprobe)),
             Err(err) => {
                 tracing::warn!(
@@ -812,7 +1156,7 @@ where
 
     #[cfg(not(windows))]
     {
-        let _ = (route_id, on_progress);
+        let _ = (route_id, cancel, on_progress);
     }
 
     (None, ffprobe)
@@ -881,6 +1225,7 @@ async fn cleanup_temp_variants(dest_tmp_path: &Path) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_youtube_to_file<F>(
     ytdlp_bin: &Path,
     ffmpeg_bin: Option<&Path>,
@@ -888,18 +1233,23 @@ async fn download_youtube_to_file<F>(
     dest_tmp_path: &Path,
     route_id: &str,
     max_progress_pct: f64,
+    cancel: &RouteCancelToken,
     on_progress: &mut F,
 ) -> Result<PathBuf>
 where
     F: FnMut(DownloadProgress),
 {
+    if cancel.is_cancelled() {
+        return Err(route_cancel_error());
+    }
+
     cleanup_temp_variants(dest_tmp_path).await;
 
     on_progress(DownloadProgress {
         catalog_id: route_id.to_string(),
         status: DownloadStatus::Downloading,
         progress_pct: 0.0,
-        message: "Téléchargement YouTube 1080p 60 fps…".to_string(),
+        message: "Téléchargement de la vidéo locale 1080p…".to_string(),
     });
 
     let mut cmd = Command::new(ytdlp_bin);
@@ -930,7 +1280,7 @@ where
         .stderr(Stdio::piped());
 
     let mut child = cmd.spawn()?;
-    let _pid_guard = ActiveChildPidGuard::register(child.id());
+    let _pid_guard = ActiveChildPidGuard::register(Some(route_id), child.id(), Some(cancel));
 
     let stderr_task = child.stderr.take().map(|mut stderr| {
         tokio::spawn(async move {
@@ -945,8 +1295,22 @@ where
         let mut buf = Vec::new();
         let mut last_reported_pct: f64 = -1.0;
         loop {
+            if cancel.is_cancelled() {
+                kill_child_process_tree(&mut child).await;
+                cleanup_temp_variants(dest_tmp_path).await;
+                return Err(route_cancel_error());
+            }
             buf.clear();
-            match reader.read_until(b'\n', &mut buf).await {
+            let read_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    kill_child_process_tree(&mut child).await;
+                    cleanup_temp_variants(dest_tmp_path).await;
+                    return Err(route_cancel_error());
+                }
+                res = reader.read_until(b'\n', &mut buf) => res,
+            };
+            match read_res {
                 Ok(0) => break,
                 Ok(_) => {
                     let line = String::from_utf8_lossy(&buf);
@@ -960,7 +1324,7 @@ where
                                 catalog_id: route_id.to_string(),
                                 status: DownloadStatus::Downloading,
                                 progress_pct: pct,
-                                message: format!("Téléchargement YouTube : {raw_pct:.0} %"),
+                                message: format!("Téléchargement local : {raw_pct:.0} %"),
                             });
                         }
                     }
@@ -970,16 +1334,29 @@ where
         }
     }
 
-    let status = child.wait().await?;
+    let status = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            kill_child_process_tree(&mut child).await;
+            cleanup_temp_variants(dest_tmp_path).await;
+            return Err(route_cancel_error());
+        }
+        res = child.wait() => res?,
+    };
     let stderr_text = match stderr_task {
         Some(handle) => handle.await.unwrap_or_default(),
         None => String::new(),
     };
 
+    if cancel.is_cancelled() {
+        cleanup_temp_variants(dest_tmp_path).await;
+        return Err(route_cancel_error());
+    }
+
     if !status.success() {
         cleanup_temp_variants(dest_tmp_path).await;
         return Err(VelowayError::InvalidRoute(format!(
-            "Échec du téléchargement YouTube : {}",
+            "Échec du téléchargement vidéo : {}",
             stderr_text.trim()
         )));
     }
@@ -995,6 +1372,7 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_stream_to_file<F>(
     url: &str,
     range: Option<(u64, u64)>,
@@ -1002,18 +1380,27 @@ async fn download_stream_to_file<F>(
     dest_path: &Path,
     route_id: &str,
     max_progress_pct: f64,
+    cancel: &RouteCancelToken,
     on_progress: &mut F,
 ) -> Result<()>
 where
     F: FnMut(DownloadProgress),
 {
+    if cancel.is_cancelled() {
+        return Err(route_cancel_error());
+    }
+
     let client = build_download_client();
     let mut req = client.get(url);
     if let Some((start, end)) = range {
         req = req.header(reqwest::header::RANGE, format!("bytes={start}-{end}"));
     }
 
-    let resp = req.send().await?;
+    let resp = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(route_cancel_error()),
+        res = req.send() => res?,
+    };
     let status = resp.status();
     if range.is_some() {
         if status != reqwest::StatusCode::PARTIAL_CONTENT {
@@ -1043,7 +1430,24 @@ where
         message: "Téléchargement de la vidéo locale…".to_string(),
     });
 
-    while let Some(chunk_res) = stream.next().await {
+    loop {
+        if cancel.is_cancelled() {
+            drop(file);
+            let _ = tokio::fs::remove_file(dest_path).await;
+            return Err(route_cancel_error());
+        }
+        let next_chunk = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                drop(file);
+                let _ = tokio::fs::remove_file(dest_path).await;
+                return Err(route_cancel_error());
+            }
+            item = stream.next() => item,
+        };
+        let Some(chunk_res) = next_chunk else {
+            break;
+        };
         let chunk = chunk_res?;
         file.write_all(&chunk).await?;
         downloaded = downloaded.saturating_add(chunk.len() as u64);
@@ -1067,6 +1471,12 @@ where
         }
     }
 
+    if cancel.is_cancelled() {
+        drop(file);
+        let _ = tokio::fs::remove_file(dest_path).await;
+        return Err(route_cancel_error());
+    }
+
     file.flush().await?;
     drop(file);
 
@@ -1079,10 +1489,18 @@ where
     Ok(())
 }
 
-async fn probe_video_stream(ffprobe_bin: &Path, src_path: &Path) -> Option<VideoStreamProbe> {
+async fn probe_video_stream(
+    ffprobe_bin: &Path,
+    src_path: &Path,
+    route_id: &str,
+    cancel: &RouteCancelToken,
+) -> Option<VideoStreamProbe> {
+    if cancel.is_cancelled() {
+        return None;
+    }
     let mut cmd = Command::new(ffprobe_bin);
     configure_tokio_command(&mut cmd);
-    let child = cmd
+    let mut child = cmd
         .args([
             "-v",
             "error",
@@ -1098,14 +1516,30 @@ async fn probe_video_stream(ffprobe_bin: &Path, src_path: &Path) -> Option<Video
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let _pid_guard = ActiveChildPidGuard::register(child.id());
-    let output = child.wait_with_output().await.ok()?;
-
-    if !output.status.success() {
+    let _pid_guard = ActiveChildPidGuard::register(Some(route_id), child.id(), Some(cancel));
+    let stdout_task = child.stdout.take().map(|mut stdout| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf).await;
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+    let status = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            kill_child_process_tree(&mut child).await;
+            return None;
+        }
+        res = child.wait() => res.ok()?,
+    };
+    if !status.success() || cancel.is_cancelled() {
         return None;
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = match stdout_task {
+        Some(handle) => handle.await.unwrap_or_default(),
+        None => String::new(),
+    };
     parse_ffprobe_output(&stdout)
 }
 
@@ -1114,11 +1548,16 @@ async fn fast_remux_video_mp4<F>(
     src_path: &Path,
     tmp_out_path: &Path,
     spec: &OptimizeSpec<'_>,
+    cancel: &RouteCancelToken,
     on_progress: &mut F,
 ) -> Result<()>
 where
     F: FnMut(DownloadProgress),
 {
+    if cancel.is_cancelled() {
+        return Err(route_cancel_error());
+    }
+
     let start_pct = spec.progress_start_pct.clamp(0.0, 99.0);
     let end_pct = spec.progress_end_pct.clamp(start_pct, 99.5);
 
@@ -1131,7 +1570,7 @@ where
 
     let mut cmd = Command::new(ffmpeg_bin);
     configure_tokio_command(&mut cmd);
-    let child = cmd
+    let mut child = cmd
         .args(["-y", "-v", "error", "-i"])
         .arg(src_path)
         .args(["-c:v", "copy", "-an", "-movflags", "+faststart"])
@@ -1139,11 +1578,34 @@ where
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()?;
-    let _pid_guard = ActiveChildPidGuard::register(child.id());
-    let output = child.wait_with_output().await?;
+    let _pid_guard = ActiveChildPidGuard::register(Some(spec.route_id), child.id(), Some(cancel));
 
-    if !output.status.success() {
-        let stderr_text = String::from_utf8_lossy(&output.stderr);
+    let stderr_task = child.stderr.take().map(|mut stderr| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf).await;
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+
+    let status = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            kill_child_process_tree(&mut child).await;
+            return Err(route_cancel_error());
+        }
+        res = child.wait() => res?,
+    };
+    let stderr_text = match stderr_task {
+        Some(handle) => handle.await.unwrap_or_default(),
+        None => String::new(),
+    };
+
+    if cancel.is_cancelled() {
+        return Err(route_cancel_error());
+    }
+
+    if !status.success() {
         return Err(VelowayError::InvalidRoute(format!(
             "Échec de la finalisation MP4 locale : {}",
             stderr_text.trim()
@@ -1165,11 +1627,16 @@ async fn optimize_video_1080p60<F>(
     src_path: &Path,
     tmp_out_path: &Path,
     spec: &OptimizeSpec<'_>,
+    cancel: &RouteCancelToken,
     on_progress: &mut F,
 ) -> Result<()>
 where
     F: FnMut(DownloadProgress),
 {
+    if cancel.is_cancelled() {
+        return Err(route_cancel_error());
+    }
+
     let start_pct = spec.progress_start_pct.clamp(0.0, 99.0);
     let span_pct = (spec.progress_end_pct.clamp(start_pct, 99.5) - start_pct).max(0.0);
 
@@ -1208,7 +1675,7 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let _pid_guard = ActiveChildPidGuard::register(child.id());
+    let _pid_guard = ActiveChildPidGuard::register(Some(spec.route_id), child.id(), Some(cancel));
 
     let stderr_task = child.stderr.take().map(|mut stderr| {
         tokio::spawn(async move {
@@ -1223,8 +1690,20 @@ where
         let mut buf = Vec::new();
         let mut last_pct = start_pct;
         loop {
+            if cancel.is_cancelled() {
+                kill_child_process_tree(&mut child).await;
+                return Err(route_cancel_error());
+            }
             buf.clear();
-            match reader.read_until(b'\n', &mut buf).await {
+            let read_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    kill_child_process_tree(&mut child).await;
+                    return Err(route_cancel_error());
+                }
+                res = reader.read_until(b'\n', &mut buf) => res,
+            };
+            match read_res {
                 Ok(0) => break,
                 Ok(_) => {
                     let line = String::from_utf8_lossy(&buf);
@@ -1253,11 +1732,22 @@ where
         }
     }
 
-    let status = child.wait().await?;
+    let status = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            kill_child_process_tree(&mut child).await;
+            return Err(route_cancel_error());
+        }
+        res = child.wait() => res?,
+    };
     let stderr_text = match stderr_task {
         Some(handle) => handle.await.unwrap_or_default(),
         None => String::new(),
     };
+
+    if cancel.is_cancelled() {
+        return Err(route_cancel_error());
+    }
 
     if !status.success() {
         return Err(VelowayError::InvalidRoute(format!(
@@ -1274,28 +1764,58 @@ async fn optimize_local_video_file_with_tools<F>(
     route_dir: &Path,
     spec: &OptimizeSpec<'_>,
     tools: &VideoToolPaths,
+    cancel: &RouteCancelToken,
     on_progress: &mut F,
 ) -> Result<String>
 where
     F: FnMut(DownloadProgress),
 {
+    if cancel.is_cancelled() {
+        return Err(route_cancel_error());
+    }
+
     let tmp_60fps = route_dir.join(VIDEO_60FPS_TMP_FILENAME);
     let final_60fps = route_dir.join(VIDEO_60FPS_FILENAME);
 
     let probe = match tools.ffprobe.as_deref() {
-        Some(bin) => probe_video_stream(bin, src_path).await,
+        Some(bin) => probe_video_stream(bin, src_path, spec.route_id, cancel).await,
         None => None,
     };
 
+    if cancel.is_cancelled() {
+        return Err(route_cancel_error());
+    }
+
     let process_res = if needs_video_transcode(probe.as_ref()) {
-        optimize_video_1080p60(&tools.ffmpeg, src_path, &tmp_60fps, spec, on_progress).await
+        optimize_video_1080p60(
+            &tools.ffmpeg,
+            src_path,
+            &tmp_60fps,
+            spec,
+            cancel,
+            on_progress,
+        )
+        .await
     } else {
-        fast_remux_video_mp4(&tools.ffmpeg, src_path, &tmp_60fps, spec, on_progress).await
+        fast_remux_video_mp4(
+            &tools.ffmpeg,
+            src_path,
+            &tmp_60fps,
+            spec,
+            cancel,
+            on_progress,
+        )
+        .await
     };
 
     if let Err(err) = process_res {
         let _ = tokio::fs::remove_file(&tmp_60fps).await;
         return Err(err);
+    }
+
+    if cancel.is_cancelled() {
+        let _ = tokio::fs::remove_file(&tmp_60fps).await;
+        return Err(route_cancel_error());
     }
 
     #[cfg(windows)]
@@ -1311,13 +1831,15 @@ where
     Ok(VIDEO_60FPS_FILENAME.to_string())
 }
 
-pub async fn optimize_local_video_file<F>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn optimize_local_video_file_with_cancel<F>(
     src_path: &Path,
     route_dir: &Path,
     estimated_duration_sec: f64,
     route_id: &str,
     progress_start_pct: f64,
     progress_end_pct: f64,
+    cancel: &RouteCancelToken,
     on_progress: &mut F,
 ) -> Result<String>
 where
@@ -1334,20 +1856,55 @@ where
         progress_start_pct,
         progress_end_pct,
     };
-    optimize_local_video_file_with_tools(src_path, route_dir, &spec, &tools, on_progress).await
+    optimize_local_video_file_with_tools(src_path, route_dir, &spec, &tools, cancel, on_progress)
+        .await
 }
 
-async fn cache_and_optimize_route_video_with_tools<F>(
+pub async fn optimize_local_video_file<F>(
+    src_path: &Path,
+    route_dir: &Path,
+    estimated_duration_sec: f64,
+    route_id: &str,
+    progress_start_pct: f64,
+    progress_end_pct: f64,
+    on_progress: &mut F,
+) -> Result<String>
+where
+    F: FnMut(DownloadProgress),
+{
+    let cancel_guard = RouteCancelGuard::begin(route_id);
+    let cancel = cancel_guard.token();
+    optimize_local_video_file_with_cancel(
+        src_path,
+        route_dir,
+        estimated_duration_sec,
+        route_id,
+        progress_start_pct,
+        progress_end_pct,
+        &cancel,
+        on_progress,
+    )
+    .await
+}
+
+async fn cache_and_optimize_route_video_with_tools_locked<F>(
     library: &RouteLibrary,
     route_id: &str,
     overrides: ToolOverrides,
+    cancel: &RouteCancelToken,
     mut on_progress: F,
 ) -> Result<RouteManifest>
 where
     F: FnMut(DownloadProgress),
 {
-    let result =
-        cache_and_optimize_route_video_inner(library, route_id, overrides, &mut on_progress).await;
+    let result = cache_and_optimize_route_video_inner(
+        library,
+        route_id,
+        overrides,
+        cancel,
+        &mut on_progress,
+    )
+    .await;
     if let Err(ref err) = result {
         on_progress(DownloadProgress {
             catalog_id: route_id.to_string(),
@@ -1359,15 +1916,105 @@ where
     result
 }
 
+async fn cache_and_optimize_route_video_with_tools_and_cancel<F>(
+    library: &RouteLibrary,
+    route_id: &str,
+    overrides: ToolOverrides,
+    cancel: &RouteCancelToken,
+    mut on_progress: F,
+) -> Result<RouteManifest>
+where
+    F: FnMut(DownloadProgress),
+{
+    let op_lock = route_operation_lock(route_id);
+    let _op_guard = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let err = route_cancel_error();
+            on_progress(DownloadProgress {
+                catalog_id: route_id.to_string(),
+                status: DownloadStatus::Error,
+                progress_pct: 0.0,
+                message: err.to_string(),
+            });
+            return Err(err);
+        }
+        guard = op_lock.lock() => guard,
+    };
+    if cancel.is_cancelled() {
+        let err = route_cancel_error();
+        on_progress(DownloadProgress {
+            catalog_id: route_id.to_string(),
+            status: DownloadStatus::Error,
+            progress_pct: 0.0,
+            message: err.to_string(),
+        });
+        return Err(err);
+    }
+    cache_and_optimize_route_video_with_tools_locked(
+        library,
+        route_id,
+        overrides,
+        cancel,
+        on_progress,
+    )
+    .await
+}
+
+#[cfg(test)]
+async fn cache_and_optimize_route_video_with_tools<F>(
+    library: &RouteLibrary,
+    route_id: &str,
+    overrides: ToolOverrides,
+    on_progress: F,
+) -> Result<RouteManifest>
+where
+    F: FnMut(DownloadProgress),
+{
+    let cancel_guard = RouteCancelGuard::begin(route_id);
+    let cancel = cancel_guard.token();
+    cache_and_optimize_route_video_with_tools_and_cancel(
+        library,
+        route_id,
+        overrides,
+        &cancel,
+        on_progress,
+    )
+    .await
+}
+
+pub(crate) async fn cache_and_optimize_route_video_locked<F>(
+    library: &RouteLibrary,
+    route_id: &str,
+    cancel: &RouteCancelToken,
+    on_progress: F,
+) -> Result<RouteManifest>
+where
+    F: FnMut(DownloadProgress),
+{
+    cache_and_optimize_route_video_with_tools_locked(
+        library,
+        route_id,
+        ToolOverrides::default(),
+        cancel,
+        on_progress,
+    )
+    .await
+}
+
 async fn cache_and_optimize_route_video_inner<F>(
     library: &RouteLibrary,
     route_id: &str,
     overrides: ToolOverrides,
+    cancel: &RouteCancelToken,
     on_progress: &mut F,
 ) -> Result<RouteManifest>
 where
     F: FnMut(DownloadProgress),
 {
+    if cancel.is_cancelled() {
+        return Err(route_cancel_error());
+    }
     let mut manifest = library.load_manifest(route_id)?;
     let route_dir = library.route_dir(&manifest.id);
     std::fs::create_dir_all(&route_dir)?;
@@ -1399,8 +2046,11 @@ where
                 .or_else(|| resolve_ffprobe_bin(Some(&tools_dir))),
         )
     } else {
-        resolve_or_provision_ffmpeg(&tools_dir, &manifest.id, on_progress).await
+        resolve_or_provision_ffmpeg(&tools_dir, &manifest.id, cancel, on_progress).await
     };
+    if cancel.is_cancelled() {
+        return Err(route_cancel_error());
+    }
     let will_optimize = ffmpeg_bin.is_some();
 
     if existing_local.is_some() && !will_optimize {
@@ -1436,6 +2086,7 @@ where
                     &video_raw_tmp,
                     &manifest.id,
                     max_dl_pct,
+                    cancel,
                     on_progress,
                 )
                 .await
@@ -1452,7 +2103,9 @@ where
                     let is_override = overrides.ytdlp.is_some();
                     let ytdlp_bin = match overrides.ytdlp {
                         Some(bin) => bin,
-                        None => ensure_ytdlp_bin(&tools_dir, &manifest.id, on_progress).await?,
+                        None => {
+                            ensure_ytdlp_bin(&tools_dir, &manifest.id, cancel, on_progress).await?
+                        }
                     };
                     let first_attempt = download_youtube_to_file(
                         &ytdlp_bin,
@@ -1461,23 +2114,31 @@ where
                         &video_raw_tmp,
                         &manifest.id,
                         max_dl_pct,
+                        cancel,
                         on_progress,
                     )
                     .await;
                     match first_attempt {
                         Ok(path) => Ok(path),
                         Err(first_err)
-                            if !is_override && is_managed_ytdlp_bin(&ytdlp_bin, &tools_dir) =>
+                            if !cancel.is_cancelled()
+                                && !is_override
+                                && is_managed_ytdlp_bin(&ytdlp_bin, &tools_dir) =>
                         {
                             tracing::warn!(
                                 route_id = %manifest.id,
                                 error = %first_err,
                                 "managed yt-dlp failed, forcing update and retrying once"
                             );
-                            match force_redownload_ytdlp_bin(&tools_dir, &manifest.id, on_progress)
-                                .await
+                            match force_redownload_ytdlp_bin(
+                                &tools_dir,
+                                &manifest.id,
+                                cancel,
+                                on_progress,
+                            )
+                            .await
                             {
-                                Ok(updated_bin) => {
+                                Ok(updated_bin) if !cancel.is_cancelled() => {
                                     download_youtube_to_file(
                                         &updated_bin,
                                         ffmpeg_bin.as_deref(),
@@ -1485,10 +2146,13 @@ where
                                         &video_raw_tmp,
                                         &manifest.id,
                                         max_dl_pct,
+                                        cancel,
                                         on_progress,
                                     )
                                     .await
                                 }
+                                Ok(_) => Err(route_cancel_error()),
+                                Err(update_err) if cancel.is_cancelled() => Err(update_err),
                                 Err(_) => Err(first_err),
                             }
                         }
@@ -1512,6 +2176,7 @@ where
                 &video_raw_tmp,
                 &manifest.id,
                 max_dl_pct,
+                cancel,
                 on_progress,
             )
             .await
@@ -1531,6 +2196,13 @@ where
             }
         };
 
+        if cancel.is_cancelled() {
+            cleanup_temp_variants(&video_raw_tmp).await;
+            let _ = tokio::fs::remove_file(&produced_path).await;
+            let _ = tokio::fs::remove_file(&video_raw).await;
+            return Err(route_cancel_error());
+        }
+
         #[cfg(windows)]
         {
             let _ = tokio::fs::remove_file(&video_raw).await;
@@ -1540,6 +2212,13 @@ where
         downloaded_temp = true;
         video_raw.clone()
     };
+
+    if cancel.is_cancelled() {
+        if downloaded_temp {
+            let _ = tokio::fs::remove_file(&video_raw).await;
+        }
+        return Err(route_cancel_error());
+    }
 
     if let Some(ffmpeg_path) = ffmpeg_bin {
         let estimated_duration_sec = manifest
@@ -1564,47 +2243,66 @@ where
                 ffmpeg: ffmpeg_path,
                 ffprobe: ffprobe_bin,
             },
+            cancel,
             on_progress,
         )
         .await;
 
-        let optimized_filename = match optimized_res {
-            Ok(filename) => filename,
-            Err(err) => {
+        match optimized_res {
+            Ok(optimized_filename) => {
                 if downloaded_temp {
                     let _ = tokio::fs::remove_file(&video_raw).await;
                 }
-                return Err(err);
+                if cancel.is_cancelled() {
+                    let _ = tokio::fs::remove_file(route_dir.join(&optimized_filename)).await;
+                    return Err(route_cancel_error());
+                }
+                let previous_video_file = manifest.video_file.clone();
+                manifest.video_file = Some(optimized_filename.clone());
+                library.save_manifest(&manifest)?;
+                if optimized_filename != VIDEO_LOCAL_FILENAME {
+                    let leftover_local = route_dir.join(VIDEO_LOCAL_FILENAME);
+                    if leftover_local.is_file() {
+                        let _ = tokio::fs::remove_file(&leftover_local).await;
+                    }
+                }
+                if let Some(prev) = previous_video_file {
+                    if prev != optimized_filename && prev != VIDEO_LOCAL_FILENAME {
+                        let prev_path = route_dir.join(&prev);
+                        if prev_path.is_file() {
+                            let _ = tokio::fs::remove_file(&prev_path).await;
+                        }
+                    }
+                }
+                on_progress(DownloadProgress {
+                    catalog_id: manifest.id.clone(),
+                    status: DownloadStatus::Ready,
+                    progress_pct: 100.0,
+                    message: "Vidéo locale 1080p 60 fps prête".to_string(),
+                });
+                return Ok(manifest);
             }
-        };
+            Err(err) => {
+                if cancel.is_cancelled() {
+                    if downloaded_temp {
+                        let _ = tokio::fs::remove_file(&video_raw).await;
+                    }
+                    return Err(route_cancel_error());
+                }
+                tracing::warn!(
+                    route_id = %manifest.id,
+                    error = %err,
+                    "video optimization failed, falling back to raw local MP4"
+                );
+            }
+        }
+    }
 
+    if cancel.is_cancelled() {
         if downloaded_temp {
             let _ = tokio::fs::remove_file(&video_raw).await;
         }
-        let previous_video_file = manifest.video_file.clone();
-        manifest.video_file = Some(optimized_filename.clone());
-        library.save_manifest(&manifest)?;
-        if optimized_filename != VIDEO_LOCAL_FILENAME {
-            let leftover_local = route_dir.join(VIDEO_LOCAL_FILENAME);
-            if leftover_local.is_file() {
-                let _ = tokio::fs::remove_file(&leftover_local).await;
-            }
-        }
-        if let Some(prev) = previous_video_file {
-            if prev != optimized_filename && prev != VIDEO_LOCAL_FILENAME {
-                let prev_path = route_dir.join(&prev);
-                if prev_path.is_file() {
-                    let _ = tokio::fs::remove_file(&prev_path).await;
-                }
-            }
-        }
-        on_progress(DownloadProgress {
-            catalog_id: manifest.id.clone(),
-            status: DownloadStatus::Ready,
-            progress_pct: 100.0,
-            message: "Vidéo locale 1080p 60 fps prête".to_string(),
-        });
-        return Ok(manifest);
+        return Err(route_cancel_error());
     }
 
     if downloaded_temp {
@@ -1627,6 +2325,25 @@ where
     Ok(manifest)
 }
 
+pub async fn cache_and_optimize_route_video_with_cancel<F>(
+    library: &RouteLibrary,
+    route_id: &str,
+    cancel: &RouteCancelToken,
+    on_progress: F,
+) -> Result<RouteManifest>
+where
+    F: FnMut(DownloadProgress),
+{
+    cache_and_optimize_route_video_with_tools_and_cancel(
+        library,
+        route_id,
+        ToolOverrides::default(),
+        cancel,
+        on_progress,
+    )
+    .await
+}
+
 pub async fn cache_and_optimize_route_video<F>(
     library: &RouteLibrary,
     route_id: &str,
@@ -1635,13 +2352,9 @@ pub async fn cache_and_optimize_route_video<F>(
 where
     F: FnMut(DownloadProgress),
 {
-    cache_and_optimize_route_video_with_tools(
-        library,
-        route_id,
-        ToolOverrides::default(),
-        on_progress,
-    )
-    .await
+    let cancel_guard = RouteCancelGuard::begin(route_id);
+    let cancel = cancel_guard.token();
+    cache_and_optimize_route_video_with_cancel(library, route_id, &cancel, on_progress).await
 }
 
 #[cfg(test)]
@@ -2353,6 +3066,7 @@ mod tests {
         let dest = dir.path().join("video_raw.mp4.tmp");
         let url = format!("http://{addr}/archive.zip");
         let mut progress = |_p: DownloadProgress| {};
+        let cancel = RouteCancelToken::new();
         let res = download_stream_to_file(
             &url,
             Some((10, 20)),
@@ -2360,6 +3074,7 @@ mod tests {
             &dest,
             "zip-range-test",
             55.0,
+            &cancel,
             &mut progress,
         )
         .await;
@@ -2379,6 +3094,7 @@ mod tests {
         std::fs::create_dir_all(&tools_dir).expect("mkdir tools");
 
         let stale_files = [
+            route_dir.join("video_raw.mp4"),
             route_dir.join("video_raw.mp4.tmp"),
             route_dir.join("video_raw.mp4.tmp.part"),
             route_dir.join("video_60fps.tmp.mp4"),
@@ -2391,6 +3107,7 @@ mod tests {
         }
         let keep_files = [
             route_dir.join("route.json"),
+            route_dir.join("video.mp4"),
             route_dir.join("video_60fps.mp4"),
             tools_dir.join("yt-dlp"),
         ];
@@ -2406,5 +3123,362 @@ mod tests {
         for path in &keep_files {
             assert!(path.exists());
         }
+    }
+
+    #[tokio::test]
+    async fn cancel_route_video_download_aborts_active_stream_and_cleans_temp_files() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let total_len = 1024 * 1024;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let chunk = vec![0x42u8; 4096];
+                for _ in 0..256 {
+                    if stream.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+        });
+
+        let dir = tempdir().expect("tempdir");
+        let library = RouteLibrary::new(dir.path().join("routes"));
+        let route_id = "cancel-stream-route";
+        let manifest = sample_manifest(route_id, format!("http://{addr}/slow.mp4"));
+        library.save_manifest(&manifest).expect("save manifest");
+
+        let lib_for_task = library.clone();
+        let dl_handle = tokio::spawn(async move {
+            cache_and_optimize_route_video(&lib_for_task, route_id, |_| {}).await
+        });
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        cancel_route_video_download(route_id);
+
+        let res = dl_handle.await.expect("join download task");
+        server_task.abort();
+
+        let err = res.expect_err("cancelled download must return Err");
+        assert!(err.to_string().contains("Téléchargement annulé."));
+
+        let route_dir = library.route_dir(route_id);
+        assert!(!route_dir.join(VIDEO_RAW_TMP_FILENAME).exists());
+        assert!(!route_dir.join(VIDEO_RAW_FILENAME).exists());
+        assert!(!route_dir.join(VIDEO_60FPS_TMP_FILENAME).exists());
+        assert!(!route_dir.join(VIDEO_60FPS_FILENAME).exists());
+        assert!(!route_dir.join(VIDEO_LOCAL_FILENAME).exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_route_video_download_terminates_active_child_and_cleans_temp_files() {
+        let dir = tempdir().expect("tempdir");
+        let mock_bin_dir = dir.path().join("mock-bin");
+        std::fs::create_dir_all(&mock_bin_dir).expect("mkdir mock bin");
+
+        let mock_ytdlp = write_mock_script(
+            &mock_bin_dir,
+            "yt-dlp",
+            "#!/bin/sh\nout=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then\n    out=\"$2\"\n    shift 2\n    continue\n  fi\n  shift\ndone\nprintf 'partial' > \"${out}.part\"\necho \"[download]  10.0% of 100.00MiB at 1.00MiB/s\"\nsleep 15\n",
+        );
+
+        let library = RouteLibrary::new(dir.path().join("routes"));
+        let route_id = "cancel-child-route";
+        let manifest = sample_manifest(route_id, "youtube://X9pjATWhGas".to_string());
+        library.save_manifest(&manifest).expect("save manifest");
+
+        let lib_for_task = library.clone();
+        let dl_handle = tokio::spawn(async move {
+            cache_and_optimize_route_video_with_tools(
+                &lib_for_task,
+                route_id,
+                ToolOverrides {
+                    ytdlp: Some(mock_ytdlp),
+                    ffmpeg: None,
+                    ffprobe: None,
+                },
+                |_| {},
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        cancel_route_video_download(route_id);
+
+        let res = tokio::time::timeout(Duration::from_secs(3), dl_handle)
+            .await
+            .expect("cancel must finish promptly")
+            .expect("join child task");
+
+        let err = res.expect_err("cancelled child download must return Err");
+        assert!(err.to_string().contains("Téléchargement annulé."));
+
+        let route_dir = library.route_dir(route_id);
+        assert!(!route_dir.join(VIDEO_RAW_TMP_FILENAME).exists());
+        assert!(!route_dir
+            .join(format!("{VIDEO_RAW_TMP_FILENAME}.part"))
+            .exists());
+        assert!(!route_dir.join(VIDEO_RAW_FILENAME).exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_route_video_download_kills_unix_process_group_descendants() {
+        let dir = tempdir().expect("tempdir");
+        let mock_bin_dir = dir.path().join("mock-bin");
+        std::fs::create_dir_all(&mock_bin_dir).expect("mkdir mock bin");
+        let child_pid_file = dir.path().join("grandchild.pid");
+
+        let mock_ytdlp = write_mock_script(
+            &mock_bin_dir,
+            "yt-dlp",
+            &format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\necho \"[download]  10.0% of 100.00MiB at 1.00MiB/s\"\nwait\n",
+                child_pid_file.display()
+            ),
+        );
+
+        let library = RouteLibrary::new(dir.path().join("routes"));
+        let route_id = "cancel-pgroup-route";
+        let manifest = sample_manifest(route_id, "youtube://X9pjATWhGas".to_string());
+        library.save_manifest(&manifest).expect("save manifest");
+
+        let lib_for_task = library.clone();
+        let dl_handle = tokio::spawn(async move {
+            cache_and_optimize_route_video_with_tools(
+                &lib_for_task,
+                route_id,
+                ToolOverrides {
+                    ytdlp: Some(mock_ytdlp),
+                    ffmpeg: None,
+                    ffprobe: None,
+                },
+                |_| {},
+            )
+            .await
+        });
+
+        let mut grandchild_pid: Option<String> = None;
+        for _ in 0..40 {
+            if let Ok(content) = std::fs::read_to_string(&child_pid_file) {
+                let trimmed = content.trim().to_string();
+                if !trimmed.is_empty() {
+                    grandchild_pid = Some(trimmed);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let grandchild_pid = grandchild_pid.expect("grandchild pid written");
+
+        cancel_route_video_download(route_id);
+
+        let res = tokio::time::timeout(Duration::from_secs(3), dl_handle)
+            .await
+            .expect("cancel must finish promptly")
+            .expect("join task");
+        assert!(res.is_err());
+
+        let mut alive = true;
+        for _ in 0..20 {
+            let status = StdCommand::new("kill")
+                .args(["-0", &grandchild_pid])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("probe grandchild");
+            if !status.success() {
+                alive = false;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!alive, "grandchild process {grandchild_pid} must be killed");
+    }
+
+    #[tokio::test]
+    async fn cancel_then_immediate_retry_gets_fresh_token_and_succeeds() {
+        let route_id = "retry-fresh-token-route";
+        let guard_one = begin_route_operation(route_id);
+        cancel_route_video_download(route_id);
+        assert!(guard_one.is_cancelled());
+
+        let guard_two = begin_route_operation(route_id);
+        assert!(!guard_two.is_cancelled());
+        drop(guard_one);
+        assert!(!guard_two.is_cancelled());
+
+        cancel_route_video_download(route_id);
+        assert!(guard_two.is_cancelled());
+        drop(guard_two);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let request_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let request_count_srv = Arc::clone(&request_count);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let idx = request_count_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    if idx == 0 {
+                        let header = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let chunk = vec![0x11u8; 4096];
+                        for _ in 0..256 {
+                            if stream.write_all(&chunk).await.is_err() {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                    } else {
+                        let body = b"retry-downloaded-mp4-payload";
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                    }
+                });
+            }
+        });
+
+        let dir = tempdir().expect("tempdir");
+        let library = RouteLibrary::new(dir.path().join("routes"));
+        let manifest = sample_manifest(route_id, format!("http://{addr}/video.mp4"));
+        library.save_manifest(&manifest).expect("save manifest");
+
+        let lib_one = library.clone();
+        let first_handle = tokio::spawn(async move {
+            cache_and_optimize_route_video_with_tools(
+                &lib_one,
+                route_id,
+                ToolOverrides {
+                    ytdlp: None,
+                    ffmpeg: Some(PathBuf::from("/nonexistent-veloway-ffmpeg")),
+                    ffprobe: None,
+                },
+                |_| {},
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        cancel_route_video_download(route_id);
+
+        let lib_two = library.clone();
+        let retry_handle = tokio::spawn(async move {
+            cache_and_optimize_route_video_with_tools(
+                &lib_two,
+                route_id,
+                ToolOverrides {
+                    ytdlp: None,
+                    ffmpeg: Some(PathBuf::from("/nonexistent-veloway-ffmpeg")),
+                    ffprobe: None,
+                },
+                |_| {},
+            )
+            .await
+        });
+
+        let first_res = first_handle.await.expect("join first");
+        let retry_res = retry_handle.await.expect("join retry");
+        server_task.abort();
+
+        assert!(first_res.is_err());
+        let updated = retry_res.expect("retry must succeed with fresh token");
+        assert_eq!(updated.video_file.as_deref(), Some(VIDEO_LOCAL_FILENAME));
+        assert_eq!(
+            std::fs::read(library.route_dir(route_id).join(VIDEO_LOCAL_FILENAME))
+                .expect("read local video"),
+            b"retry-downloaded-mp4-payload"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn transcode_failure_preserves_downloaded_video_as_local_mp4() {
+        let dir = tempdir().expect("tempdir");
+        let mock_bin_dir = dir.path().join("mock-bin");
+        std::fs::create_dir_all(&mock_bin_dir).expect("mkdir mock bin");
+
+        let mock_ytdlp = write_mock_script(
+            &mock_bin_dir,
+            "yt-dlp",
+            "#!/bin/sh\nset -e\nout=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then\n    out=\"$2\"\n    shift 2\n    continue\n  fi\n  shift\ndone\nprintf 'raw-downloaded-video-bytes' > \"$out\"\n",
+        );
+
+        let mock_ffmpeg_fail = write_mock_script(
+            &mock_bin_dir,
+            "ffmpeg",
+            "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then\n  echo \"ffmpeg version mock\"\n  exit 0\nfi\necho \"simulated encoder failure\" >&2\nexit 1\n",
+        );
+
+        let library = RouteLibrary::new(dir.path().join("routes"));
+        let route_id = "transcode-fallback-route";
+        let manifest = sample_manifest(route_id, "youtube://X9pjATWhGas".to_string());
+        library.save_manifest(&manifest).expect("save manifest");
+
+        let mut progress_events = Vec::new();
+        let updated = cache_and_optimize_route_video_with_tools(
+            &library,
+            route_id,
+            ToolOverrides {
+                ytdlp: Some(mock_ytdlp),
+                ffmpeg: Some(mock_ffmpeg_fail.clone()),
+                ffprobe: None,
+            },
+            |p| progress_events.push(p),
+        )
+        .await
+        .expect("transcode failure must fall back to video.mp4");
+
+        let route_dir = library.route_dir(route_id);
+        assert_eq!(updated.video_file.as_deref(), Some(VIDEO_LOCAL_FILENAME));
+        assert_eq!(
+            std::fs::read(route_dir.join(VIDEO_LOCAL_FILENAME)).expect("read fallback video.mp4"),
+            b"raw-downloaded-video-bytes"
+        );
+        assert!(!route_dir.join(VIDEO_RAW_FILENAME).exists());
+        assert!(!route_dir.join(VIDEO_60FPS_TMP_FILENAME).exists());
+        assert!(!route_dir.join(VIDEO_60FPS_FILENAME).exists());
+        assert_eq!(
+            progress_events.last().map(|p| p.status),
+            Some(DownloadStatus::Ready)
+        );
+        assert_eq!(
+            progress_events.last().map(|p| p.message.as_str()),
+            Some("Vidéo locale prête")
+        );
+
+        let kept = cache_and_optimize_route_video_with_tools(
+            &library,
+            route_id,
+            ToolOverrides {
+                ytdlp: None,
+                ffmpeg: Some(mock_ffmpeg_fail),
+                ffprobe: None,
+            },
+            |_| {},
+        )
+        .await
+        .expect("re-optimizing existing video.mp4 must preserve it on ffmpeg failure");
+        assert_eq!(kept.video_file.as_deref(), Some(VIDEO_LOCAL_FILENAME));
+        assert_eq!(
+            std::fs::read(route_dir.join(VIDEO_LOCAL_FILENAME)).expect("read kept video.mp4"),
+            b"raw-downloaded-video-bytes"
+        );
     }
 }

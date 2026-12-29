@@ -810,59 +810,36 @@ async fn remote_video_and_thumbnail_urls_are_preserved_in_api_responses() {
         .await
         .expect("detail json");
     assert_eq!(detail.summary.thumbnail_url.as_deref(), Some(remote_thumb));
-    assert_eq!(
-        detail.video_url.as_deref(),
-        Some("/media/remote-stream/streaming-col-test")
-    );
+    assert_eq!(detail.video_url, None);
     assert!(!detail.summary.video_cached_local);
     assert!(!detail.summary.video_optimized_60fps);
+
+    let stream_resp = client
+        .get(format!("{base}/media/remote-stream/streaming-col-test"))
+        .send()
+        .await
+        .expect("removed remote-stream endpoint");
+    assert_eq!(stream_resp.status(), StatusCode::NOT_FOUND);
+
+    let start_without_local = client
+        .post(format!("{base}/api/ride/start"))
+        .json(&json!({
+            "routeId": "streaming-col-test",
+            "ghost": { "mode": "none" }
+        }))
+        .send()
+        .await
+        .expect("start ride without local video");
+    assert_eq!(start_without_local.status(), StatusCode::BAD_REQUEST);
+    let err_body = start_without_local.text().await.expect("error text");
+    assert!(err_body.contains("La vidéo locale de ce parcours n'est pas encore prête."));
 
     server.shutdown();
 }
 
 #[tokio::test]
-async fn zip_stream_proxy_serves_head_and_partial_mp4_ranges() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+async fn streaming_proxy_endpoints_return_404_and_cancel_endpoint_returns_204() {
     use veloway_core::{save_zip_stream_config, ZipStreamConfig};
-
-    let prefix = b"ZIP_HEADER_PADDING_BYTES_0123456789";
-    let mp4_body = b"FTYPISOM_FAKE_H264_VIDEO_STREAM_PAYLOAD_9876543210";
-    let mut full_zip = Vec::new();
-    full_zip.extend_from_slice(prefix);
-    full_zip.extend_from_slice(mp4_body);
-    let mp4_offset = prefix.len() as u64;
-    let mp4_len = mp4_body.len() as u64;
-
-    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let upstream_addr = upstream_listener.local_addr().expect("addr");
-    let upstream_bytes = full_zip.clone();
-    let upstream_task = tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = upstream_listener.accept().await else {
-                break;
-            };
-            let mut buf = [0u8; 2048];
-            let n = stream.read(&mut buf).await.unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let range = req
-                .lines()
-                .find(|l| l.to_ascii_lowercase().starts_with("range:"))
-                .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()))
-                .unwrap_or_default();
-            if let Some((s, e)) = range.strip_prefix("bytes=").and_then(|r| r.split_once('-')) {
-                let start: usize = s.parse().unwrap_or(0);
-                let end: usize = e.parse().unwrap_or(upstream_bytes.len() - 1);
-                let slice = &upstream_bytes[start..=end];
-                let header = format!(
-                    "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    upstream_bytes.len(),
-                    slice.len()
-                );
-                let _ = stream.write_all(header.as_bytes()).await;
-                let _ = stream.write_all(slice).await;
-            }
-        }
-    });
 
     let dir = tempdir().expect("tempdir");
     let storage = Storage::new(dir.path().to_path_buf());
@@ -872,9 +849,9 @@ async fn zip_stream_proxy_serves_head_and_partial_mp4_ranges() {
     save_zip_stream_config(
         &route_dir,
         &ZipStreamConfig {
-            zip_url: format!("http://{upstream_addr}/FR_Col_de_Pennes.zip"),
-            offset: mp4_offset,
-            length: mp4_len,
+            zip_url: "http://127.0.0.1:9/FR_Col_de_Pennes.zip".to_string(),
+            offset: 64,
+            length: 1024,
         },
     )
     .expect("save zip cfg");
@@ -918,50 +895,41 @@ async fn zip_stream_proxy_serves_head_and_partial_mp4_ranges() {
         .json()
         .await
         .expect("json");
-    assert_eq!(
-        detail.video_url.as_deref(),
-        Some("/media/zip-stream/zipstream-fr-col-de-pennes")
-    );
+    assert_eq!(detail.video_url, None);
 
-    let head_resp = client
+    let head_zip = client
         .head(format!("{base}/media/zip-stream/{route_id}"))
         .send()
         .await
-        .expect("head");
-    assert_eq!(head_resp.status(), reqwest::StatusCode::OK);
-    assert_eq!(
-        head_resp
-            .headers()
-            .get(reqwest::header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok()),
-        Some(mp4_len.to_string().as_str())
-    );
-    assert_eq!(
-        head_resp
-            .headers()
-            .get(reqwest::header::ACCEPT_RANGES)
-            .and_then(|v| v.to_str().ok()),
-        Some("bytes")
-    );
+        .expect("head zip-stream");
+    assert_eq!(head_zip.status(), StatusCode::NOT_FOUND);
 
-    let part_resp = client
+    let get_zip = client
         .get(format!("{base}/media/zip-stream/{route_id}"))
-        .header(reqwest::header::RANGE, "bytes=4-15")
+        .header(RANGE, "bytes=4-15")
         .send()
         .await
-        .expect("get range");
-    assert_eq!(part_resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
-    assert_eq!(
-        part_resp
-            .headers()
-            .get(reqwest::header::CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok()),
-        Some(format!("bytes 4-15/{mp4_len}").as_str())
-    );
-    let body = part_resp.bytes().await.expect("body");
-    assert_eq!(&body[..], &mp4_body[4..=15]);
+        .expect("get zip-stream");
+    assert_eq!(get_zip.status(), StatusCode::NOT_FOUND);
 
-    upstream_task.abort();
+    let start_resp = client
+        .post(format!("{base}/api/ride/start"))
+        .json(&json!({
+            "routeId": route_id,
+            "ghost": { "mode": "none" }
+        }))
+        .send()
+        .await
+        .expect("start ride on uncached zipstream");
+    assert_eq!(start_resp.status(), StatusCode::BAD_REQUEST);
+
+    let cancel_resp = client
+        .post(format!("{base}/api/routes/{route_id}/cancel-video"))
+        .send()
+        .await
+        .expect("cancel video");
+    assert_eq!(cancel_resp.status(), StatusCode::NO_CONTENT);
+
     server.shutdown();
 }
 
@@ -1430,7 +1398,28 @@ async fn system_capabilities_remote_stream_and_cache_video_api_work() {
         video_url: Some(format!("http://{upstream_addr}/remote.mp4")),
         thumbnail_file: None,
         thumbnail_url: None,
-        points: vec![],
+        points: vec![
+            RoutePoint {
+                dist_m: 0.0,
+                lat: 45.0,
+                lon: 6.0,
+                alt_m: 500.0,
+                grade_pct: 3.0,
+                bearing_deg: 0.0,
+                video_sec: Some(0.0),
+                pano_url: None,
+            },
+            RoutePoint {
+                dist_m: 1000.0,
+                lat: 45.009,
+                lon: 6.0,
+                alt_m: 550.0,
+                grade_pct: 3.0,
+                bearing_deg: 0.0,
+                video_sec: Some(120.0),
+                pano_url: None,
+            },
+        ],
     };
     library.save_manifest(&manifest).expect("save manifest");
 
@@ -1477,19 +1466,22 @@ async fn system_capabilities_remote_stream_and_cache_video_api_work() {
     assert!(update_check.notes.is_none());
     assert!(update_check.pub_date.is_none());
 
+    let detail_before: RouteDetail = client
+        .get(format!("{base}/api/routes/{route_id}"))
+        .send()
+        .await
+        .expect("detail before cache")
+        .json()
+        .await
+        .expect("detail before json");
+    assert_eq!(detail_before.video_url, None);
+
     let head_resp = client
         .head(format!("{base}/media/remote-stream/{route_id}"))
         .send()
         .await
         .expect("remote head");
-    assert_eq!(head_resp.status(), StatusCode::OK);
-    assert_eq!(
-        head_resp
-            .headers()
-            .get(CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok()),
-        Some(mp4_body.len().to_string().as_str())
-    );
+    assert_eq!(head_resp.status(), StatusCode::NOT_FOUND);
 
     let part_resp = client
         .get(format!("{base}/media/remote-stream/{route_id}"))
@@ -1497,16 +1489,25 @@ async fn system_capabilities_remote_stream_and_cache_video_api_work() {
         .send()
         .await
         .expect("remote get range");
-    assert_eq!(part_resp.status(), StatusCode::PARTIAL_CONTENT);
-    assert_eq!(
-        part_resp
-            .headers()
-            .get(CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok()),
-        Some(format!("bytes 100-599/{}", mp4_body.len()).as_str())
-    );
-    let body = part_resp.bytes().await.expect("remote body");
-    assert_eq!(&body[..], &mp4_body[100..=599]);
+    assert_eq!(part_resp.status(), StatusCode::NOT_FOUND);
+
+    let zip_resp = client
+        .get(format!("{base}/media/zip-stream/{route_id}"))
+        .send()
+        .await
+        .expect("zip get");
+    assert_eq!(zip_resp.status(), StatusCode::NOT_FOUND);
+
+    let start_before = client
+        .post(format!("{base}/api/ride/start"))
+        .json(&json!({
+            "routeId": route_id,
+            "ghost": { "mode": "none" }
+        }))
+        .send()
+        .await
+        .expect("start before cache");
+    assert_eq!(start_before.status(), StatusCode::BAD_REQUEST);
 
     let cached: RouteSummary = client
         .post(format!("{base}/api/routes/{route_id}/cache-video"))
@@ -1549,6 +1550,17 @@ async fn system_capabilities_remote_stream_and_cache_video_api_work() {
         "/media/remote-cache-route/video.mp4"
     };
     assert_eq!(detail.video_url.as_deref(), Some(expected_url));
+
+    let start_after = client
+        .post(format!("{base}/api/ride/start"))
+        .json(&json!({
+            "routeId": route_id,
+            "ghost": { "mode": "none" }
+        }))
+        .send()
+        .await
+        .expect("start after cache");
+    assert_eq!(start_after.status(), StatusCode::OK);
 
     upstream_task.abort();
     server.shutdown();

@@ -34,7 +34,6 @@ export function resolveMediaUrl(url: string | null): string | null {
   if (
     url.startsWith("http://") ||
     url.startsWith("https://") ||
-    url.startsWith("youtube://") ||
     url.startsWith("asset://") ||
     url.startsWith("blob:") ||
     url.startsWith("data:") ||
@@ -230,6 +229,18 @@ export const velowayApi = {
       {
         method: "POST",
         body: JSON.stringify({}),
+      }
+    );
+  },
+
+  cancelRouteVideo(routeId: string): Promise<void> {
+    if (isTauriRuntime()) {
+      return invoke<void>("cancel_route_video", { routeId });
+    }
+    return httpJson<void>(
+      `/api/routes/${encodeURIComponent(routeId)}/cancel-video`,
+      {
+        method: "POST",
       }
     );
   },
