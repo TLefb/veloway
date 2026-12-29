@@ -1134,8 +1134,8 @@ pub fn french_youtube_catalog_entries() -> Vec<CatalogEntry> {
             distance_m: spec.distance_m,
             elevation_gain_m: spec.elevation_gain_m,
             difficulty: spec.difficulty,
-            codec: "YouTube HD".to_string(),
-            size_label: "Streaming HD".to_string(),
+            codec: "Vidéo 1080p".to_string(),
+            size_label: "Vidéo locale 1080p".to_string(),
             source_name: "Bike the World HD".to_string(),
             page_url: format!("https://www.youtube.com/watch?v={}", spec.youtube_id),
             download_url: Some(format!("youtube://{}", spec.youtube_id)),
@@ -1578,8 +1578,8 @@ mod tests {
 
         let entries = french_youtube_catalog_entries();
         assert_eq!(entries.len(), 76);
-        assert!(entries.iter().all(|e| e.codec == "YouTube HD"));
-        assert!(entries.iter().all(|e| e.size_label == "Streaming HD"));
+        assert!(entries.iter().all(|e| e.codec == "Vidéo 1080p"));
+        assert!(entries.iter().all(|e| e.size_label == "Vidéo locale 1080p"));
         assert!(entries.iter().all(|e| e.source_name == "Bike the World HD"));
         assert!(entries.iter().all(|e| e
             .download_url

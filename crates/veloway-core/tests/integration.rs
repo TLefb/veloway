@@ -215,7 +215,7 @@ async fn catalog_vangestel_zip_install_saves_video_and_thumbnail_and_emits_progr
 
     let curated = curated_catalog_entries();
     assert_eq!(curated.len(), 17);
-    assert!(curated.iter().all(|e| e.codec == "H.264 Streaming"));
+    assert!(curated.iter().all(|e| e.codec == "H.264 1080p"));
 
     let entry = CatalogEntry {
         id: "vg-col-de-rousset".to_string(),

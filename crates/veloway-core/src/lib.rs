@@ -84,10 +84,11 @@ pub use types::{
     VisualMode, WorkoutBlock, WorkoutPreset,
 };
 pub use video_cache::{
-    cache_and_optimize_route_video, cleanup_stale_temp_files, is_ffmpeg_available,
-    is_ffmpeg_available_in, needs_video_transcode, optimize_local_video_file, parse_ffprobe_output,
-    parse_youtube_video_id, probe_video_duration_secs, resolve_ffprobe_bin_for_routes,
-    terminate_active_video_processes, tools_dir_for_routes, VideoStreamProbe,
+    cache_and_optimize_route_video, cancel_route_video_download, cleanup_stale_temp_files,
+    is_ffmpeg_available, is_ffmpeg_available_in, needs_video_transcode, optimize_local_video_file,
+    parse_ffprobe_output, parse_youtube_video_id, probe_video_duration_secs,
+    resolve_ffprobe_bin_for_routes, terminate_active_video_processes, tools_dir_for_routes,
+    VideoStreamProbe,
 };
 pub use workout::{
     all_workouts, builtin_workouts, find_workout, find_workout_with_storage, parse_zwo_workout,
@@ -95,8 +96,6 @@ pub use workout::{
 };
 pub use zip_stream::{
     find_zip_stream_spec, install_remote_zip_stream_route, load_zip_stream_config,
-    open_zip_range_stream, parse_zip_range_header, probe_remote_content_length,
-    read_zip_or_remote_slice, save_zip_stream_config, zip_stream_catalog_entries, CachedRangeSlice,
-    RemoteChunkCache, ZipRangeResult, ZipStreamConfig, ZipStreamSpec, BUILTIN_ZIP_STREAM_SPECS,
-    CACHE_CHUNK_SIZE, MAX_OPEN_RANGE_CHUNK_BYTES, MAX_SERVED_SLICE,
+    save_zip_stream_config, zip_stream_catalog_entries, ZipStreamConfig, ZipStreamSpec,
+    BUILTIN_ZIP_STREAM_SPECS, ZIP_STREAM_CONFIG_FILE,
 };

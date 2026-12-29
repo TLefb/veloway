@@ -22,19 +22,17 @@ use tower_http::services::{ServeDir, ServeFile};
 use tracing::{info, warn};
 use veloway_core::catalog::{curated_catalog_entries, fetch_catalog, install_catalog_entry};
 use veloway_core::{
-    all_workouts, cache_and_optimize_route_video, ensure_demo_routes, ensure_starter_routes,
-    export_ride_gpx, export_ride_tcx, format_ride_debug_line, french_youtube_catalog_entries,
-    is_ffmpeg_available_in, tools_dir_for_routes, CatalogEntry, DebugLogSnapshot, DownloadProgress,
-    DownloadStatus, ExportedRideFile, GhostConfig, PanoramaxClient, RideEngine, RideRecord,
-    RideState, RideTelemetry, RouteDetail, RouteLibrary, RouteManifest, RoutePoint, RouteSummary,
-    SensorHub, SensorState, SimulatorInput, Storage, SystemCapabilities, TrainerCommand,
-    UpdateCheckResult, UserProfile, VelowayError, VisualMode, WorkoutPreset,
+    all_workouts, cache_and_optimize_route_video, cancel_route_video_download, ensure_demo_routes,
+    ensure_starter_routes, export_ride_gpx, export_ride_tcx, format_ride_debug_line,
+    french_youtube_catalog_entries, is_ffmpeg_available_in, tools_dir_for_routes, CatalogEntry,
+    DebugLogSnapshot, DownloadProgress, DownloadStatus, ExportedRideFile, GhostConfig,
+    PanoramaxClient, RideEngine, RideRecord, RideState, RideTelemetry, RouteDetail, RouteLibrary,
+    RouteManifest, RoutePoint, RouteSummary, SensorHub, SensorState, SimulatorInput, Storage,
+    SystemCapabilities, TrainerCommand, UpdateCheckResult, UserProfile, VelowayError, VisualMode,
+    WorkoutPreset,
 };
 
-use crate::media::{
-    serve_media, serve_remote_stream, serve_remote_stream_head, serve_zip_stream,
-    serve_zip_stream_head,
-};
+use crate::media::serve_media;
 
 const DEFAULT_SIM_POWER_W: f64 = 185.0;
 const DEFAULT_SIM_CADENCE_RPM: f64 = 82.0;
@@ -546,6 +544,7 @@ fn build_router(state: SharedState, static_dir: Option<&PathBuf>) -> Router {
         .route("/api/routes/{id}", get(get_route).delete(delete_route))
         .route("/api/routes/{id}/favorite", post(toggle_favorite))
         .route("/api/routes/{id}/cache-video", post(cache_route_video))
+        .route("/api/routes/{id}/cancel-video", post(cancel_route_video))
         .route("/api/workouts", get(list_workouts))
         .route("/api/workouts/import-zwo", post(import_zwo_workout))
         .route("/api/ride/start", post(start_ride))
@@ -561,14 +560,6 @@ fn build_router(state: SharedState, static_dir: Option<&PathBuf>) -> Router {
         .route("/api/history/{id}/export", get(export_ride))
         .route("/api/catalog", get(get_catalog))
         .route("/api/catalog/install", post(install_catalog))
-        .route(
-            "/media/zip-stream/{route_id}",
-            get(serve_zip_stream).head(serve_zip_stream_head),
-        )
-        .route(
-            "/media/remote-stream/{route_id}",
-            get(serve_remote_stream).head(serve_remote_stream_head),
-        )
         .route("/media/{route_id}/{filename}", get(serve_media))
         .route("/ws", get(ws_handler))
         .with_state(state)
@@ -680,6 +671,11 @@ async fn cache_route_video(
         &checkpoints,
     );
     Ok(Json(summary))
+}
+
+async fn cancel_route_video(AxumPath(id): AxumPath<String>) -> StatusCode {
+    cancel_route_video_download(&id);
+    StatusCode::NO_CONTENT
 }
 
 async fn get_profile(State(state): State<SharedState>) -> Result<Json<UserProfile>, ApiError> {
@@ -811,6 +807,19 @@ async fn start_ride(
     State(state): State<SharedState>,
     Json(req): Json<StartRideRequest>,
 ) -> Result<Json<RideTelemetry>, ApiError> {
+    let manifest = state.library.load_manifest(&req.route_id)?;
+    if manifest.visual_mode == VisualMode::Video {
+        let has_local_video = manifest
+            .video_file
+            .as_deref()
+            .is_some_and(|f| state.library.route_dir(&manifest.id).join(f).is_file());
+        if !has_local_video {
+            return Err(ApiError(VelowayError::InvalidRoute(
+                "La vidéo locale de ce parcours n'est pas encore prête.".to_string(),
+            )));
+        }
+    }
+
     let (mut telemetry, context) = {
         let mut engine = state.engine.lock().await;
         let tel = engine.start_ride_with_options(

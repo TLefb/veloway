@@ -14,15 +14,16 @@ use tauri_plugin_updater::UpdaterExt;
 use tokio::sync::Notify;
 use tokio::time::MissedTickBehavior;
 use veloway_core::{
-    all_workouts, cache_and_optimize_route_video, cleanup_stale_temp_files,
-    curated_catalog_entries, ensure_demo_routes, ensure_starter_routes, export_ride_gpx,
-    export_ride_tcx, fetch_catalog as fetch_remote_catalog, format_ride_debug_line,
-    french_youtube_catalog_entries, install_catalog_entry, is_ffmpeg_available_in,
-    terminate_active_video_processes, tools_dir_for_routes, CatalogEntry, DebugLogSnapshot,
-    DownloadProgress, DownloadStatus, ExportedRideFile, GhostConfig, PanoramaxClient, RideEngine,
-    RideRecord, RideState, RideTelemetry, RouteDetail, RouteLibrary, RoutePoint, RouteSummary,
-    SensorHub, SensorState, SimulatorInput, Storage, SystemCapabilities, TrainerCommand,
-    UpdateCheckResult, UpdateProgress, UserProfile, VelowayError, VisualMode, WorkoutPreset,
+    all_workouts, cache_and_optimize_route_video, cancel_route_video_download,
+    cleanup_stale_temp_files, curated_catalog_entries, ensure_demo_routes, ensure_starter_routes,
+    export_ride_gpx, export_ride_tcx, fetch_catalog as fetch_remote_catalog,
+    format_ride_debug_line, french_youtube_catalog_entries, install_catalog_entry,
+    is_ffmpeg_available_in, terminate_active_video_processes, tools_dir_for_routes, CatalogEntry,
+    DebugLogSnapshot, DownloadProgress, DownloadStatus, ExportedRideFile, GhostConfig,
+    PanoramaxClient, RideEngine, RideRecord, RideState, RideTelemetry, RouteDetail, RouteLibrary,
+    RoutePoint, RouteSummary, SensorHub, SensorState, SimulatorInput, Storage, SystemCapabilities,
+    TrainerCommand, UpdateCheckResult, UpdateProgress, UserProfile, VelowayError, VisualMode,
+    WorkoutPreset,
 };
 
 const EVENT_TELEMETRY: &str = "veloway:telemetry";
@@ -225,6 +226,11 @@ async fn cache_route_video(
     RouteLibrary::apply_checkpoint(&mut summary, &checkpoints);
     let _ = app.emit(EVENT_ROUTES_CHANGED, ());
     Ok(summary)
+}
+
+#[tauri::command]
+fn cancel_route_video(route_id: String) {
+    cancel_route_video_download(&route_id);
 }
 
 #[tauri::command]
@@ -495,6 +501,20 @@ async fn start_ride(
     start_distance_m: Option<f64>,
     workout_id: Option<String>,
 ) -> Result<RideTelemetry, String> {
+    let library = state.current_library();
+    let manifest = library
+        .load_manifest(&route_id)
+        .map_err(|e| e.to_string())?;
+    if manifest.visual_mode == VisualMode::Video {
+        let has_local_video = manifest
+            .video_file
+            .as_deref()
+            .is_some_and(|f| library.route_dir(&manifest.id).join(f).is_file());
+        if !has_local_video {
+            return Err("La vidéo locale de ce parcours n'est pas encore prête.".to_string());
+        }
+    }
+
     let start_dist = start_distance_m.unwrap_or(0.0);
     let (mut telemetry, context) = {
         let mut engine = state.engine.lock().unwrap_or_else(|e| e.into_inner());
@@ -1117,6 +1137,7 @@ pub fn run() {
             check_for_update,
             install_update,
             cache_route_video,
+            cancel_route_video,
             get_profile,
             save_profile,
             get_sensor_state,
