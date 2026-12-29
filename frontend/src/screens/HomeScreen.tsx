@@ -595,7 +595,7 @@ export function HomeScreen({
                     featuredRoute.videoOptimized60fps && (
                       <span className="tag-chip tag-chip--local-optimal">
                         <CheckIcon size={12} />
-                        Local 60 fps
+                        Local HD
                       </span>
                     )}
                   {featuredRoute.visualMode === "video" &&
@@ -1094,7 +1094,7 @@ export function HomeScreen({
                           route.videoOptimized60fps && (
                             <span className="tag-chip tag-chip--local-optimal">
                               <CheckIcon size={12} />
-                              Local 60 fps
+                              Local HD
                             </span>
                           )}
                         {route.visualMode === "video" &&

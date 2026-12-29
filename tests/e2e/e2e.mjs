@@ -634,7 +634,7 @@ try {
   );
   const startDialogStatusText = (await page.locator("dialog[open]").textContent()) || "";
   assert(
-    startDialogStatusText.includes("préparée automatiquement en local"),
+    startDialogStatusText.includes("préparée automatiquement au premier départ"),
     `StartRideDialog must explain automatic local preparation, got: ${startDialogStatusText}`
   );
   await page.screenshot({ path: path.join(screenshotDir, "04-start-ride-dialog.png") });
@@ -836,8 +836,8 @@ try {
   const landesCardText =
     (await page.locator("li.route-card", { hasText: "Landes de Gascogne" }).textContent()) || "";
   assert(
-    landesCardText.includes("Local 60 fps"),
-    `Landes de Gascogne card must show 'Local 60 fps' badge after auto-download, got: ${landesCardText}`
+    landesCardText.includes("Local HD"),
+    `Landes de Gascogne card must show 'Local HD' badge after auto-download, got: ${landesCardText}`
   );
   const landesAfterDetail = await fetch(`${baseUrl}/api/routes/${landesRoute.id}`).then((r) => r.json());
   assert.equal(landesAfterDetail.videoCachedLocal, true, "Landes de Gascogne must report videoCachedLocal === true");
@@ -858,8 +858,8 @@ try {
   assert(await pbBtn.isDisabled(), "Mon record ghost should remain locked after partial ride");
   const landesReadyDialogText = (await page.locator("dialog[open]").textContent()) || "";
   assert(
-    landesReadyDialogText.includes("Vidéo locale prête · 1080p 60 fps"),
-    `Expected ready 1080p 60 fps badge in StartRideDialog, got: ${landesReadyDialogText}`
+    landesReadyDialogText.includes("Vidéo locale prête · HD"),
+    `Expected ready HD badge in StartRideDialog, got: ${landesReadyDialogText}`
   );
   await page.keyboard.press("Escape");
   await page.waitForTimeout(200);
@@ -871,8 +871,8 @@ try {
   await page.waitForSelector("dialog[open]");
   const valdromeDialogText = (await page.locator("dialog[open]").textContent()) || "";
   assert(
-    valdromeDialogText.includes("Vidéo locale prête · 1080p 60 fps"),
-    `Expected Valdrôme 1 to show local 1080p 60 fps ready status, got: ${valdromeDialogText}`
+    valdromeDialogText.includes("Vidéo locale prête · HD"),
+    `Expected Valdrôme 1 to show local HD ready status, got: ${valdromeDialogText}`
   );
   const startSlider = page.locator("dialog[open] input[type='range']").first();
   await startSlider.fill("3000");
