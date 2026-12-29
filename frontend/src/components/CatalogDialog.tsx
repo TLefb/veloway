@@ -598,7 +598,7 @@ export function CatalogDialog({
               Ajouter des parcours
             </h1>
             <p className="modal-subtitle">
-              Parcours vidéo HD gratuits, téléchargés automatiquement en local (1080p · 60 fps).
+              Parcours vidéo HD gratuits, téléchargés automatiquement en local.
             </p>
           </div>
           <button

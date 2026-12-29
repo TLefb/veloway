@@ -355,7 +355,7 @@ export function StartRideDialog({
                   {route.videoOptimized60fps ? (
                     <span className="video-cache-tag video-cache-tag--optimal">
                       <CheckIcon size={14} />
-                      <span>Vidéo locale prête · 1080p 60 fps</span>
+                      <span>Vidéo locale prête · HD</span>
                     </span>
                   ) : route.videoCachedLocal ? (
                     <span className="video-cache-tag">
@@ -364,8 +364,7 @@ export function StartRideDialog({
                     </span>
                   ) : (
                     <span className="start-video-cache-status">
-                      Vidéo 1080p · 60 fps préparée automatiquement en local au
-                      premier départ
+                      Vidéo locale HD préparée automatiquement au premier départ
                     </span>
                   )}
                 </div>

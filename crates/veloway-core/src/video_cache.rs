@@ -27,10 +27,13 @@ const ENV_FFMPEG_BIN: &str = "VELOWAY_FFMPEG_BIN";
 const ENV_FFPROBE_BIN: &str = "VELOWAY_FFPROBE_BIN";
 
 const YTDLP_FORMAT_SELECTOR: &str = "bestvideo[height<=1080][vcodec^=avc1][fps>=48][ext=mp4]/bestvideo[height<=1080][vcodec^=avc1][ext=mp4]/bestvideo[height<=1080][ext=mp4]/best[height<=1080][ext=mp4]/bestvideo[height<=1080]";
-const VIDEO_OPTIMIZE_VF: &str = "scale=-2:1080:flags=lanczos,unsharp=3:3:0.25:3:3:0.0,framerate=fps=60:interp_start=0:interp_end=255:scene=100";
-const VIDEO_OPTIMIZE_MSG: &str = "Upscale 1080p & fluidification 60 fps…";
-const VIDEO_FAST_REMUX_MSG: &str = "Finalisation MP4 local 1080p · 60 fps…";
+const VIDEO_TRANSCODE_VF: &str = "scale=-2:'trunc(min(ih,1080)/2)*2':flags=bilinear";
+const VIDEO_OPTIMIZE_MSG: &str = "Conversion vidéo locale H.264…";
+const VIDEO_FAST_REMUX_MSG: &str = "Finalisation MP4 local…";
 const DOWNLOAD_CANCELLED_MSG: &str = "Téléchargement annulé.";
+
+const ENCODER_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+const TRANSCODE_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 const MIN_TOOL_BINARY_BYTES: u64 = 100 * 1024;
 
@@ -377,8 +380,132 @@ pub fn cleanup_stale_temp_files(routes_dir: &Path) {
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoStreamProbe {
     pub codec_name: String,
+    pub width: Option<u32>,
     pub height: u32,
     pub fps: f64,
+    pub pix_fmt: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoEncoderKind {
+    Qsv,
+    Nvenc,
+    Amf,
+    MediaFoundation,
+    VideoToolbox,
+    Libx264,
+}
+
+impl VideoEncoderKind {
+    fn ffmpeg_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Qsv => &[
+                "-c:v",
+                "h264_qsv",
+                "-preset",
+                "veryfast",
+                "-global_quality",
+                "23",
+                "-g",
+                "120",
+                "-pix_fmt",
+                "nv12",
+            ],
+            Self::Nvenc => &[
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                "p3",
+                "-rc",
+                "vbr",
+                "-cq",
+                "23",
+                "-b:v",
+                "0",
+                "-g",
+                "120",
+                "-pix_fmt",
+                "yuv420p",
+            ],
+            Self::Amf => &[
+                "-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", "23", "-qp_p",
+                "23", "-g", "120", "-pix_fmt", "nv12",
+            ],
+            Self::MediaFoundation => &[
+                "-c:v",
+                "h264_mf",
+                "-hw_encoding",
+                "1",
+                "-rate_control",
+                "quality",
+                "-quality",
+                "75",
+                "-g",
+                "120",
+                "-pix_fmt",
+                "nv12",
+            ],
+            Self::VideoToolbox => &[
+                "-c:v",
+                "h264_videotoolbox",
+                "-q:v",
+                "65",
+                "-g",
+                "120",
+                "-pix_fmt",
+                "yuv420p",
+            ],
+            Self::Libx264 => &[
+                "-c:v",
+                "libx264",
+                "-preset",
+                "superfast",
+                "-crf",
+                "22",
+                "-g",
+                "120",
+                "-pix_fmt",
+                "yuv420p",
+            ],
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Qsv => "h264_qsv",
+            Self::Nvenc => "h264_nvenc",
+            Self::Amf => "h264_amf",
+            Self::MediaFoundation => "h264_mf",
+            Self::VideoToolbox => "h264_videotoolbox",
+            Self::Libx264 => "libx264",
+        }
+    }
+}
+
+fn encoder_probe_cache() -> &'static StdMutex<HashMap<PathBuf, VideoEncoderKind>> {
+    static CACHE: OnceLock<StdMutex<HashMap<PathBuf, VideoEncoderKind>>> = OnceLock::new();
+    CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn platform_h264_encoder_candidates() -> &'static [VideoEncoderKind] {
+    #[cfg(target_os = "windows")]
+    {
+        &[
+            VideoEncoderKind::Qsv,
+            VideoEncoderKind::Nvenc,
+            VideoEncoderKind::Amf,
+            VideoEncoderKind::MediaFoundation,
+            VideoEncoderKind::Libx264,
+        ]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        &[VideoEncoderKind::VideoToolbox, VideoEncoderKind::Libx264]
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        &[VideoEncoderKind::Libx264]
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -670,9 +797,11 @@ fn parse_frame_rate(raw: &str) -> Option<f64> {
 
 pub fn parse_ffprobe_output(output: &str) -> Option<VideoStreamProbe> {
     let mut codec_name: Option<String> = None;
+    let mut width: Option<u32> = None;
     let mut height: Option<u32> = None;
     let mut r_frame_rate: Option<f64> = None;
     let mut avg_frame_rate: Option<f64> = None;
+    let mut pix_fmt: Option<String> = None;
 
     for line in output.lines() {
         let Some((key, val)) = line.split_once('=') else {
@@ -683,6 +812,11 @@ pub fn parse_ffprobe_output(output: &str) -> Option<VideoStreamProbe> {
         match key {
             "codec_name" if !val.is_empty() => {
                 codec_name = Some(val.to_ascii_lowercase());
+            }
+            "width" => {
+                if let Ok(w) = val.parse::<u32>() {
+                    width = Some(w);
+                }
             }
             "height" => {
                 if let Ok(h) = val.parse::<u32>() {
@@ -701,23 +835,41 @@ pub fn parse_ffprobe_output(output: &str) -> Option<VideoStreamProbe> {
                     avg_frame_rate = Some(fps);
                 }
             }
+            "pix_fmt"
+                if !val.is_empty()
+                    && !val.eq_ignore_ascii_case("unknown")
+                    && !val.eq_ignore_ascii_case("n/a") =>
+            {
+                pix_fmt = Some(val.to_ascii_lowercase());
+            }
             _ => {}
         }
     }
 
     Some(VideoStreamProbe {
         codec_name: codec_name?,
+        width,
         height: height?,
         fps: avg_frame_rate.or(r_frame_rate)?,
+        pix_fmt,
     })
 }
 
 pub fn needs_video_transcode(probe: Option<&VideoStreamProbe>) -> bool {
     match probe {
         Some(info) => {
+            let width_ok = info.width.is_none_or(|w| w > 0 && w <= 1920);
+            let pix_fmt_ok = info.pix_fmt.as_deref().is_none_or(|fmt| {
+                fmt.eq_ignore_ascii_case("yuv420p") || fmt.eq_ignore_ascii_case("yuvj420p")
+            });
             !(info.codec_name.eq_ignore_ascii_case("h264")
-                && info.height >= 1080
-                && info.fps >= 48.0)
+                && width_ok
+                && info.height > 0
+                && info.height <= 1080
+                && info.fps.is_finite()
+                && info.fps > 0.0
+                && info.fps <= 65.0
+                && pix_fmt_ok)
         }
         None => true,
     }
@@ -1507,7 +1659,7 @@ async fn probe_video_stream(
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=codec_name,height,r_frame_rate,avg_frame_rate",
+            "stream=codec_name,width,height,r_frame_rate,avg_frame_rate,pix_fmt",
             "-of",
             "default=noprint_wrappers=1:nokey=0",
         ])
@@ -1622,10 +1774,239 @@ where
     Ok(())
 }
 
-async fn optimize_video_1080p60<F>(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeOutcome {
+    Supported,
+    Failed,
+    TimedOut,
+    Cancelled,
+}
+
+struct EncoderProbeResult {
+    encoder: VideoEncoderKind,
+    any_timed_out: bool,
+}
+
+async fn probe_h264_encoder_candidate_with_timeout(
+    ffmpeg_bin: &Path,
+    encoder: VideoEncoderKind,
+    timeout: Duration,
+    route_id: Option<&str>,
+    cancel: Option<&RouteCancelToken>,
+) -> ProbeOutcome {
+    if encoder == VideoEncoderKind::Libx264 {
+        return ProbeOutcome::Supported;
+    }
+    if cancel.is_some_and(RouteCancelToken::is_cancelled) {
+        return ProbeOutcome::Cancelled;
+    }
+    let mut cmd = Command::new(ffmpeg_bin);
+    configure_tokio_command(&mut cmd);
+    let Ok(mut child) = cmd
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=256x144:r=30:d=0.1",
+            "-frames:v",
+            "2",
+        ])
+        .args(encoder.ffmpeg_args())
+        .args(["-f", "null", "-"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        tracing::debug!(
+            encoder = encoder.name(),
+            "failed to spawn ffmpeg for H.264 encoder probe"
+        );
+        return ProbeOutcome::Failed;
+    };
+    let _pid_guard = ActiveChildPidGuard::register(route_id, child.id(), cancel);
+    let stderr_task = child.stderr.take().map(|mut stderr| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf).await;
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+    let wait_res = if let Some(token) = cancel {
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => {
+                kill_child_process_tree(&mut child).await;
+                return ProbeOutcome::Cancelled;
+            }
+            res = tokio::time::timeout(timeout, child.wait()) => res,
+        }
+    } else {
+        tokio::time::timeout(timeout, child.wait()).await
+    };
+    match wait_res {
+        Ok(Ok(status)) => {
+            let stderr_text = match stderr_task {
+                Some(handle) => handle.await.unwrap_or_default(),
+                None => String::new(),
+            };
+            if cancel.is_some_and(RouteCancelToken::is_cancelled) {
+                return ProbeOutcome::Cancelled;
+            }
+            if status.success() {
+                ProbeOutcome::Supported
+            } else {
+                tracing::debug!(
+                    encoder = encoder.name(),
+                    stderr = stderr_text.trim(),
+                    "hardware H.264 encoder probe failed"
+                );
+                ProbeOutcome::Failed
+            }
+        }
+        Ok(Err(err)) => {
+            tracing::debug!(
+                encoder = encoder.name(),
+                error = %err,
+                "hardware H.264 encoder probe wait failed"
+            );
+            ProbeOutcome::Failed
+        }
+        Err(_) => {
+            kill_child_process_tree(&mut child).await;
+            let stderr_text = match stderr_task {
+                Some(handle) => tokio::time::timeout(Duration::from_millis(200), handle)
+                    .await
+                    .ok()
+                    .and_then(|res| res.ok())
+                    .unwrap_or_default(),
+                None => String::new(),
+            };
+            tracing::warn!(
+                encoder = encoder.name(),
+                reason = "timeout",
+                timeout_secs = timeout.as_secs(),
+                stderr = stderr_text.trim(),
+                "hardware H.264 encoder probe timed out"
+            );
+            ProbeOutcome::TimedOut
+        }
+    }
+}
+
+async fn probe_h264_encoder_candidates_with_timeout(
+    ffmpeg_bin: &Path,
+    candidates: &[VideoEncoderKind],
+    timeout: Duration,
+    route_id: Option<&str>,
+    cancel: Option<&RouteCancelToken>,
+) -> EncoderProbeResult {
+    let mut any_timed_out = false;
+    for &candidate in candidates {
+        if cancel.is_some_and(RouteCancelToken::is_cancelled) {
+            return EncoderProbeResult {
+                encoder: VideoEncoderKind::Libx264,
+                any_timed_out,
+            };
+        }
+        if candidate == VideoEncoderKind::Libx264 {
+            return EncoderProbeResult {
+                encoder: VideoEncoderKind::Libx264,
+                any_timed_out,
+            };
+        }
+        match probe_h264_encoder_candidate_with_timeout(
+            ffmpeg_bin, candidate, timeout, route_id, cancel,
+        )
+        .await
+        {
+            ProbeOutcome::Supported => {
+                tracing::info!(
+                    encoder = candidate.name(),
+                    "selected hardware H.264 encoder for local video conversion"
+                );
+                return EncoderProbeResult {
+                    encoder: candidate,
+                    any_timed_out,
+                };
+            }
+            ProbeOutcome::Failed => {}
+            ProbeOutcome::TimedOut => {
+                any_timed_out = true;
+            }
+            ProbeOutcome::Cancelled => {
+                return EncoderProbeResult {
+                    encoder: VideoEncoderKind::Libx264,
+                    any_timed_out,
+                };
+            }
+        }
+    }
+    EncoderProbeResult {
+        encoder: VideoEncoderKind::Libx264,
+        any_timed_out,
+    }
+}
+
+async fn probe_best_h264_encoder_with_config(
+    ffmpeg_bin: &Path,
+    candidates: &[VideoEncoderKind],
+    timeout: Duration,
+    route_id: &str,
+    cancel: &RouteCancelToken,
+) -> VideoEncoderKind {
+    if let Some(cached) = encoder_probe_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(ffmpeg_bin)
+        .copied()
+    {
+        return cached;
+    }
+
+    let result = probe_h264_encoder_candidates_with_timeout(
+        ffmpeg_bin,
+        candidates,
+        timeout,
+        Some(route_id),
+        Some(cancel),
+    )
+    .await;
+
+    if !cancel.is_cancelled() && !result.any_timed_out {
+        encoder_probe_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(ffmpeg_bin.to_path_buf(), result.encoder);
+    }
+
+    result.encoder
+}
+
+async fn probe_best_h264_encoder(
+    ffmpeg_bin: &Path,
+    route_id: &str,
+    cancel: &RouteCancelToken,
+) -> VideoEncoderKind {
+    probe_best_h264_encoder_with_config(
+        ffmpeg_bin,
+        platform_h264_encoder_candidates(),
+        ENCODER_PROBE_TIMEOUT,
+        route_id,
+        cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn transcode_video_h264_with_timeout<F>(
     ffmpeg_bin: &Path,
     src_path: &Path,
     tmp_out_path: &Path,
+    encoder: VideoEncoderKind,
+    stall_timeout: Duration,
     spec: &OptimizeSpec<'_>,
     cancel: &RouteCancelToken,
     on_progress: &mut F,
@@ -1652,25 +2033,9 @@ where
     let mut child = cmd
         .args(["-y", "-v", "error", "-progress", "pipe:1", "-i"])
         .arg(src_path)
-        .args([
-            "-vf",
-            VIDEO_OPTIMIZE_VF,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "20",
-            "-pix_fmt",
-            "yuv420p",
-            "-g",
-            "60",
-            "-keyint_min",
-            "60",
-            "-movflags",
-            "+faststart",
-            "-an",
-        ])
+        .args(["-vf", VIDEO_TRANSCODE_VF])
+        .args(encoder.ffmpeg_args())
+        .args(["-movflags", "+faststart", "-an"])
         .arg(tmp_out_path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1701,11 +2066,11 @@ where
                     kill_child_process_tree(&mut child).await;
                     return Err(route_cancel_error());
                 }
-                res = reader.read_until(b'\n', &mut buf) => res,
+                res = tokio::time::timeout(stall_timeout, reader.read_until(b'\n', &mut buf)) => res,
             };
             match read_res {
-                Ok(0) => break,
-                Ok(_) => {
+                Ok(Ok(0)) => break,
+                Ok(Ok(_)) => {
                     let line = String::from_utf8_lossy(&buf);
                     if let Some(raw_us) = line.strip_prefix("out_time_us=") {
                         if let Ok(micros) = raw_us.trim().parse::<f64>() {
@@ -1714,20 +2079,29 @@ where
                                 let ratio = (elapsed_sec / spec.estimated_duration_sec.max(1.0))
                                     .clamp(0.0, 1.0);
                                 let pct = start_pct + ratio * span_pct;
-                                if pct - last_pct >= 0.5 {
+                                if pct - last_pct >= 0.1 {
                                     last_pct = pct;
+                                    let transcode_pct = (ratio * 100.0).clamp(0.0, 100.0);
                                     on_progress(DownloadProgress {
                                         catalog_id: spec.route_id.to_string(),
                                         status: DownloadStatus::Extracting,
                                         progress_pct: pct,
-                                        message: VIDEO_OPTIMIZE_MSG.to_string(),
+                                        message: format!(
+                                            "Conversion vidéo locale H.264 : {transcode_pct:.0} %"
+                                        ),
                                     });
                                 }
                             }
                         }
                     }
                 }
-                Err(_) => break,
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    kill_child_process_tree(&mut child).await;
+                    return Err(VelowayError::InvalidRoute(
+                        "Conversion vidéo bloquée (délai dépassé)".to_string(),
+                    ));
+                }
             }
         }
     }
@@ -1751,12 +2125,95 @@ where
 
     if !status.success() {
         return Err(VelowayError::InvalidRoute(format!(
-            "Échec de l'optimisation 1080p 60 fps : {}",
+            "Échec de la conversion vidéo H.264 : {}",
             stderr_text.trim()
         )));
     }
 
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn transcode_video_h264_with_fallback_and_timeout<F>(
+    ffmpeg_bin: &Path,
+    src_path: &Path,
+    tmp_out_path: &Path,
+    preferred_encoder: VideoEncoderKind,
+    stall_timeout: Duration,
+    spec: &OptimizeSpec<'_>,
+    cancel: &RouteCancelToken,
+    on_progress: &mut F,
+) -> Result<()>
+where
+    F: FnMut(DownloadProgress),
+{
+    let first_res = transcode_video_h264_with_timeout(
+        ffmpeg_bin,
+        src_path,
+        tmp_out_path,
+        preferred_encoder,
+        stall_timeout,
+        spec,
+        cancel,
+        on_progress,
+    )
+    .await;
+
+    match first_res {
+        Ok(()) => Ok(()),
+        Err(first_err)
+            if !cancel.is_cancelled() && preferred_encoder != VideoEncoderKind::Libx264 =>
+        {
+            let _ = tokio::fs::remove_file(tmp_out_path).await;
+            encoder_probe_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(ffmpeg_bin.to_path_buf(), VideoEncoderKind::Libx264);
+            tracing::warn!(
+                route_id = spec.route_id,
+                encoder = preferred_encoder.name(),
+                error = %first_err,
+                "hardware H.264 encoder failed, retrying once with libx264"
+            );
+            transcode_video_h264_with_timeout(
+                ffmpeg_bin,
+                src_path,
+                tmp_out_path,
+                VideoEncoderKind::Libx264,
+                stall_timeout,
+                spec,
+                cancel,
+                on_progress,
+            )
+            .await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn transcode_video_h264_with_fallback<F>(
+    ffmpeg_bin: &Path,
+    src_path: &Path,
+    tmp_out_path: &Path,
+    preferred_encoder: VideoEncoderKind,
+    spec: &OptimizeSpec<'_>,
+    cancel: &RouteCancelToken,
+    on_progress: &mut F,
+) -> Result<()>
+where
+    F: FnMut(DownloadProgress),
+{
+    transcode_video_h264_with_fallback_and_timeout(
+        ffmpeg_bin,
+        src_path,
+        tmp_out_path,
+        preferred_encoder,
+        TRANSCODE_STALL_TIMEOUT,
+        spec,
+        cancel,
+        on_progress,
+    )
+    .await
 }
 
 async fn optimize_local_video_file_with_tools<F>(
@@ -1787,17 +2244,23 @@ where
     }
 
     let process_res = if needs_video_transcode(probe.as_ref()) {
-        optimize_video_1080p60(
+        let encoder = probe_best_h264_encoder(&tools.ffmpeg, spec.route_id, cancel).await;
+        if cancel.is_cancelled() {
+            let _ = tokio::fs::remove_file(&tmp_60fps).await;
+            return Err(route_cancel_error());
+        }
+        transcode_video_h264_with_fallback(
             &tools.ffmpeg,
             src_path,
             &tmp_60fps,
+            encoder,
             spec,
             cancel,
             on_progress,
         )
         .await
     } else {
-        fast_remux_video_mp4(
+        match fast_remux_video_mp4(
             &tools.ffmpeg,
             src_path,
             &tmp_60fps,
@@ -1806,6 +2269,33 @@ where
             on_progress,
         )
         .await
+        {
+            Ok(()) => Ok(()),
+            Err(remux_err) if !cancel.is_cancelled() => {
+                let _ = tokio::fs::remove_file(&tmp_60fps).await;
+                tracing::warn!(
+                    route_id = spec.route_id,
+                    error = %remux_err,
+                    "fast MP4 remux failed, falling back to H.264 transcode"
+                );
+                let encoder = probe_best_h264_encoder(&tools.ffmpeg, spec.route_id, cancel).await;
+                if cancel.is_cancelled() {
+                    let _ = tokio::fs::remove_file(&tmp_60fps).await;
+                    return Err(route_cancel_error());
+                }
+                transcode_video_h264_with_fallback(
+                    &tools.ffmpeg,
+                    src_path,
+                    &tmp_60fps,
+                    encoder,
+                    spec,
+                    cancel,
+                    on_progress,
+                )
+                .await
+            }
+            Err(err) => Err(err),
+        }
     };
 
     if let Err(err) = process_res {
@@ -2070,7 +2560,7 @@ where
     let source_path = if let Some(existing) = existing_local {
         existing
     } else {
-        let max_dl_pct = if will_optimize { 55.0 } else { 98.0 };
+        let max_dl_pct = if will_optimize { 90.0 } else { 98.0 };
         let dl_result: Result<PathBuf> = if let Some(cfg) = load_zip_stream_config(&route_dir) {
             if cfg.length == 0 {
                 Err(VelowayError::InvalidRoute(
@@ -2228,7 +2718,7 @@ where
             .find_map(|p| p.video_sec)
             .filter(|&d| d.is_finite() && d > 1.0)
             .unwrap_or(1800.0);
-        let progress_start = if downloaded_temp { 55.0 } else { 5.0 };
+        let progress_start = if downloaded_temp { 90.0 } else { 5.0 };
 
         let optimized_res = optimize_local_video_file_with_tools(
             &source_path,
@@ -2237,7 +2727,7 @@ where
                 route_id: &manifest.id,
                 estimated_duration_sec,
                 progress_start_pct: progress_start,
-                progress_end_pct: 98.0,
+                progress_end_pct: 99.0,
             },
             &VideoToolPaths {
                 ffmpeg: ffmpeg_path,
@@ -2278,7 +2768,7 @@ where
                     catalog_id: manifest.id.clone(),
                     status: DownloadStatus::Ready,
                     progress_pct: 100.0,
-                    message: "Vidéo locale 1080p 60 fps prête".to_string(),
+                    message: "Vidéo locale prête".to_string(),
                 });
                 return Ok(manifest);
             }
@@ -2475,20 +2965,37 @@ mod tests {
     #[test]
     fn parse_ffprobe_output_handles_fractions_and_fallbacks() {
         let probe = parse_ffprobe_output(
-            "codec_name=h264\nheight=1080\nr_frame_rate=60/1\navg_frame_rate=60/1\n",
+            "codec_name=h264\nwidth=1920\nheight=1080\nr_frame_rate=60/1\navg_frame_rate=60/1\npix_fmt=yuv420p\n",
         )
         .expect("parse 60fps");
         assert_eq!(probe.codec_name, "h264");
+        assert_eq!(probe.width, Some(1920));
         assert_eq!(probe.height, 1080);
         assert!((probe.fps - 60.0).abs() < 1e-6);
+        assert_eq!(probe.pix_fmt.as_deref(), Some("yuv420p"));
 
         let ntsc = parse_ffprobe_output(
-            "codec_name=H264\nheight=2160\nr_frame_rate=60000/1001\navg_frame_rate=0/0\n",
+            "codec_name=H264\nwidth=3840\nheight=2160\nr_frame_rate=60000/1001\navg_frame_rate=0/0\npix_fmt=YUV420P10LE\n",
         )
         .expect("parse ntsc fallback");
         assert_eq!(ntsc.codec_name, "h264");
+        assert_eq!(ntsc.width, Some(3840));
         assert_eq!(ntsc.height, 2160);
         assert!((ntsc.fps - 59.94005994).abs() < 1e-4);
+        assert_eq!(ntsc.pix_fmt.as_deref(), Some("yuv420p10le"));
+
+        let no_pix_fmt = parse_ffprobe_output(
+            "codec_name=h264\nheight=1080\nr_frame_rate=30/1\navg_frame_rate=30/1\npix_fmt=unknown\n",
+        )
+        .expect("parse without pix_fmt");
+        assert_eq!(no_pix_fmt.width, None);
+        assert_eq!(no_pix_fmt.pix_fmt, None);
+
+        let zero_width = parse_ffprobe_output(
+            "codec_name=h264\nwidth=0\nheight=1080\nr_frame_rate=30/1\navg_frame_rate=30/1\n",
+        )
+        .expect("parse zero width");
+        assert_eq!(zero_width.width, Some(0));
 
         assert!(parse_ffprobe_output("codec_name=h264\nheight=0\nr_frame_rate=60/1\n").is_none());
         assert!(parse_ffprobe_output("codec_name=h264\nheight=1080\nr_frame_rate=0/0\n").is_none());
@@ -2496,48 +3003,150 @@ mod tests {
     }
 
     #[test]
+    fn encoder_ffmpeg_args_include_expected_flags_and_gop() {
+        let has_pair = |args: &[&str], flag: &str, val: &str| {
+            args.windows(2).any(|w| w[0] == flag && w[1] == val)
+        };
+
+        let mf = VideoEncoderKind::MediaFoundation.ffmpeg_args();
+        assert!(has_pair(mf, "-hw_encoding", "1"));
+
+        let nvenc = VideoEncoderKind::Nvenc.ffmpeg_args();
+        assert!(has_pair(nvenc, "-rc", "vbr"));
+        assert!(has_pair(nvenc, "-cq", "23"));
+        assert!(has_pair(nvenc, "-b:v", "0"));
+
+        for encoder in [
+            VideoEncoderKind::Qsv,
+            VideoEncoderKind::Nvenc,
+            VideoEncoderKind::Amf,
+            VideoEncoderKind::MediaFoundation,
+            VideoEncoderKind::VideoToolbox,
+            VideoEncoderKind::Libx264,
+        ] {
+            let args = encoder.ffmpeg_args();
+            assert!(
+                has_pair(args, "-g", "120"),
+                "encoder {} must set -g 120",
+                encoder.name()
+            );
+        }
+    }
+
+    #[test]
     fn needs_video_transcode_decides_fast_remux_vs_transcode() {
         let h264_1080_60 = VideoStreamProbe {
             codec_name: "h264".to_string(),
+            width: Some(1920),
             height: 1080,
             fps: 60.0,
+            pix_fmt: Some("yuv420p".to_string()),
         };
         assert!(!needs_video_transcode(Some(&h264_1080_60)));
 
-        let h264_1080_50 = VideoStreamProbe {
+        let h264_1080_50_no_pix_fmt = VideoStreamProbe {
             codec_name: "h264".to_string(),
+            width: None,
             height: 1080,
             fps: 50.0,
+            pix_fmt: None,
         };
-        assert!(!needs_video_transcode(Some(&h264_1080_50)));
-
-        let h264_2160_5994 = VideoStreamProbe {
-            codec_name: "H264".to_string(),
-            height: 2160,
-            fps: 59.94,
-        };
-        assert!(!needs_video_transcode(Some(&h264_2160_5994)));
-
-        let h264_720_60 = VideoStreamProbe {
-            codec_name: "h264".to_string(),
-            height: 720,
-            fps: 60.0,
-        };
-        assert!(needs_video_transcode(Some(&h264_720_60)));
+        assert!(!needs_video_transcode(Some(&h264_1080_50_no_pix_fmt)));
 
         let h264_1080_30 = VideoStreamProbe {
             codec_name: "h264".to_string(),
+            width: Some(1920),
             height: 1080,
             fps: 30.0,
+            pix_fmt: Some("yuv420p".to_string()),
         };
-        assert!(needs_video_transcode(Some(&h264_1080_30)));
+        assert!(!needs_video_transcode(Some(&h264_1080_30)));
 
-        let vp9_1080_60 = VideoStreamProbe {
-            codec_name: "vp9".to_string(),
+        let h264_1080_30_yuvj = VideoStreamProbe {
+            codec_name: "H264".to_string(),
+            width: Some(1920),
+            height: 1080,
+            fps: 30.0,
+            pix_fmt: Some("YUVJ420P".to_string()),
+        };
+        assert!(!needs_video_transcode(Some(&h264_1080_30_yuvj)));
+
+        let h264_720_25 = VideoStreamProbe {
+            codec_name: "h264".to_string(),
+            width: Some(1280),
+            height: 720,
+            fps: 25.0,
+            pix_fmt: Some("yuv420p".to_string()),
+        };
+        assert!(!needs_video_transcode(Some(&h264_720_25)));
+
+        let h264_ultrawide = VideoStreamProbe {
+            codec_name: "h264".to_string(),
+            width: Some(3840),
             height: 1080,
             fps: 60.0,
+            pix_fmt: Some("yuv420p".to_string()),
         };
-        assert!(needs_video_transcode(Some(&vp9_1080_60)));
+        assert!(needs_video_transcode(Some(&h264_ultrawide)));
+
+        let h264_zero_width = VideoStreamProbe {
+            codec_name: "h264".to_string(),
+            width: Some(0),
+            height: 1080,
+            fps: 60.0,
+            pix_fmt: Some("yuv420p".to_string()),
+        };
+        assert!(needs_video_transcode(Some(&h264_zero_width)));
+
+        let h264_1080_30_10bit = VideoStreamProbe {
+            codec_name: "h264".to_string(),
+            width: Some(1920),
+            height: 1080,
+            fps: 30.0,
+            pix_fmt: Some("yuv420p10le".to_string()),
+        };
+        assert!(needs_video_transcode(Some(&h264_1080_30_10bit)));
+
+        let h264_1080_30_444 = VideoStreamProbe {
+            codec_name: "h264".to_string(),
+            width: Some(1920),
+            height: 1080,
+            fps: 30.0,
+            pix_fmt: Some("yuv444p".to_string()),
+        };
+        assert!(needs_video_transcode(Some(&h264_1080_30_444)));
+
+        let h264_2160_30 = VideoStreamProbe {
+            codec_name: "H264".to_string(),
+            width: Some(3840),
+            height: 2160,
+            fps: 30.0,
+            pix_fmt: Some("yuv420p".to_string()),
+        };
+        assert!(needs_video_transcode(Some(&h264_2160_30)));
+
+        let h264_1080_120 = VideoStreamProbe {
+            codec_name: "h264".to_string(),
+            width: Some(1920),
+            height: 1080,
+            fps: 120.0,
+            pix_fmt: Some("yuv420p".to_string()),
+        };
+        assert!(needs_video_transcode(Some(&h264_1080_120)));
+
+        for codec in ["av1", "vp9", "hevc"] {
+            let probe = VideoStreamProbe {
+                codec_name: codec.to_string(),
+                width: Some(1920),
+                height: 1080,
+                fps: 60.0,
+                pix_fmt: Some("yuv420p".to_string()),
+            };
+            assert!(
+                needs_video_transcode(Some(&probe)),
+                "codec {codec} must require transcode"
+            );
+        }
 
         assert!(needs_video_transcode(None));
     }
@@ -2783,11 +3392,375 @@ mod tests {
 
         assert_eq!(updated.video_file.as_deref(), Some(VIDEO_60FPS_FILENAME));
         let ffmpeg_args = std::fs::read_to_string(&ffmpeg_args_log).expect("read ffmpeg args");
-        assert!(ffmpeg_args.contains("libx264"));
-        assert!(ffmpeg_args.contains("-crf\n20"));
+        assert!(ffmpeg_args.contains("-c:v\nlibx264"));
+        assert!(ffmpeg_args.contains("-preset\nsuperfast"));
+        assert!(ffmpeg_args.contains("-crf\n22"));
+        assert!(ffmpeg_args.contains("-g\n120"));
+        assert!(ffmpeg_args.contains("-pix_fmt\nyuv420p"));
+        assert!(ffmpeg_args.contains("-movflags\n+faststart"));
+        assert!(ffmpeg_args.contains("-an"));
+        assert!(ffmpeg_args.contains(&format!("-vf\n{VIDEO_TRANSCODE_VF}")));
+        assert!(!ffmpeg_args.contains("unsharp"));
+        assert!(!ffmpeg_args.contains("framerate"));
         assert!(progress_events
             .iter()
             .any(|p| p.status == DownloadStatus::Extracting && p.message == VIDEO_OPTIMIZE_MSG));
+        assert!(progress_events.iter().any(|p| {
+            p.status == DownloadStatus::Extracting
+                && p.message == "Conversion vidéo locale H.264 : 50 %"
+        }));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cache_route_video_always_applies_safe_non_upscaling_filter() {
+        let dir = tempdir().expect("tempdir");
+        let mock_bin_dir = dir.path().join("mock-bin");
+        std::fs::create_dir_all(&mock_bin_dir).expect("mkdir mock bin");
+
+        let ffmpeg_args_log = dir.path().join("ffmpeg_4k_args.log");
+
+        let mock_ytdlp = write_mock_script(
+            &mock_bin_dir,
+            "yt-dlp",
+            "#!/bin/sh\nset -e\nout=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then\n    out=\"$2\"\n    shift 2\n    continue\n  fi\n  shift\ndone\nprintf 'mock-4k-video' > \"$out\"\n",
+        );
+
+        let mock_ffprobe = write_mock_script(
+            &mock_bin_dir,
+            "ffprobe",
+            "#!/bin/sh\necho \"codec_name=h264\"\necho \"width=3840\"\necho \"height=2160\"\necho \"r_frame_rate=30/1\"\necho \"avg_frame_rate=30/1\"\necho \"pix_fmt=yuv420p\"\n",
+        );
+
+        let mock_ffmpeg = write_mock_script(
+            &mock_bin_dir,
+            "ffmpeg",
+            &format!(
+                "#!/bin/sh\nset -e\nprintf '%s\\n' \"$@\" > \"{}\"\nsrc=\"\"\nout=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"-i\" ]; then\n    src=\"$2\"\n    shift 2\n    continue\n  fi\n  out=\"$1\"\n  shift\ndone\necho \"out_time_us=1000000\"\ncp \"$src\" \"$out\"\n",
+                ffmpeg_args_log.display()
+            ),
+        );
+
+        let library = RouteLibrary::new(dir.path().join("routes"));
+        let manifest = sample_manifest("yt-4k", "youtube://-fCSeOHLhz4".to_string());
+        library.save_manifest(&manifest).expect("save manifest");
+
+        let updated = cache_and_optimize_route_video_with_tools(
+            &library,
+            "yt-4k",
+            ToolOverrides {
+                ytdlp: Some(mock_ytdlp),
+                ffmpeg: Some(mock_ffmpeg),
+                ffprobe: Some(mock_ffprobe),
+            },
+            |_| {},
+        )
+        .await
+        .expect("transcode 4k video");
+
+        assert_eq!(updated.video_file.as_deref(), Some(VIDEO_60FPS_FILENAME));
+        let ffmpeg_args = std::fs::read_to_string(&ffmpeg_args_log).expect("read ffmpeg args");
+        assert!(ffmpeg_args.contains(&format!("-vf\n{VIDEO_TRANSCODE_VF}")));
+        assert!(!ffmpeg_args.contains("unsharp"));
+        assert!(!ffmpeg_args.contains("framerate"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hardware_encoder_probe_selects_first_working_and_transcode_falls_back_to_libx264() {
+        let dir = tempdir().expect("tempdir");
+        let mock_bin_dir = dir.path().join("mock-bin");
+        std::fs::create_dir_all(&mock_bin_dir).expect("mkdir mock bin");
+
+        let probe_log = dir.path().join("probe_calls.log");
+        let probe_ffmpeg = write_mock_script(
+            &mock_bin_dir,
+            "ffmpeg-probe",
+            &format!(
+                "#!/bin/sh\nenc=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"-c:v\" ]; then\n    enc=\"$2\"\n    shift 2\n    continue\n  fi\n  shift\ndone\nprintf '%s\\n' \"$enc\" >> \"{}\"\nif [ \"$enc\" = \"h264_nvenc\" ]; then\n  exit 0\nfi\nexit 1\n",
+                probe_log.display()
+            ),
+        );
+
+        let selected = probe_h264_encoder_candidates_with_timeout(
+            &probe_ffmpeg,
+            &[
+                VideoEncoderKind::Qsv,
+                VideoEncoderKind::Nvenc,
+                VideoEncoderKind::Amf,
+                VideoEncoderKind::Libx264,
+            ],
+            ENCODER_PROBE_TIMEOUT,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(selected.encoder, VideoEncoderKind::Nvenc);
+        assert!(!selected.any_timed_out);
+        let probed = std::fs::read_to_string(&probe_log).expect("read probe log");
+        assert_eq!(probed, "h264_qsv\nh264_nvenc\n");
+
+        let fallback_log = dir.path().join("fallback_calls.log");
+        let fallback_ffmpeg = write_mock_script(
+            &mock_bin_dir,
+            "ffmpeg-fallback",
+            &format!(
+                "#!/bin/sh\nset -e\nenc=\"\"\nsrc=\"\"\nout=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"-c:v\" ]; then\n    enc=\"$2\"\n    shift 2\n    continue\n  fi\n  if [ \"$1\" = \"-i\" ]; then\n    src=\"$2\"\n    shift 2\n    continue\n  fi\n  out=\"$1\"\n  shift\ndone\nprintf '%s\\n' \"$enc\" >> \"{}\"\nif [ \"$enc\" = \"h264_qsv\" ]; then\n  printf 'partial-corrupt' > \"$out\"\n  echo \"qsv driver failure\" >&2\n  exit 1\nfi\necho \"out_time_us=1000000\"\ncp \"$src\" \"$out\"\n",
+                fallback_log.display()
+            ),
+        );
+
+        encoder_probe_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(fallback_ffmpeg.clone(), VideoEncoderKind::Qsv);
+
+        let src_path = dir.path().join("input.mp4");
+        let tmp_out = dir.path().join("output.tmp.mp4");
+        std::fs::write(&src_path, b"mock-av1-payload").expect("write input");
+
+        let cancel = RouteCancelToken::new();
+        let spec = OptimizeSpec {
+            route_id: "hw-fallback-route",
+            estimated_duration_sec: 10.0,
+            progress_start_pct: 90.0,
+            progress_end_pct: 99.0,
+        };
+        let mut progress_events = Vec::new();
+
+        transcode_video_h264_with_fallback(
+            &fallback_ffmpeg,
+            &src_path,
+            &tmp_out,
+            VideoEncoderKind::Qsv,
+            &spec,
+            &cancel,
+            &mut |p| progress_events.push(p),
+        )
+        .await
+        .expect("fallback to libx264 must succeed");
+
+        assert_eq!(
+            std::fs::read(&tmp_out).expect("read transcoded output"),
+            b"mock-av1-payload"
+        );
+        let calls = std::fs::read_to_string(&fallback_log).expect("read fallback log");
+        assert_eq!(calls, "h264_qsv\nlibx264\n");
+        let cached_after = encoder_probe_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&fallback_ffmpeg);
+        assert_eq!(cached_after, Some(VideoEncoderKind::Libx264));
+        assert!(progress_events
+            .iter()
+            .any(|p| p.status == DownloadStatus::Extracting && p.message == VIDEO_OPTIMIZE_MSG));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn encoder_probe_timeout_does_not_cache_fallback_encoder() {
+        let dir = tempdir().expect("tempdir");
+        let mock_bin_dir = dir.path().join("mock-bin");
+        std::fs::create_dir_all(&mock_bin_dir).expect("mkdir mock bin");
+
+        let slow_ffmpeg = write_mock_script(
+            &mock_bin_dir,
+            "ffmpeg-probe-timeout",
+            "#!/bin/sh\necho \"cold start driver delay\" >&2\nsleep 5\nexit 0\n",
+        );
+
+        let cancel = RouteCancelToken::new();
+        let selected = probe_best_h264_encoder_with_config(
+            &slow_ffmpeg,
+            &[VideoEncoderKind::Qsv, VideoEncoderKind::Libx264],
+            Duration::from_millis(150),
+            "probe-timeout-route",
+            &cancel,
+        )
+        .await;
+        assert_eq!(selected, VideoEncoderKind::Libx264);
+        assert!(
+            !encoder_probe_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&slow_ffmpeg),
+            "timeout must not poison session encoder cache"
+        );
+
+        let fail_ffmpeg = write_mock_script(
+            &mock_bin_dir,
+            "ffmpeg-probe-fail",
+            "#!/bin/sh\necho \"no qsv hardware\" >&2\nexit 1\n",
+        );
+        let selected_fail = probe_best_h264_encoder_with_config(
+            &fail_ffmpeg,
+            &[VideoEncoderKind::Qsv, VideoEncoderKind::Libx264],
+            Duration::from_secs(2),
+            "probe-fail-route",
+            &cancel,
+        )
+        .await;
+        assert_eq!(selected_fail, VideoEncoderKind::Libx264);
+        let cached = encoder_probe_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&fail_ffmpeg);
+        assert_eq!(cached, Some(VideoEncoderKind::Libx264));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remux_failure_falls_back_to_transcode_before_raw_fallback() {
+        let dir = tempdir().expect("tempdir");
+        let mock_bin_dir = dir.path().join("mock-bin");
+        std::fs::create_dir_all(&mock_bin_dir).expect("mkdir mock bin");
+
+        let ffmpeg_calls_log = dir.path().join("remux_fallback_calls.log");
+        let mock_ffprobe = write_mock_script(
+            &mock_bin_dir,
+            "ffprobe",
+            "#!/bin/sh\necho \"codec_name=h264\"\necho \"width=1920\"\necho \"height=1080\"\necho \"r_frame_rate=60/1\"\necho \"avg_frame_rate=60/1\"\necho \"pix_fmt=yuv420p\"\n",
+        );
+        let mock_ffmpeg = write_mock_script(
+            &mock_bin_dir,
+            "ffmpeg",
+            &format!(
+                "#!/bin/sh\nset -e\ncodec=\"\"\nsrc=\"\"\nout=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"-c:v\" ]; then\n    codec=\"$2\"\n    shift 2\n    continue\n  fi\n  if [ \"$1\" = \"-i\" ]; then\n    src=\"$2\"\n    shift 2\n    continue\n  fi\n  out=\"$1\"\n  shift\ndone\nprintf '%s\\n' \"$codec\" >> \"{}\"\nif [ \"$codec\" = \"copy\" ]; then\n  printf 'broken-remux' > \"$out\"\n  echo \"non-monotonous dts\" >&2\n  exit 1\nfi\necho \"out_time_us=1000000\"\ncp \"$src\" \"$out\"\n",
+                ffmpeg_calls_log.display()
+            ),
+        );
+
+        let route_dir = dir.path().join("route");
+        std::fs::create_dir_all(&route_dir).expect("mkdir route");
+        let src_path = route_dir.join(VIDEO_RAW_FILENAME);
+        std::fs::write(&src_path, b"mock-h264-bad-dts").expect("write src");
+
+        let cancel = RouteCancelToken::new();
+        let spec = OptimizeSpec {
+            route_id: "remux-fallback-route",
+            estimated_duration_sec: 2.0,
+            progress_start_pct: 90.0,
+            progress_end_pct: 99.0,
+        };
+        let tools = VideoToolPaths {
+            ffmpeg: mock_ffmpeg,
+            ffprobe: Some(mock_ffprobe),
+        };
+        let mut progress_events = Vec::new();
+
+        let out_name = optimize_local_video_file_with_tools(
+            &src_path,
+            &route_dir,
+            &spec,
+            &tools,
+            &cancel,
+            &mut |p| progress_events.push(p),
+        )
+        .await
+        .expect("remux failure must fall back to transcode");
+
+        assert_eq!(out_name, VIDEO_60FPS_FILENAME);
+        assert_eq!(
+            std::fs::read(route_dir.join(VIDEO_60FPS_FILENAME)).expect("read output"),
+            b"mock-h264-bad-dts"
+        );
+        let calls = std::fs::read_to_string(&ffmpeg_calls_log).expect("read calls");
+        let lines: Vec<&str> = calls.lines().collect();
+        assert_eq!(lines.first().copied(), Some("copy"));
+        assert!(lines.len() >= 2);
+        assert_ne!(lines.last().copied(), Some("copy"));
+        assert!(progress_events
+            .iter()
+            .any(|p| p.status == DownloadStatus::Extracting && p.message == VIDEO_FAST_REMUX_MSG));
+        assert!(progress_events
+            .iter()
+            .any(|p| p.status == DownloadStatus::Extracting && p.message == VIDEO_OPTIMIZE_MSG));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn transcode_stall_watchdog_triggers_fallback_to_libx264() {
+        let dir = tempdir().expect("tempdir");
+        let mock_bin_dir = dir.path().join("mock-bin");
+        std::fs::create_dir_all(&mock_bin_dir).expect("mkdir mock bin");
+
+        let calls_log = dir.path().join("stall_calls.log");
+        let stall_ffmpeg = write_mock_script(
+            &mock_bin_dir,
+            "ffmpeg-stall",
+            &format!(
+                "#!/bin/sh\nenc=\"\"\nsrc=\"\"\nout=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"-c:v\" ]; then\n    enc=\"$2\"\n    shift 2\n    continue\n  fi\n  if [ \"$1\" = \"-i\" ]; then\n    src=\"$2\"\n    shift 2\n    continue\n  fi\n  out=\"$1\"\n  shift\ndone\nprintf '%s\\n' \"$enc\" >> \"{}\"\nif [ \"$enc\" = \"h264_qsv\" ]; then\n  sleep 10\n  exit 0\nfi\necho \"out_time_us=250000\"\necho \"out_time_us=1000000\"\ncp \"$src\" \"$out\"\n",
+                calls_log.display()
+            ),
+        );
+
+        let src_path = dir.path().join("input.mp4");
+        let tmp_out = dir.path().join("output.tmp.mp4");
+        std::fs::write(&src_path, b"mock-stalled-video").expect("write input");
+
+        let cancel = RouteCancelToken::new();
+        let spec = OptimizeSpec {
+            route_id: "stall-fallback-route",
+            estimated_duration_sec: 2.0,
+            progress_start_pct: 90.0,
+            progress_end_pct: 99.0,
+        };
+        let mut progress_events = Vec::new();
+
+        transcode_video_h264_with_fallback_and_timeout(
+            &stall_ffmpeg,
+            &src_path,
+            &tmp_out,
+            VideoEncoderKind::Qsv,
+            Duration::from_millis(200),
+            &spec,
+            &cancel,
+            &mut |p| progress_events.push(p),
+        )
+        .await
+        .expect("stalled hardware encoder must fall back to libx264");
+
+        assert_eq!(
+            std::fs::read(&tmp_out).expect("read fallback output"),
+            b"mock-stalled-video"
+        );
+        let calls = std::fs::read_to_string(&calls_log).expect("read stall calls");
+        assert_eq!(calls, "h264_qsv\nlibx264\n");
+        let cached = encoder_probe_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&stall_ffmpeg);
+        assert_eq!(cached, Some(VideoEncoderKind::Libx264));
+        assert!(progress_events.iter().any(|p| {
+            p.status == DownloadStatus::Extracting
+                && p.message == "Conversion vidéo locale H.264 : 12 %"
+                || p.message == "Conversion vidéo locale H.264 : 13 %"
+        }));
+        assert!(progress_events.iter().any(|p| {
+            p.status == DownloadStatus::Extracting
+                && p.message == "Conversion vidéo locale H.264 : 50 %"
+        }));
+
+        let always_stall_ffmpeg = write_mock_script(
+            &mock_bin_dir,
+            "ffmpeg-always-stall",
+            "#!/bin/sh\nsleep 10\nexit 0\n",
+        );
+        let err = transcode_video_h264_with_timeout(
+            &always_stall_ffmpeg,
+            &src_path,
+            &tmp_out,
+            VideoEncoderKind::Libx264,
+            Duration::from_millis(150),
+            &spec,
+            &cancel,
+            &mut |_| {},
+        )
+        .await
+        .expect_err("stalled libx264 must return timeout error");
+        assert!(err
+            .to_string()
+            .contains("Conversion vidéo bloquée (délai dépassé)"));
     }
 
     #[tokio::test]
@@ -2909,7 +3882,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cache_route_video_upscales_to_1080p_and_smooths_to_60fps_automatically() {
+    async fn cache_route_video_fast_remuxes_compatible_h264_automatically() {
         if !is_ffmpeg_available() {
             return;
         }
@@ -2958,32 +3931,31 @@ mod tests {
             }
         });
 
-        let manifest = sample_manifest("mock-1080p60", format!("http://{addr}/ride.mp4"));
+        let manifest = sample_manifest("mock-h264-remux", format!("http://{addr}/ride.mp4"));
         library.save_manifest(&manifest).expect("save manifest");
 
         let mut progress_events = Vec::new();
-        let updated = cache_and_optimize_route_video(&library, "mock-1080p60", |p| {
+        let updated = cache_and_optimize_route_video(&library, "mock-h264-remux", |p| {
             progress_events.push(p);
         })
         .await
-        .expect("transcode 1080p 60fps");
+        .expect("fast remux h264");
         server_task.abort();
 
-        let output_path = library.route_dir("mock-1080p60").join("video_60fps.mp4");
+        let output_path = library.route_dir("mock-h264-remux").join("video_60fps.mp4");
         assert_eq!(updated.video_file.as_deref(), Some("video_60fps.mp4"));
         assert!(output_path.is_file());
         assert!(!library
-            .route_dir("mock-1080p60")
+            .route_dir("mock-h264-remux")
             .join("video_raw.mp4")
             .exists());
         assert!(!library
-            .route_dir("mock-1080p60")
+            .route_dir("mock-h264-remux")
             .join(VIDEO_60FPS_TMP_FILENAME)
             .exists());
         assert!(progress_events
             .iter()
-            .any(|p| p.status == DownloadStatus::Extracting
-                && p.message == "Upscale 1080p & fluidification 60 fps…"));
+            .any(|p| p.status == DownloadStatus::Extracting && p.message == VIDEO_FAST_REMUX_MSG));
         assert_eq!(
             progress_events.last().map(|p| p.status),
             Some(DownloadStatus::Ready)
@@ -3001,20 +3973,114 @@ mod tests {
                 "-select_streams",
                 "v:0",
                 "-show_entries",
-                "stream=height,r_frame_rate",
+                "stream=codec_name,width,height,r_frame_rate,avg_frame_rate,pix_fmt",
                 "-of",
-                "csv=p=0",
+                "default=noprint_wrappers=1:nokey=0",
             ])
             .arg(&output_path)
             .output()
         {
             if probe.status.success() {
                 let text = String::from_utf8_lossy(&probe.stdout);
-                let parts: Vec<&str> = text.trim().split(',').collect();
-                assert_eq!(parts.len(), 2, "unexpected ffprobe output: {text}");
-                let height: u32 = parts[0].trim().parse().expect("parse height");
-                assert!(height >= 1080, "expected height >= 1080, got {height}");
-                assert_eq!(parts[1].trim(), "60/1");
+                let parsed = parse_ffprobe_output(&text).expect("parse ffprobe output");
+                assert_eq!(parsed.codec_name, "h264");
+                assert_eq!(parsed.width, Some(320));
+                assert_eq!(parsed.height, 180);
+                assert!((parsed.fps - 25.0).abs() < 0.1);
+                assert_eq!(parsed.pix_fmt.as_deref(), Some("yuv420p"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_route_video_transcodes_non_h264_to_h264_automatically() {
+        if !is_ffmpeg_available() {
+            return;
+        }
+        let dir = tempdir().expect("tempdir");
+        let library = RouteLibrary::new(dir.path().join("routes"));
+        let sample_mp4 = dir.path().join("sample_src_mpeg4.mp4");
+
+        let gen = StdCommand::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1:size=320x180:rate=25",
+                "-c:v",
+                "mpeg4",
+            ])
+            .arg(&sample_mp4)
+            .status()
+            .expect("generate mpeg4 sample");
+        if !gen.success() {
+            return;
+        }
+
+        let payload = std::fs::read(&sample_mp4).expect("read generated mpeg4");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_bytes = payload.clone();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    server_bytes.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&server_bytes).await;
+            }
+        });
+
+        let manifest = sample_manifest("mock-mpeg4-transcode", format!("http://{addr}/ride.mp4"));
+        library.save_manifest(&manifest).expect("save manifest");
+
+        let mut progress_events = Vec::new();
+        let updated = cache_and_optimize_route_video(&library, "mock-mpeg4-transcode", |p| {
+            progress_events.push(p);
+        })
+        .await
+        .expect("transcode mpeg4 to h264");
+        server_task.abort();
+
+        let output_path = library
+            .route_dir("mock-mpeg4-transcode")
+            .join("video_60fps.mp4");
+        assert_eq!(updated.video_file.as_deref(), Some("video_60fps.mp4"));
+        assert!(output_path.is_file());
+        assert!(progress_events
+            .iter()
+            .any(|p| p.status == DownloadStatus::Extracting && p.message == VIDEO_OPTIMIZE_MSG));
+
+        if let Ok(probe) = StdCommand::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=codec_name,width,height,r_frame_rate,avg_frame_rate,pix_fmt",
+                "-of",
+                "default=noprint_wrappers=1:nokey=0",
+            ])
+            .arg(&output_path)
+            .output()
+        {
+            if probe.status.success() {
+                let text = String::from_utf8_lossy(&probe.stdout);
+                let parsed = parse_ffprobe_output(&text).expect("parse ffprobe output");
+                assert_eq!(parsed.codec_name, "h264");
+                assert_eq!(parsed.width, Some(320));
+                assert_eq!(parsed.height, 180);
+                assert_eq!(parsed.pix_fmt.as_deref(), Some("yuv420p"));
             }
         }
     }
