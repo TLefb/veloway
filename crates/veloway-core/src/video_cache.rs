@@ -1,5 +1,8 @@
+use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
+use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -18,35 +21,978 @@ const VIDEO_RAW_FILENAME: &str = "video_raw.mp4";
 const VIDEO_RAW_TMP_FILENAME: &str = "video_raw.mp4.tmp";
 const VIDEO_60FPS_TMP_FILENAME: &str = "video_60fps.tmp.mp4";
 
-fn resolve_ffmpeg_bin() -> PathBuf {
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            for candidate in ["ffmpeg.exe", "ffmpeg"] {
-                let path = exe_dir.join(candidate);
-                if path.is_file() {
-                    return path;
+const ENV_YTDLP_BIN: &str = "VELOWAY_YTDLP_BIN";
+const ENV_FFMPEG_BIN: &str = "VELOWAY_FFMPEG_BIN";
+const ENV_FFPROBE_BIN: &str = "VELOWAY_FFPROBE_BIN";
+
+const YTDLP_FORMAT_SELECTOR: &str = "bestvideo[height<=1080][vcodec^=avc1][fps>=48][ext=mp4]/bestvideo[height<=1080][vcodec^=avc1][ext=mp4]/bestvideo[height<=1080][ext=mp4]/best[height<=1080][ext=mp4]/bestvideo[height<=1080]";
+const VIDEO_OPTIMIZE_VF: &str = "scale=-2:1080:flags=lanczos,unsharp=3:3:0.25:3:3:0.0,framerate=fps=60:interp_start=0:interp_end=255:scene=100";
+const VIDEO_OPTIMIZE_MSG: &str = "Upscale 1080p & fluidification 60 fps…";
+const VIDEO_FAST_REMUX_MSG: &str = "Finalisation MP4 local 1080p · 60 fps…";
+
+const MIN_TOOL_BINARY_BYTES: u64 = 100 * 1024;
+
+#[cfg(target_os = "windows")]
+const YTDLP_DOWNLOAD_URL: &str =
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+#[cfg(target_os = "windows")]
+const YTDLP_BINARY_NAME: &str = "yt-dlp.exe";
+
+#[cfg(target_os = "macos")]
+const YTDLP_DOWNLOAD_URL: &str =
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos";
+#[cfg(target_os = "macos")]
+const YTDLP_BINARY_NAME: &str = "yt-dlp";
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+const YTDLP_DOWNLOAD_URL: &str =
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux";
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+const YTDLP_BINARY_NAME: &str = "yt-dlp";
+
+#[cfg(windows)]
+const WINDOWS_FFMPEG_ZIP_URL: &str =
+    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn active_child_pids() -> &'static StdMutex<HashSet<u32>> {
+    static ACTIVE_PIDS: OnceLock<StdMutex<HashSet<u32>>> = OnceLock::new();
+    ACTIVE_PIDS.get_or_init(|| StdMutex::new(HashSet::new()))
+}
+
+fn tool_provision_lock() -> &'static tokio::sync::Mutex<()> {
+    static TOOL_PROVISION_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    TOOL_PROVISION_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+struct ActiveChildPidGuard(Option<u32>);
+
+impl ActiveChildPidGuard {
+    fn register(pid: Option<u32>) -> Self {
+        if let Some(id) = pid {
+            active_child_pids()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id);
+        }
+        Self(pid)
+    }
+}
+
+impl Drop for ActiveChildPidGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.0 {
+            active_child_pids()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+        }
+    }
+}
+
+pub fn terminate_active_video_processes() {
+    let pids: Vec<u32> = {
+        let mut guard = active_child_pids()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.drain().collect()
+    };
+    for pid in pids {
+        #[cfg(windows)]
+        {
+            let mut cmd = StdCommand::new("taskkill");
+            configure_std_command(&mut cmd);
+            let _ = cmd
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        #[cfg(unix)]
+        {
+            let _ = StdCommand::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+pub fn cleanup_stale_temp_files(routes_dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(routes_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if let Ok(files) = std::fs::read_dir(&path) {
+                for file_entry in files.flatten() {
+                    let file_path = file_entry.path();
+                    if !file_path.is_file() {
+                        continue;
+                    }
+                    let Some(name) = file_path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if name.starts_with(VIDEO_RAW_TMP_FILENAME)
+                        || name == VIDEO_60FPS_TMP_FILENAME
+                        || name == "archive.zip.tmp"
+                    {
+                        let _ = std::fs::remove_file(&file_path);
+                    }
                 }
             }
         }
     }
-    PathBuf::from("ffmpeg")
+
+    let tools_dir = tools_dir_for_routes(routes_dir);
+    if let Ok(entries) = std::fs::read_dir(&tools_dir) {
+        for entry in entries.flatten() {
+            let file_path = entry.path();
+            if !file_path.is_file() {
+                continue;
+            }
+            let Some(name) = file_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.ends_with(".tmp") {
+                let _ = std::fs::remove_file(&file_path);
+            }
+        }
+    }
 }
 
-pub fn is_ffmpeg_available() -> bool {
-    StdCommand::new(resolve_ffmpeg_bin())
-        .arg("-version")
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoStreamProbe {
+    pub codec_name: String,
+    pub height: u32,
+    pub fps: f64,
+}
+
+#[derive(Debug, Default, Clone)]
+struct ToolOverrides {
+    ytdlp: Option<PathBuf>,
+    ffmpeg: Option<PathBuf>,
+    ffprobe: Option<PathBuf>,
+}
+
+struct VideoToolPaths {
+    ffmpeg: PathBuf,
+    ffprobe: Option<PathBuf>,
+}
+
+struct OptimizeSpec<'a> {
+    route_id: &'a str,
+    estimated_duration_sec: f64,
+    progress_start_pct: f64,
+    progress_end_pct: f64,
+}
+
+struct BinaryDownloadSpec<'a> {
+    url: &'a str,
+    dest_path: &'a Path,
+    min_bytes: u64,
+    route_id: &'a str,
+    label: &'a str,
+    progress_start_pct: f64,
+    progress_end_pct: f64,
+}
+
+fn configure_std_command(cmd: &mut StdCommand) -> &mut StdCommand {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+fn configure_tokio_command(cmd: &mut Command) -> &mut Command {
+    cmd.kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+fn command_succeeds(bin: &Path, version_arg: &str) -> bool {
+    let mut cmd = StdCommand::new(bin);
+    configure_std_command(&mut cmd);
+    cmd.arg(version_arg)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
 }
 
+pub fn tools_dir_for_routes(routes_dir: &Path) -> PathBuf {
+    routes_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join("tools"))
+        .unwrap_or_else(|| routes_dir.join("_tools"))
+}
+
+fn resolve_tool_bin_with_env<F>(
+    env_var: &str,
+    candidate_names: &[&str],
+    tools_dir: Option<&Path>,
+    path_cmd: &str,
+    version_arg: &str,
+    get_env: F,
+) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(raw) = get_env(env_var) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            if path.is_file() || command_succeeds(&path, version_arg) {
+                return Some(path);
+            }
+        }
+    }
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            for candidate in candidate_names {
+                let path = exe_dir.join(candidate);
+                if path.is_file() {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    if let Some(dir) = tools_dir {
+        for candidate in candidate_names {
+            let path = dir.join(candidate);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    let fallback = PathBuf::from(path_cmd);
+    if command_succeeds(&fallback, version_arg) {
+        Some(fallback)
+    } else {
+        None
+    }
+}
+
+fn resolve_ytdlp_bin(tools_dir: Option<&Path>) -> Option<PathBuf> {
+    resolve_tool_bin_with_env(
+        ENV_YTDLP_BIN,
+        &["yt-dlp.exe", "yt-dlp"],
+        tools_dir,
+        "yt-dlp",
+        "--version",
+        |k| std::env::var(k).ok(),
+    )
+}
+
+fn resolve_ffmpeg_bin(tools_dir: Option<&Path>) -> Option<PathBuf> {
+    resolve_tool_bin_with_env(
+        ENV_FFMPEG_BIN,
+        &["ffmpeg.exe", "ffmpeg"],
+        tools_dir,
+        "ffmpeg",
+        "-version",
+        |k| std::env::var(k).ok(),
+    )
+}
+
+fn resolve_ffprobe_bin(tools_dir: Option<&Path>) -> Option<PathBuf> {
+    resolve_tool_bin_with_env(
+        ENV_FFPROBE_BIN,
+        &["ffprobe.exe", "ffprobe"],
+        tools_dir,
+        "ffprobe",
+        "-version",
+        |k| std::env::var(k).ok(),
+    )
+}
+
+pub fn is_ffmpeg_available() -> bool {
+    resolve_ffmpeg_bin(None).is_some()
+}
+
+pub fn is_ffmpeg_available_in(tools_dir: &Path) -> bool {
+    resolve_ffmpeg_bin(Some(tools_dir)).is_some()
+}
+
+pub fn resolve_ffprobe_bin_for_routes(routes_dir: &Path) -> PathBuf {
+    let tools_dir = tools_dir_for_routes(routes_dir);
+    resolve_ffprobe_bin(Some(&tools_dir)).unwrap_or_else(|| PathBuf::from("ffprobe"))
+}
+
+pub async fn probe_video_duration_secs(routes_dir: &Path, video_path: &Path) -> Option<f64> {
+    let ffprobe_bin = resolve_ffprobe_bin_for_routes(routes_dir);
+    let mut cmd = Command::new(&ffprobe_bin);
+    configure_tokio_command(&mut cmd);
+    let child = cmd
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(video_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let _pid_guard = ActiveChildPidGuard::register(child.id());
+    let output = child.wait_with_output().await.ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let duration = text.trim().parse::<f64>().ok()?;
+    if duration.is_finite() && duration > 1.0 {
+        Some(duration)
+    } else {
+        None
+    }
+}
+
+pub fn parse_youtube_video_id(video_url: &str) -> Option<String> {
+    let rest = video_url.trim().strip_prefix("youtube://")?;
+    let id = rest.split('?').next()?.trim();
+    let len = id.len();
+    if (6..=32).contains(&len)
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        Some(id.to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_ytdlp_progress_pct(line: &str) -> Option<f64> {
+    let trimmed = line.trim();
+    let after_tag = trimmed.strip_prefix("[download]")?.trim_start();
+    let pct_token = after_tag.split_whitespace().next()?;
+    let number_str = pct_token.strip_suffix('%')?;
+    let pct = number_str.parse::<f64>().ok()?;
+    if pct.is_finite() && (0.0..=100.0).contains(&pct) {
+        Some(pct)
+    } else {
+        None
+    }
+}
+
+fn parse_frame_rate(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let fps = if let Some((num_s, den_s)) = trimmed.split_once('/') {
+        let num: f64 = num_s.trim().parse().ok()?;
+        let den: f64 = den_s.trim().parse().ok()?;
+        if den <= 0.0 || !num.is_finite() || !den.is_finite() {
+            return None;
+        }
+        num / den
+    } else {
+        trimmed.parse::<f64>().ok()?
+    };
+    if fps.is_finite() && fps > 0.0 && fps <= 240.0 {
+        Some(fps)
+    } else {
+        None
+    }
+}
+
+pub fn parse_ffprobe_output(output: &str) -> Option<VideoStreamProbe> {
+    let mut codec_name: Option<String> = None;
+    let mut height: Option<u32> = None;
+    let mut r_frame_rate: Option<f64> = None;
+    let mut avg_frame_rate: Option<f64> = None;
+
+    for line in output.lines() {
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        match key {
+            "codec_name" if !val.is_empty() => {
+                codec_name = Some(val.to_ascii_lowercase());
+            }
+            "height" => {
+                if let Ok(h) = val.parse::<u32>() {
+                    if h > 0 {
+                        height = Some(h);
+                    }
+                }
+            }
+            "r_frame_rate" => {
+                if let Some(fps) = parse_frame_rate(val) {
+                    r_frame_rate = Some(fps);
+                }
+            }
+            "avg_frame_rate" => {
+                if let Some(fps) = parse_frame_rate(val) {
+                    avg_frame_rate = Some(fps);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Some(VideoStreamProbe {
+        codec_name: codec_name?,
+        height: height?,
+        fps: avg_frame_rate.or(r_frame_rate)?,
+    })
+}
+
+pub fn needs_video_transcode(probe: Option<&VideoStreamProbe>) -> bool {
+    match probe {
+        Some(info) => {
+            !(info.codec_name.eq_ignore_ascii_case("h264")
+                && info.height >= 1080
+                && info.fps >= 48.0)
+        }
+        None => true,
+    }
+}
+
 fn build_download_client() -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent("Veloway/0.1 (indoor cycling simulator)")
         .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(30))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+async fn download_binary_to_file<F>(
+    spec: &BinaryDownloadSpec<'_>,
+    on_progress: &mut F,
+) -> Result<()>
+where
+    F: FnMut(DownloadProgress),
+{
+    let start_pct = spec.progress_start_pct.clamp(0.0, 99.0);
+    let span_pct = (spec.progress_end_pct.clamp(start_pct, 99.5) - start_pct).max(0.0);
+
+    on_progress(DownloadProgress {
+        catalog_id: spec.route_id.to_string(),
+        status: DownloadStatus::Downloading,
+        progress_pct: start_pct,
+        message: spec.label.to_string(),
+    });
+
+    let client = build_download_client();
+    let resp = client.get(spec.url).send().await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(VelowayError::InvalidRoute(format!(
+            "Échec du téléchargement de l'outil (HTTP {status})"
+        )));
+    }
+
+    let total_bytes = resp.content_length().filter(|&n| n > 0);
+    let mut file = File::create(spec.dest_path).await?;
+    let mut stream = resp.bytes_stream();
+    let mut downloaded: u64 = 0;
+    let mut last_reported_pct = start_pct;
+
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res?;
+        file.write_all(&chunk).await?;
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+
+        if let Some(total) = total_bytes {
+            let ratio = ((downloaded as f64) / (total as f64)).clamp(0.0, 1.0);
+            let pct = start_pct + ratio * span_pct;
+            if pct - last_reported_pct >= 1.0 || downloaded >= total {
+                last_reported_pct = pct;
+                on_progress(DownloadProgress {
+                    catalog_id: spec.route_id.to_string(),
+                    status: DownloadStatus::Downloading,
+                    progress_pct: pct,
+                    message: spec.label.to_string(),
+                });
+            }
+        }
+    }
+
+    file.flush().await?;
+    drop(file);
+
+    if downloaded <= spec.min_bytes {
+        return Err(VelowayError::InvalidRoute(format!(
+            "Fichier outil téléchargé incomplet ({downloaded} octets)"
+        )));
+    }
+
+    Ok(())
+}
+
+async fn download_ytdlp_bin_locked<F>(
+    tools_dir: &Path,
+    route_id: &str,
+    label: &str,
+    on_progress: &mut F,
+) -> Result<PathBuf>
+where
+    F: FnMut(DownloadProgress),
+{
+    tokio::fs::create_dir_all(tools_dir).await?;
+    let final_path = tools_dir.join(YTDLP_BINARY_NAME);
+    let tmp_path = tools_dir.join(format!("{YTDLP_BINARY_NAME}.tmp"));
+
+    let dl_res = download_binary_to_file(
+        &BinaryDownloadSpec {
+            url: YTDLP_DOWNLOAD_URL,
+            dest_path: &tmp_path,
+            min_bytes: MIN_TOOL_BINARY_BYTES,
+            route_id,
+            label,
+            progress_start_pct: 1.0,
+            progress_end_pct: 6.0,
+        },
+        on_progress,
+    )
+    .await;
+
+    if let Err(err) = dl_res {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(err);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = std::fs::Permissions::from_mode(0o755);
+        if let Err(err) = tokio::fs::set_permissions(&tmp_path, perms).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(err.into());
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = tokio::fs::remove_file(&final_path).await;
+    }
+
+    if let Err(err) = tokio::fs::rename(&tmp_path, &final_path).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(err.into());
+    }
+
+    Ok(final_path)
+}
+
+async fn ensure_ytdlp_bin<F>(
+    tools_dir: &Path,
+    route_id: &str,
+    on_progress: &mut F,
+) -> Result<PathBuf>
+where
+    F: FnMut(DownloadProgress),
+{
+    let _guard = tool_provision_lock().lock().await;
+    if let Some(existing) = resolve_ytdlp_bin(Some(tools_dir)) {
+        return Ok(existing);
+    }
+
+    download_ytdlp_bin_locked(
+        tools_dir,
+        route_id,
+        "Installation automatique de yt-dlp…",
+        on_progress,
+    )
+    .await
+}
+
+async fn force_redownload_ytdlp_bin<F>(
+    tools_dir: &Path,
+    route_id: &str,
+    on_progress: &mut F,
+) -> Result<PathBuf>
+where
+    F: FnMut(DownloadProgress),
+{
+    let _guard = tool_provision_lock().lock().await;
+    download_ytdlp_bin_locked(
+        tools_dir,
+        route_id,
+        "Mise à jour automatique de yt-dlp…",
+        on_progress,
+    )
+    .await
+}
+
+fn is_managed_ytdlp_bin(ytdlp_bin: &Path, tools_dir: &Path) -> bool {
+    if std::env::var(ENV_YTDLP_BIN)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return false;
+    }
+    ytdlp_bin.parent().is_some_and(|p| p == tools_dir)
+}
+
+#[cfg(any(windows, test))]
+fn extract_ffmpeg_executables_from_zip(
+    zip_path: &Path,
+    tools_dir: &Path,
+) -> Result<(PathBuf, Option<PathBuf>)> {
+    let file = std::fs::File::open(zip_path)?;
+    let mut archive = zip::ZipArchive::new(file)?;
+    std::fs::create_dir_all(tools_dir)?;
+
+    let mut ffmpeg_out: Option<PathBuf> = None;
+    let mut ffprobe_out: Option<PathBuf> = None;
+
+    for idx in 0..archive.len() {
+        let mut entry = archive.by_index(idx)?;
+        if entry.is_dir() {
+            continue;
+        }
+        let target_name = entry
+            .name()
+            .split(['/', '\\'])
+            .next_back()
+            .unwrap_or_default();
+        let dest_filename = if target_name.eq_ignore_ascii_case("ffmpeg.exe") {
+            Some("ffmpeg.exe")
+        } else if target_name.eq_ignore_ascii_case("ffprobe.exe") {
+            Some("ffprobe.exe")
+        } else {
+            None
+        };
+        let Some(filename) = dest_filename else {
+            continue;
+        };
+
+        let tmp_dest = tools_dir.join(format!("{filename}.tmp"));
+        let final_dest = tools_dir.join(filename);
+        let copy_res = (|| -> std::io::Result<u64> {
+            let mut out = std::fs::File::create(&tmp_dest)?;
+            std::io::copy(&mut entry, &mut out)
+        })();
+
+        let written = match copy_res {
+            Ok(n) => n,
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_dest);
+                return Err(err.into());
+            }
+        };
+
+        if written == 0 {
+            let _ = std::fs::remove_file(&tmp_dest);
+            return Err(VelowayError::InvalidRoute(format!(
+                "{filename} extrait vide depuis l'archive"
+            )));
+        }
+
+        let _ = std::fs::remove_file(&final_dest);
+        if let Err(err) = std::fs::rename(&tmp_dest, &final_dest) {
+            let _ = std::fs::remove_file(&tmp_dest);
+            return Err(err.into());
+        }
+
+        if filename == "ffmpeg.exe" {
+            ffmpeg_out = Some(final_dest);
+        } else {
+            ffprobe_out = Some(final_dest);
+        }
+
+        if ffmpeg_out.is_some() && ffprobe_out.is_some() {
+            break;
+        }
+    }
+
+    let Some(ffmpeg_path) = ffmpeg_out else {
+        return Err(VelowayError::InvalidRoute(
+            "ffmpeg.exe introuvable dans l'archive téléchargée".to_string(),
+        ));
+    };
+
+    Ok((ffmpeg_path, ffprobe_out))
+}
+
+#[cfg(windows)]
+async fn ensure_windows_ffmpeg_in_tools_dir<F>(
+    tools_dir: &Path,
+    route_id: &str,
+    on_progress: &mut F,
+) -> Result<(PathBuf, Option<PathBuf>)>
+where
+    F: FnMut(DownloadProgress),
+{
+    tokio::fs::create_dir_all(tools_dir).await?;
+    let zip_tmp = tools_dir.join("ffmpeg.zip.tmp");
+
+    let dl_res = download_binary_to_file(
+        &BinaryDownloadSpec {
+            url: WINDOWS_FFMPEG_ZIP_URL,
+            dest_path: &zip_tmp,
+            min_bytes: MIN_TOOL_BINARY_BYTES,
+            route_id,
+            label: "Installation automatique de ffmpeg…",
+            progress_start_pct: 1.0,
+            progress_end_pct: 8.0,
+        },
+        on_progress,
+    )
+    .await;
+
+    if let Err(err) = dl_res {
+        let _ = tokio::fs::remove_file(&zip_tmp).await;
+        return Err(err);
+    }
+
+    on_progress(DownloadProgress {
+        catalog_id: route_id.to_string(),
+        status: DownloadStatus::Downloading,
+        progress_pct: 8.0,
+        message: "Extraction de ffmpeg…".to_string(),
+    });
+
+    let zip_path_owned = zip_tmp.clone();
+    let tools_dir_owned = tools_dir.to_path_buf();
+    let extract_res = tokio::task::spawn_blocking(move || {
+        extract_ffmpeg_executables_from_zip(&zip_path_owned, &tools_dir_owned)
+    })
+    .await;
+
+    let _ = tokio::fs::remove_file(&zip_tmp).await;
+
+    match extract_res {
+        Ok(Ok(paths)) => Ok(paths),
+        Ok(Err(err)) => Err(err),
+        Err(join_err) => Err(VelowayError::InvalidRoute(format!(
+            "Échec de l'extraction de ffmpeg : {join_err}"
+        ))),
+    }
+}
+
+async fn resolve_or_provision_ffmpeg<F>(
+    tools_dir: &Path,
+    route_id: &str,
+    on_progress: &mut F,
+) -> (Option<PathBuf>, Option<PathBuf>)
+where
+    F: FnMut(DownloadProgress),
+{
+    let _guard = tool_provision_lock().lock().await;
+    let ffmpeg = resolve_ffmpeg_bin(Some(tools_dir));
+    let ffprobe = resolve_ffprobe_bin(Some(tools_dir));
+    if ffmpeg.is_some() {
+        return (ffmpeg, ffprobe);
+    }
+
+    #[cfg(windows)]
+    {
+        match ensure_windows_ffmpeg_in_tools_dir(tools_dir, route_id, on_progress).await {
+            Ok((ff, fp)) => return (Some(ff), fp.or(ffprobe)),
+            Err(err) => {
+                tracing::warn!(
+                    route_id,
+                    error = %err,
+                    "windows ffmpeg auto-provisioning failed, falling back to local raw MP4"
+                );
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (route_id, on_progress);
+    }
+
+    (None, ffprobe)
+}
+
+fn append_os_suffix(base: &Path, suffix: &str) -> PathBuf {
+    let mut os = OsString::from(base.as_os_str());
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn is_non_empty_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+fn locate_ytdlp_output_file(dest_tmp_path: &Path) -> Option<PathBuf> {
+    if is_non_empty_file(dest_tmp_path) {
+        return Some(dest_tmp_path.to_path_buf());
+    }
+    for ext in [".mp4", ".mkv", ".webm", ".m4v", ".mov"] {
+        let candidate = append_os_suffix(dest_tmp_path, ext);
+        if is_non_empty_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    let parent = dest_tmp_path.parent()?;
+    let base_name = dest_tmp_path.file_name()?.to_str()?;
+    let prefix = format!("{base_name}.");
+    let entries = std::fs::read_dir(parent).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with(&prefix) || name.ends_with(".part") || name.ends_with(".ytdl") {
+            continue;
+        }
+        if is_non_empty_file(&path) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+async fn cleanup_temp_variants(dest_tmp_path: &Path) {
+    let _ = tokio::fs::remove_file(dest_tmp_path).await;
+    let Some(parent) = dest_tmp_path.parent() else {
+        return;
+    };
+    let Some(base_name) = dest_tmp_path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let prefix = format!("{base_name}.");
+    let Ok(mut entries) = tokio::fs::read_dir(parent).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.starts_with(&prefix))
+        {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+    }
+}
+
+async fn download_youtube_to_file<F>(
+    ytdlp_bin: &Path,
+    ffmpeg_bin: Option<&Path>,
+    video_id: &str,
+    dest_tmp_path: &Path,
+    route_id: &str,
+    max_progress_pct: f64,
+    on_progress: &mut F,
+) -> Result<PathBuf>
+where
+    F: FnMut(DownloadProgress),
+{
+    cleanup_temp_variants(dest_tmp_path).await;
+
+    on_progress(DownloadProgress {
+        catalog_id: route_id.to_string(),
+        status: DownloadStatus::Downloading,
+        progress_pct: 0.0,
+        message: "Téléchargement YouTube 1080p 60 fps…".to_string(),
+    });
+
+    let mut cmd = Command::new(ytdlp_bin);
+    configure_tokio_command(&mut cmd);
+    cmd.args([
+        "--no-playlist",
+        "--newline",
+        "--progress",
+        "--no-part",
+        "--encoding",
+        "utf-8",
+        "-f",
+        YTDLP_FORMAT_SELECTOR,
+        "--merge-output-format",
+        "mp4",
+        "-o",
+    ])
+    .arg(dest_tmp_path);
+
+    if let Some(ffmpeg) = ffmpeg_bin {
+        if let Some(ffmpeg_dir) = ffmpeg.parent().filter(|p| !p.as_os_str().is_empty()) {
+            cmd.arg("--ffmpeg-location").arg(ffmpeg_dir);
+        }
+    }
+
+    cmd.arg(format!("https://www.youtube.com/watch?v={video_id}"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    let _pid_guard = ActiveChildPidGuard::register(child.id());
+
+    let stderr_task = child.stderr.take().map(|mut stderr| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf).await;
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+
+    if let Some(stdout) = child.stdout.take() {
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::new();
+        let mut last_reported_pct: f64 = -1.0;
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf).await {
+                Ok(0) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf);
+                    if let Some(raw_pct) = parse_ytdlp_progress_pct(&line) {
+                        let pct = (raw_pct / 100.0).clamp(0.0, 1.0) * max_progress_pct;
+                        if pct - last_reported_pct >= 1.0
+                            || (raw_pct >= 100.0 && pct > last_reported_pct)
+                        {
+                            last_reported_pct = pct;
+                            on_progress(DownloadProgress {
+                                catalog_id: route_id.to_string(),
+                                status: DownloadStatus::Downloading,
+                                progress_pct: pct,
+                                message: format!("Téléchargement YouTube : {raw_pct:.0} %"),
+                            });
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    let status = child.wait().await?;
+    let stderr_text = match stderr_task {
+        Some(handle) => handle.await.unwrap_or_default(),
+        None => String::new(),
+    };
+
+    if !status.success() {
+        cleanup_temp_variants(dest_tmp_path).await;
+        return Err(VelowayError::InvalidRoute(format!(
+            "Échec du téléchargement YouTube : {}",
+            stderr_text.trim()
+        )));
+    }
+
+    match locate_ytdlp_output_file(dest_tmp_path) {
+        Some(path) => Ok(path),
+        None => {
+            cleanup_temp_variants(dest_tmp_path).await;
+            Err(VelowayError::InvalidRoute(
+                "yt-dlp n'a produit aucun fichier vidéo exploitable".to_string(),
+            ))
+        }
+    }
 }
 
 async fn download_stream_to_file<F>(
@@ -70,9 +1016,9 @@ where
     let resp = req.send().await?;
     let status = resp.status();
     if range.is_some() {
-        if status != reqwest::StatusCode::PARTIAL_CONTENT && !status.is_success() {
+        if status != reqwest::StatusCode::PARTIAL_CONTENT {
             return Err(VelowayError::InvalidRoute(format!(
-                "Échec du téléchargement vidéo (HTTP {status})"
+                "Le serveur vidéo distant ne supporte pas HTTP Range (HTTP {status})"
             )));
         }
     } else if !status.is_success() {
@@ -133,32 +1079,110 @@ where
     Ok(())
 }
 
-const VIDEO_OPTIMIZE_VF: &str = "scale='if(lt(ih,1080),trunc(oh*a/2)*2,iw)':'if(lt(ih,1080),1080,ih)':flags=lanczos,unsharp=3:3:0.25:3:3:0.0,framerate=fps=60:interp_start=0:interp_end=255:scene=100";
-const VIDEO_OPTIMIZE_MSG: &str = "Upscale 1080p & fluidification 60 fps…";
+async fn probe_video_stream(ffprobe_bin: &Path, src_path: &Path) -> Option<VideoStreamProbe> {
+    let mut cmd = Command::new(ffprobe_bin);
+    configure_tokio_command(&mut cmd);
+    let child = cmd
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name,height,r_frame_rate,avg_frame_rate",
+            "-of",
+            "default=noprint_wrappers=1:nokey=0",
+        ])
+        .arg(src_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let _pid_guard = ActiveChildPidGuard::register(child.id());
+    let output = child.wait_with_output().await.ok()?;
 
-async fn optimize_video_1080p60<F>(
+    if !output.status.success() {
+        return None;
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_ffprobe_output(&stdout)
+}
+
+async fn fast_remux_video_mp4<F>(
+    ffmpeg_bin: &Path,
     src_path: &Path,
     tmp_out_path: &Path,
-    estimated_duration_sec: f64,
-    route_id: &str,
-    progress_start_pct: f64,
-    progress_end_pct: f64,
+    spec: &OptimizeSpec<'_>,
     on_progress: &mut F,
 ) -> Result<()>
 where
     F: FnMut(DownloadProgress),
 {
-    let start_pct = progress_start_pct.clamp(0.0, 99.0);
-    let span_pct = (progress_end_pct.clamp(start_pct, 99.5) - start_pct).max(0.0);
+    let start_pct = spec.progress_start_pct.clamp(0.0, 99.0);
+    let end_pct = spec.progress_end_pct.clamp(start_pct, 99.5);
 
     on_progress(DownloadProgress {
-        catalog_id: route_id.to_string(),
+        catalog_id: spec.route_id.to_string(),
+        status: DownloadStatus::Extracting,
+        progress_pct: start_pct,
+        message: VIDEO_FAST_REMUX_MSG.to_string(),
+    });
+
+    let mut cmd = Command::new(ffmpeg_bin);
+    configure_tokio_command(&mut cmd);
+    let child = cmd
+        .args(["-y", "-v", "error", "-i"])
+        .arg(src_path)
+        .args(["-c:v", "copy", "-an", "-movflags", "+faststart"])
+        .arg(tmp_out_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let _pid_guard = ActiveChildPidGuard::register(child.id());
+    let output = child.wait_with_output().await?;
+
+    if !output.status.success() {
+        let stderr_text = String::from_utf8_lossy(&output.stderr);
+        return Err(VelowayError::InvalidRoute(format!(
+            "Échec de la finalisation MP4 locale : {}",
+            stderr_text.trim()
+        )));
+    }
+
+    on_progress(DownloadProgress {
+        catalog_id: spec.route_id.to_string(),
+        status: DownloadStatus::Extracting,
+        progress_pct: end_pct,
+        message: VIDEO_FAST_REMUX_MSG.to_string(),
+    });
+
+    Ok(())
+}
+
+async fn optimize_video_1080p60<F>(
+    ffmpeg_bin: &Path,
+    src_path: &Path,
+    tmp_out_path: &Path,
+    spec: &OptimizeSpec<'_>,
+    on_progress: &mut F,
+) -> Result<()>
+where
+    F: FnMut(DownloadProgress),
+{
+    let start_pct = spec.progress_start_pct.clamp(0.0, 99.0);
+    let span_pct = (spec.progress_end_pct.clamp(start_pct, 99.5) - start_pct).max(0.0);
+
+    on_progress(DownloadProgress {
+        catalog_id: spec.route_id.to_string(),
         status: DownloadStatus::Extracting,
         progress_pct: start_pct,
         message: VIDEO_OPTIMIZE_MSG.to_string(),
     });
 
-    let mut child = Command::new(resolve_ffmpeg_bin())
+    let mut cmd = Command::new(ffmpeg_bin);
+    configure_tokio_command(&mut cmd);
+    let mut child = cmd
         .args(["-y", "-v", "error", "-progress", "pipe:1", "-i"])
         .arg(src_path)
         .args([
@@ -169,7 +1193,7 @@ where
             "-preset",
             "veryfast",
             "-crf",
-            "21",
+            "20",
             "-pix_fmt",
             "yuv420p",
             "-g",
@@ -184,6 +1208,7 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    let _pid_guard = ActiveChildPidGuard::register(child.id());
 
     let stderr_task = child.stderr.take().map(|mut stderr| {
         tokio::spawn(async move {
@@ -194,26 +1219,36 @@ where
     });
 
     if let Some(stdout) = child.stdout.take() {
-        let mut lines = BufReader::new(stdout).lines();
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::new();
         let mut last_pct = start_pct;
-        while let Ok(Some(line)) = lines.next_line().await {
-            if let Some(raw_us) = line.strip_prefix("out_time_us=") {
-                if let Ok(micros) = raw_us.trim().parse::<f64>() {
-                    if micros.is_finite() && micros >= 0.0 {
-                        let elapsed_sec = micros / 1_000_000.0;
-                        let ratio = (elapsed_sec / estimated_duration_sec.max(1.0)).clamp(0.0, 1.0);
-                        let pct = start_pct + ratio * span_pct;
-                        if pct - last_pct >= 0.5 {
-                            last_pct = pct;
-                            on_progress(DownloadProgress {
-                                catalog_id: route_id.to_string(),
-                                status: DownloadStatus::Extracting,
-                                progress_pct: pct,
-                                message: VIDEO_OPTIMIZE_MSG.to_string(),
-                            });
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf).await {
+                Ok(0) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf);
+                    if let Some(raw_us) = line.strip_prefix("out_time_us=") {
+                        if let Ok(micros) = raw_us.trim().parse::<f64>() {
+                            if micros.is_finite() && micros >= 0.0 {
+                                let elapsed_sec = micros / 1_000_000.0;
+                                let ratio = (elapsed_sec / spec.estimated_duration_sec.max(1.0))
+                                    .clamp(0.0, 1.0);
+                                let pct = start_pct + ratio * span_pct;
+                                if pct - last_pct >= 0.5 {
+                                    last_pct = pct;
+                                    on_progress(DownloadProgress {
+                                        catalog_id: spec.route_id.to_string(),
+                                        status: DownloadStatus::Extracting,
+                                        progress_pct: pct,
+                                        message: VIDEO_OPTIMIZE_MSG.to_string(),
+                                    });
+                                }
+                            }
                         }
                     }
                 }
+                Err(_) => break,
             }
         }
     }
@@ -234,6 +1269,48 @@ where
     Ok(())
 }
 
+async fn optimize_local_video_file_with_tools<F>(
+    src_path: &Path,
+    route_dir: &Path,
+    spec: &OptimizeSpec<'_>,
+    tools: &VideoToolPaths,
+    on_progress: &mut F,
+) -> Result<String>
+where
+    F: FnMut(DownloadProgress),
+{
+    let tmp_60fps = route_dir.join(VIDEO_60FPS_TMP_FILENAME);
+    let final_60fps = route_dir.join(VIDEO_60FPS_FILENAME);
+
+    let probe = match tools.ffprobe.as_deref() {
+        Some(bin) => probe_video_stream(bin, src_path).await,
+        None => None,
+    };
+
+    let process_res = if needs_video_transcode(probe.as_ref()) {
+        optimize_video_1080p60(&tools.ffmpeg, src_path, &tmp_60fps, spec, on_progress).await
+    } else {
+        fast_remux_video_mp4(&tools.ffmpeg, src_path, &tmp_60fps, spec, on_progress).await
+    };
+
+    if let Err(err) = process_res {
+        let _ = tokio::fs::remove_file(&tmp_60fps).await;
+        return Err(err);
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = tokio::fs::remove_file(&final_60fps).await;
+    }
+
+    if let Err(err) = tokio::fs::rename(&tmp_60fps, &final_60fps).await {
+        let _ = tokio::fs::remove_file(&tmp_60fps).await;
+        return Err(err.into());
+    }
+
+    Ok(VIDEO_60FPS_FILENAME.to_string())
+}
+
 pub async fn optimize_local_video_file<F>(
     src_path: &Path,
     route_dir: &Path,
@@ -246,66 +1323,87 @@ pub async fn optimize_local_video_file<F>(
 where
     F: FnMut(DownloadProgress),
 {
-    let tmp_60fps = route_dir.join(VIDEO_60FPS_TMP_FILENAME);
-    let final_60fps = route_dir.join(VIDEO_60FPS_FILENAME);
-
-    let transcode_res = optimize_video_1080p60(
-        src_path,
-        &tmp_60fps,
-        estimated_duration_sec,
+    let tools_dir = route_dir.parent().map(tools_dir_for_routes);
+    let tools = VideoToolPaths {
+        ffmpeg: resolve_ffmpeg_bin(tools_dir.as_deref()).unwrap_or_else(|| PathBuf::from("ffmpeg")),
+        ffprobe: resolve_ffprobe_bin(tools_dir.as_deref()),
+    };
+    let spec = OptimizeSpec {
         route_id,
+        estimated_duration_sec,
         progress_start_pct,
         progress_end_pct,
-        on_progress,
-    )
-    .await;
-
-    if let Err(err) = transcode_res {
-        let _ = tokio::fs::remove_file(&tmp_60fps).await;
-        return Err(err);
-    }
-
-    if let Err(err) = tokio::fs::rename(&tmp_60fps, &final_60fps).await {
-        let _ = tokio::fs::remove_file(&tmp_60fps).await;
-        return Err(err.into());
-    }
-
-    Ok(VIDEO_60FPS_FILENAME.to_string())
+    };
+    optimize_local_video_file_with_tools(src_path, route_dir, &spec, &tools, on_progress).await
 }
 
-pub async fn cache_and_optimize_route_video<F>(
+async fn cache_and_optimize_route_video_with_tools<F>(
     library: &RouteLibrary,
     route_id: &str,
+    overrides: ToolOverrides,
     mut on_progress: F,
 ) -> Result<RouteManifest>
 where
     F: FnMut(DownloadProgress),
 {
-    let mut manifest = library.load_manifest(route_id)?;
-
-    if manifest
-        .video_url
-        .as_deref()
-        .is_some_and(|u| u.trim().starts_with("youtube://"))
-    {
-        return Err(VelowayError::InvalidRoute(
-            "Les vidéos YouTube HD se lisent en streaming direct".to_string(),
-        ));
+    let result =
+        cache_and_optimize_route_video_inner(library, route_id, overrides, &mut on_progress).await;
+    if let Err(ref err) = result {
+        on_progress(DownloadProgress {
+            catalog_id: route_id.to_string(),
+            status: DownloadStatus::Error,
+            progress_pct: 0.0,
+            message: err.to_string(),
+        });
     }
+    result
+}
 
+async fn cache_and_optimize_route_video_inner<F>(
+    library: &RouteLibrary,
+    route_id: &str,
+    overrides: ToolOverrides,
+    on_progress: &mut F,
+) -> Result<RouteManifest>
+where
+    F: FnMut(DownloadProgress),
+{
+    let mut manifest = library.load_manifest(route_id)?;
     let route_dir = library.route_dir(&manifest.id);
     std::fs::create_dir_all(&route_dir)?;
 
-    let will_optimize = is_ffmpeg_available();
     let existing_local: Option<PathBuf> = manifest
         .video_file
         .as_deref()
         .map(|f| route_dir.join(f))
         .filter(|p| p.is_file());
 
-    if existing_local.is_some()
-        && (!will_optimize || manifest.video_file.as_deref() == Some(VIDEO_60FPS_FILENAME))
-    {
+    if existing_local.is_some() && manifest.video_file.as_deref() == Some(VIDEO_60FPS_FILENAME) {
+        on_progress(DownloadProgress {
+            catalog_id: manifest.id.clone(),
+            status: DownloadStatus::Ready,
+            progress_pct: 100.0,
+            message: "Vidéo locale prête".to_string(),
+        });
+        return Ok(manifest);
+    }
+
+    let tools_dir = tools_dir_for_routes(library.routes_dir());
+    let (ffmpeg_bin, ffprobe_bin) = if overrides.ffmpeg.is_some() || overrides.ffprobe.is_some() {
+        (
+            overrides
+                .ffmpeg
+                .or_else(|| resolve_ffmpeg_bin(Some(&tools_dir))),
+            overrides
+                .ffprobe
+                .or_else(|| resolve_ffprobe_bin(Some(&tools_dir))),
+        )
+    } else {
+        resolve_or_provision_ffmpeg(&tools_dir, &manifest.id, on_progress).await
+    };
+    let will_optimize = ffmpeg_bin.is_some();
+
+    if existing_local.is_some() && !will_optimize {
         on_progress(DownloadProgress {
             catalog_id: manifest.id.clone(),
             status: DownloadStatus::Ready,
@@ -323,7 +1421,7 @@ where
         existing
     } else {
         let max_dl_pct = if will_optimize { 55.0 } else { 98.0 };
-        let dl_result = if let Some(cfg) = load_zip_stream_config(&route_dir) {
+        let dl_result: Result<PathBuf> = if let Some(cfg) = load_zip_stream_config(&route_dir) {
             if cfg.length == 0 {
                 Err(VelowayError::InvalidRoute(
                     "Configuration de flux ZIP invalide".to_string(),
@@ -338,9 +1436,68 @@ where
                     &video_raw_tmp,
                     &manifest.id,
                     max_dl_pct,
-                    &mut on_progress,
+                    on_progress,
                 )
                 .await
+                .map(|()| video_raw_tmp.clone())
+            }
+        } else if let Some(yt_url) = manifest
+            .video_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| u.starts_with("youtube://"))
+        {
+            match parse_youtube_video_id(yt_url) {
+                Some(video_id) => {
+                    let is_override = overrides.ytdlp.is_some();
+                    let ytdlp_bin = match overrides.ytdlp {
+                        Some(bin) => bin,
+                        None => ensure_ytdlp_bin(&tools_dir, &manifest.id, on_progress).await?,
+                    };
+                    let first_attempt = download_youtube_to_file(
+                        &ytdlp_bin,
+                        ffmpeg_bin.as_deref(),
+                        &video_id,
+                        &video_raw_tmp,
+                        &manifest.id,
+                        max_dl_pct,
+                        on_progress,
+                    )
+                    .await;
+                    match first_attempt {
+                        Ok(path) => Ok(path),
+                        Err(first_err)
+                            if !is_override && is_managed_ytdlp_bin(&ytdlp_bin, &tools_dir) =>
+                        {
+                            tracing::warn!(
+                                route_id = %manifest.id,
+                                error = %first_err,
+                                "managed yt-dlp failed, forcing update and retrying once"
+                            );
+                            match force_redownload_ytdlp_bin(&tools_dir, &manifest.id, on_progress)
+                                .await
+                            {
+                                Ok(updated_bin) => {
+                                    download_youtube_to_file(
+                                        &updated_bin,
+                                        ffmpeg_bin.as_deref(),
+                                        &video_id,
+                                        &video_raw_tmp,
+                                        &manifest.id,
+                                        max_dl_pct,
+                                        on_progress,
+                                    )
+                                    .await
+                                }
+                                Err(_) => Err(first_err),
+                            }
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+                None => Err(VelowayError::InvalidRoute(
+                    "URL YouTube invalide".to_string(),
+                )),
             }
         } else if let Some(remote_url) = manifest
             .video_url
@@ -355,27 +1512,36 @@ where
                 &video_raw_tmp,
                 &manifest.id,
                 max_dl_pct,
-                &mut on_progress,
+                on_progress,
             )
             .await
+            .map(|()| video_raw_tmp.clone())
         } else {
             Err(VelowayError::InvalidRoute(
                 "Ce parcours ne possède pas de source vidéo téléchargeable".to_string(),
             ))
         };
 
-        if let Err(err) = dl_result {
-            let _ = tokio::fs::remove_file(&video_raw_tmp).await;
-            let _ = tokio::fs::remove_file(&video_raw).await;
-            return Err(err);
-        }
+        let produced_path = match dl_result {
+            Ok(path) => path,
+            Err(err) => {
+                cleanup_temp_variants(&video_raw_tmp).await;
+                let _ = tokio::fs::remove_file(&video_raw).await;
+                return Err(err);
+            }
+        };
 
-        tokio::fs::rename(&video_raw_tmp, &video_raw).await?;
+        #[cfg(windows)]
+        {
+            let _ = tokio::fs::remove_file(&video_raw).await;
+        }
+        tokio::fs::rename(&produced_path, &video_raw).await?;
+        cleanup_temp_variants(&video_raw_tmp).await;
         downloaded_temp = true;
         video_raw.clone()
     };
 
-    if will_optimize {
+    if let Some(ffmpeg_path) = ffmpeg_bin {
         let estimated_duration_sec = manifest
             .points
             .iter()
@@ -385,14 +1551,20 @@ where
             .unwrap_or(1800.0);
         let progress_start = if downloaded_temp { 55.0 } else { 5.0 };
 
-        let optimized_res = optimize_local_video_file(
+        let optimized_res = optimize_local_video_file_with_tools(
             &source_path,
             &route_dir,
-            estimated_duration_sec,
-            &manifest.id,
-            progress_start,
-            98.0,
-            &mut on_progress,
+            &OptimizeSpec {
+                route_id: &manifest.id,
+                estimated_duration_sec,
+                progress_start_pct: progress_start,
+                progress_end_pct: 98.0,
+            },
+            &VideoToolPaths {
+                ffmpeg: ffmpeg_path,
+                ffprobe: ffprobe_bin,
+            },
+            on_progress,
         )
         .await;
 
@@ -409,8 +1581,23 @@ where
         if downloaded_temp {
             let _ = tokio::fs::remove_file(&video_raw).await;
         }
-        manifest.video_file = Some(optimized_filename);
+        let previous_video_file = manifest.video_file.clone();
+        manifest.video_file = Some(optimized_filename.clone());
         library.save_manifest(&manifest)?;
+        if optimized_filename != VIDEO_LOCAL_FILENAME {
+            let leftover_local = route_dir.join(VIDEO_LOCAL_FILENAME);
+            if leftover_local.is_file() {
+                let _ = tokio::fs::remove_file(&leftover_local).await;
+            }
+        }
+        if let Some(prev) = previous_video_file {
+            if prev != optimized_filename && prev != VIDEO_LOCAL_FILENAME {
+                let prev_path = route_dir.join(&prev);
+                if prev_path.is_file() {
+                    let _ = tokio::fs::remove_file(&prev_path).await;
+                }
+            }
+        }
         on_progress(DownloadProgress {
             catalog_id: manifest.id.clone(),
             status: DownloadStatus::Ready,
@@ -422,6 +1609,10 @@ where
 
     if downloaded_temp {
         let final_local = route_dir.join(VIDEO_LOCAL_FILENAME);
+        #[cfg(windows)]
+        {
+            let _ = tokio::fs::remove_file(&final_local).await;
+        }
         tokio::fs::rename(&video_raw, &final_local).await?;
         manifest.video_file = Some(VIDEO_LOCAL_FILENAME.to_string());
         library.save_manifest(&manifest)?;
@@ -434,6 +1625,23 @@ where
         message: "Vidéo locale prête".to_string(),
     });
     Ok(manifest)
+}
+
+pub async fn cache_and_optimize_route_video<F>(
+    library: &RouteLibrary,
+    route_id: &str,
+    on_progress: F,
+) -> Result<RouteManifest>
+where
+    F: FnMut(DownloadProgress),
+{
+    cache_and_optimize_route_video_with_tools(
+        library,
+        route_id,
+        ToolOverrides::default(),
+        on_progress,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -488,17 +1696,480 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn cache_route_video_rejects_youtube_routes() {
+    #[cfg(unix)]
+    fn write_mock_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, body).expect("write mock script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod mock script");
+        path
+    }
+
+    #[test]
+    fn parse_youtube_video_id_validates_format() {
+        assert_eq!(
+            parse_youtube_video_id("youtube://X9pjATWhGas?start=24"),
+            Some("X9pjATWhGas".to_string())
+        );
+        assert_eq!(
+            parse_youtube_video_id("  youtube://-fCSeOHLhz4  "),
+            Some("-fCSeOHLhz4".to_string())
+        );
+        assert_eq!(
+            parse_youtube_video_id("youtube://abc_12"),
+            Some("abc_12".to_string())
+        );
+        assert_eq!(parse_youtube_video_id("youtube://short"), None);
+        assert_eq!(
+            parse_youtube_video_id("youtube://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            None
+        );
+        assert_eq!(parse_youtube_video_id("youtube://bad/path"), None);
+        assert_eq!(parse_youtube_video_id("youtube://bad;cmd"), None);
+        assert_eq!(
+            parse_youtube_video_id("https://www.youtube.com/watch?v=X9pjATWhGas"),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_ytdlp_progress_pct_parses_download_lines() {
+        assert_eq!(
+            parse_ytdlp_progress_pct("[download]  42.7% of 120.50MiB at 10.20MiB/s ETA 00:08"),
+            Some(42.7)
+        );
+        assert_eq!(
+            parse_ytdlp_progress_pct("[download] 100% of 120.50MiB in 00:12"),
+            Some(100.0)
+        );
+        assert_eq!(
+            parse_ytdlp_progress_pct("  [download]   0.0% of ~ 50.00MiB at Unknown speed"),
+            Some(0.0)
+        );
+        assert_eq!(
+            parse_ytdlp_progress_pct("[download] Destination: video_50%.mp4"),
+            None
+        );
+        assert_eq!(
+            parse_ytdlp_progress_pct("[Merger] Merging formats into \"video.mp4\""),
+            None
+        );
+        assert_eq!(parse_ytdlp_progress_pct("[download] 105.0% of 10MiB"), None);
+        assert_eq!(parse_ytdlp_progress_pct("[download] -1.0% of 10MiB"), None);
+    }
+
+    #[test]
+    fn parse_ffprobe_output_handles_fractions_and_fallbacks() {
+        let probe = parse_ffprobe_output(
+            "codec_name=h264\nheight=1080\nr_frame_rate=60/1\navg_frame_rate=60/1\n",
+        )
+        .expect("parse 60fps");
+        assert_eq!(probe.codec_name, "h264");
+        assert_eq!(probe.height, 1080);
+        assert!((probe.fps - 60.0).abs() < 1e-6);
+
+        let ntsc = parse_ffprobe_output(
+            "codec_name=H264\nheight=2160\nr_frame_rate=60000/1001\navg_frame_rate=0/0\n",
+        )
+        .expect("parse ntsc fallback");
+        assert_eq!(ntsc.codec_name, "h264");
+        assert_eq!(ntsc.height, 2160);
+        assert!((ntsc.fps - 59.94005994).abs() < 1e-4);
+
+        assert!(parse_ffprobe_output("codec_name=h264\nheight=0\nr_frame_rate=60/1\n").is_none());
+        assert!(parse_ffprobe_output("codec_name=h264\nheight=1080\nr_frame_rate=0/0\n").is_none());
+        assert!(parse_ffprobe_output("").is_none());
+    }
+
+    #[test]
+    fn needs_video_transcode_decides_fast_remux_vs_transcode() {
+        let h264_1080_60 = VideoStreamProbe {
+            codec_name: "h264".to_string(),
+            height: 1080,
+            fps: 60.0,
+        };
+        assert!(!needs_video_transcode(Some(&h264_1080_60)));
+
+        let h264_1080_50 = VideoStreamProbe {
+            codec_name: "h264".to_string(),
+            height: 1080,
+            fps: 50.0,
+        };
+        assert!(!needs_video_transcode(Some(&h264_1080_50)));
+
+        let h264_2160_5994 = VideoStreamProbe {
+            codec_name: "H264".to_string(),
+            height: 2160,
+            fps: 59.94,
+        };
+        assert!(!needs_video_transcode(Some(&h264_2160_5994)));
+
+        let h264_720_60 = VideoStreamProbe {
+            codec_name: "h264".to_string(),
+            height: 720,
+            fps: 60.0,
+        };
+        assert!(needs_video_transcode(Some(&h264_720_60)));
+
+        let h264_1080_30 = VideoStreamProbe {
+            codec_name: "h264".to_string(),
+            height: 1080,
+            fps: 30.0,
+        };
+        assert!(needs_video_transcode(Some(&h264_1080_30)));
+
+        let vp9_1080_60 = VideoStreamProbe {
+            codec_name: "vp9".to_string(),
+            height: 1080,
+            fps: 60.0,
+        };
+        assert!(needs_video_transcode(Some(&vp9_1080_60)));
+
+        assert!(needs_video_transcode(None));
+    }
+
+    #[test]
+    fn tools_dir_for_routes_uses_sibling_tools_or_fallback() {
         let dir = tempdir().expect("tempdir");
+        let routes = dir.path().join("routes");
+        assert_eq!(tools_dir_for_routes(&routes), dir.path().join("tools"));
+        assert_eq!(
+            tools_dir_for_routes(Path::new("routes")),
+            PathBuf::from("routes").join("_tools")
+        );
+    }
+
+    #[test]
+    fn resolve_tool_bin_prefers_env_then_tools_dir() {
+        let dir = tempdir().expect("tempdir");
+        let env_bin = dir.path().join("custom-ytdlp");
+        let tools_dir = dir.path().join("tools");
+        std::fs::create_dir_all(&tools_dir).expect("mkdir tools");
+        let tools_bin = tools_dir.join("yt-dlp");
+        std::fs::write(&env_bin, b"env").expect("write env bin");
+        std::fs::write(&tools_bin, b"tools").expect("write tools bin");
+
+        let env_str = env_bin.to_string_lossy().into_owned();
+        let resolved_env = resolve_tool_bin_with_env(
+            ENV_YTDLP_BIN,
+            &["yt-dlp.exe", "yt-dlp"],
+            Some(&tools_dir),
+            "nonexistent-veloway-tool-xyz",
+            "--version",
+            |k| (k == ENV_YTDLP_BIN).then(|| env_str.clone()),
+        );
+        assert_eq!(resolved_env, Some(env_bin));
+
+        let resolved_tools = resolve_tool_bin_with_env(
+            ENV_YTDLP_BIN,
+            &["yt-dlp.exe", "yt-dlp"],
+            Some(&tools_dir),
+            "nonexistent-veloway-tool-xyz",
+            "--version",
+            |_| None,
+        );
+        assert_eq!(resolved_tools, Some(tools_bin));
+    }
+
+    #[test]
+    fn extract_ffmpeg_executables_from_zip_extracts_only_ffmpeg_and_ffprobe() {
+        use std::io::Write;
+        let dir = tempdir().expect("tempdir");
+        let zip_path = dir.path().join("ffmpeg.zip");
+        let tools_dir = dir.path().join("tools");
+
+        {
+            let file = std::fs::File::create(&zip_path).expect("create zip");
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            writer
+                .start_file("ffmpeg-7.0-essentials_build/bin/FFMPEG.EXE", opts)
+                .expect("start ffmpeg");
+            writer.write_all(b"fake-ffmpeg-binary").expect("write");
+            writer
+                .start_file("ffmpeg-7.0-essentials_build/bin/ffprobe.exe", opts)
+                .expect("start ffprobe");
+            writer.write_all(b"fake-ffprobe-binary").expect("write");
+            writer
+                .start_file("ffmpeg-7.0-essentials_build/bin/ffplay.exe", opts)
+                .expect("start ffplay");
+            writer.write_all(b"ignored-ffplay").expect("write");
+            writer
+                .start_file("ffmpeg-7.0-essentials_build/README.txt", opts)
+                .expect("start readme");
+            writer.write_all(b"ignored-readme").expect("write");
+            writer.finish().expect("finish zip");
+        }
+
+        let (ffmpeg_path, ffprobe_path) =
+            extract_ffmpeg_executables_from_zip(&zip_path, &tools_dir).expect("extract zip");
+
+        assert_eq!(ffmpeg_path, tools_dir.join("ffmpeg.exe"));
+        assert_eq!(ffprobe_path, Some(tools_dir.join("ffprobe.exe")));
+        assert_eq!(
+            std::fs::read(&ffmpeg_path).expect("read ffmpeg"),
+            b"fake-ffmpeg-binary"
+        );
+        assert_eq!(
+            std::fs::read(tools_dir.join("ffprobe.exe")).expect("read ffprobe"),
+            b"fake-ffprobe-binary"
+        );
+        assert!(!tools_dir.join("ffplay.exe").exists());
+        assert!(!tools_dir.join("README.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cache_route_video_downloads_youtube_and_fast_remuxes_1080p60() {
+        let dir = tempdir().expect("tempdir");
+        let mock_bin_dir = dir.path().join("mock-bin");
+        std::fs::create_dir_all(&mock_bin_dir).expect("mkdir mock bin");
+
+        let ytdlp_args_log = dir.path().join("ytdlp_args.log");
+        let ffmpeg_args_log = dir.path().join("ffmpeg_args.log");
+
+        let mock_ytdlp = write_mock_script(
+            &mock_bin_dir,
+            "yt-dlp",
+            &format!(
+                "#!/bin/sh\nset -e\nprintf '%s\\n' \"$@\" > \"{}\"\nout=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then\n    out=\"$2\"\n    shift 2\n    continue\n  fi\n  shift\ndone\necho \"[download]  25.0% of 100.00MiB at 10.00MiB/s ETA 00:08\"\necho \"[download] 100.0% of 100.00MiB in 00:10\"\nprintf 'mock-youtube-1080p60-mp4' > \"${{out}}.mp4\"\n",
+                ytdlp_args_log.display()
+            ),
+        );
+
+        let mock_ffprobe = write_mock_script(
+            &mock_bin_dir,
+            "ffprobe",
+            "#!/bin/sh\necho \"codec_name=h264\"\necho \"height=1080\"\necho \"r_frame_rate=60/1\"\necho \"avg_frame_rate=60/1\"\n",
+        );
+
+        let mock_ffmpeg = write_mock_script(
+            &mock_bin_dir,
+            "ffmpeg",
+            &format!(
+                "#!/bin/sh\nset -e\nif [ \"$1\" = \"-version\" ]; then\n  echo \"ffmpeg version mock\"\n  exit 0\nfi\nprintf '%s\\n' \"$@\" > \"{}\"\nsrc=\"\"\nout=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"-i\" ]; then\n    src=\"$2\"\n    shift 2\n    continue\n  fi\n  out=\"$1\"\n  shift\ndone\ncp \"$src\" \"$out\"\n",
+                ffmpeg_args_log.display()
+            ),
+        );
+
         let library = RouteLibrary::new(dir.path().join("routes"));
-        let manifest = sample_manifest("yt-route", "youtube://X9pjATWhGas?start=10".to_string());
+        let manifest = sample_manifest("yt-route", "youtube://X9pjATWhGas?start=24".to_string());
         library.save_manifest(&manifest).expect("save manifest");
 
-        let err = cache_and_optimize_route_video(&library, "yt-route", |_| {})
-            .await
-            .expect_err("youtube must be rejected");
-        assert!(err.to_string().contains("YouTube HD"));
+        let mut progress_events = Vec::new();
+        let updated = cache_and_optimize_route_video_with_tools(
+            &library,
+            "yt-route",
+            ToolOverrides {
+                ytdlp: Some(mock_ytdlp),
+                ffmpeg: Some(mock_ffmpeg),
+                ffprobe: Some(mock_ffprobe),
+            },
+            |p| progress_events.push(p),
+        )
+        .await
+        .expect("cache youtube route");
+
+        let route_dir = library.route_dir("yt-route");
+        let output_path = route_dir.join(VIDEO_60FPS_FILENAME);
+        assert_eq!(updated.video_file.as_deref(), Some(VIDEO_60FPS_FILENAME));
+        assert!(output_path.is_file());
+        assert_eq!(
+            std::fs::read(&output_path).expect("read cached mp4"),
+            b"mock-youtube-1080p60-mp4"
+        );
+        assert!(!route_dir.join(VIDEO_RAW_FILENAME).exists());
+        assert!(!route_dir.join(VIDEO_RAW_TMP_FILENAME).exists());
+        assert!(!route_dir.join(VIDEO_60FPS_TMP_FILENAME).exists());
+
+        let ytdlp_args = std::fs::read_to_string(&ytdlp_args_log).expect("read ytdlp args");
+        assert!(ytdlp_args.contains("--no-playlist"));
+        assert!(ytdlp_args.contains("--newline"));
+        assert!(ytdlp_args.contains("--progress"));
+        assert!(ytdlp_args.contains("--no-part"));
+        assert!(ytdlp_args.contains("--encoding\nutf-8"));
+        assert!(ytdlp_args.contains("--merge-output-format"));
+        assert!(ytdlp_args.contains("--ffmpeg-location"));
+        assert!(ytdlp_args.contains("https://www.youtube.com/watch?v=X9pjATWhGas"));
+
+        let ffmpeg_args = std::fs::read_to_string(&ffmpeg_args_log).expect("read ffmpeg args");
+        assert!(ffmpeg_args.contains("-c:v\ncopy"));
+        assert!(ffmpeg_args.contains("-movflags\n+faststart"));
+        assert!(ffmpeg_args.contains("-an"));
+        assert!(!ffmpeg_args.contains("libx264"));
+
+        assert!(progress_events
+            .iter()
+            .any(|p| p.status == DownloadStatus::Downloading && p.progress_pct > 0.0));
+        assert!(progress_events
+            .iter()
+            .any(|p| p.status == DownloadStatus::Extracting && p.message == VIDEO_FAST_REMUX_MSG));
+        assert_eq!(
+            progress_events.last().map(|p| p.status),
+            Some(DownloadStatus::Ready)
+        );
+
+        let favs = HashSet::new();
+        let detail = library.build_detail(&updated, &favs, &[], Some("/media"));
+        assert_eq!(
+            detail.video_url.as_deref(),
+            Some("/media/yt-route/video_60fps.mp4")
+        );
+        assert!(detail.summary.video_cached_local);
+        assert!(detail.summary.video_optimized_60fps);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cache_route_video_transcodes_youtube_when_not_h264_1080p60() {
+        let dir = tempdir().expect("tempdir");
+        let mock_bin_dir = dir.path().join("mock-bin");
+        std::fs::create_dir_all(&mock_bin_dir).expect("mkdir mock bin");
+
+        let ffmpeg_args_log = dir.path().join("ffmpeg_transcode_args.log");
+
+        let mock_ytdlp = write_mock_script(
+            &mock_bin_dir,
+            "yt-dlp",
+            "#!/bin/sh\nset -e\nout=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then\n    out=\"$2\"\n    shift 2\n    continue\n  fi\n  shift\ndone\nprintf 'mock-vp9-video' > \"$out\"\n",
+        );
+
+        let mock_ffprobe = write_mock_script(
+            &mock_bin_dir,
+            "ffprobe",
+            "#!/bin/sh\necho \"codec_name=vp9\"\necho \"height=1080\"\necho \"r_frame_rate=60/1\"\necho \"avg_frame_rate=60/1\"\n",
+        );
+
+        let mock_ffmpeg = write_mock_script(
+            &mock_bin_dir,
+            "ffmpeg",
+            &format!(
+                "#!/bin/sh\nset -e\nprintf '%s\\n' \"$@\" > \"{}\"\nsrc=\"\"\nout=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"-i\" ]; then\n    src=\"$2\"\n    shift 2\n    continue\n  fi\n  out=\"$1\"\n  shift\ndone\necho \"out_time_us=1000000\"\ncp \"$src\" \"$out\"\n",
+                ffmpeg_args_log.display()
+            ),
+        );
+
+        let library = RouteLibrary::new(dir.path().join("routes"));
+        let manifest = sample_manifest("yt-vp9", "youtube://-fCSeOHLhz4".to_string());
+        library.save_manifest(&manifest).expect("save manifest");
+
+        let mut progress_events = Vec::new();
+        let updated = cache_and_optimize_route_video_with_tools(
+            &library,
+            "yt-vp9",
+            ToolOverrides {
+                ytdlp: Some(mock_ytdlp),
+                ffmpeg: Some(mock_ffmpeg),
+                ffprobe: Some(mock_ffprobe),
+            },
+            |p| progress_events.push(p),
+        )
+        .await
+        .expect("transcode youtube vp9");
+
+        assert_eq!(updated.video_file.as_deref(), Some(VIDEO_60FPS_FILENAME));
+        let ffmpeg_args = std::fs::read_to_string(&ffmpeg_args_log).expect("read ffmpeg args");
+        assert!(ffmpeg_args.contains("libx264"));
+        assert!(ffmpeg_args.contains("-crf\n20"));
+        assert!(progress_events
+            .iter()
+            .any(|p| p.status == DownloadStatus::Extracting && p.message == VIDEO_OPTIMIZE_MSG));
+    }
+
+    #[tokio::test]
+    async fn cache_route_video_rejects_invalid_youtube_url() {
+        let dir = tempdir().expect("tempdir");
+        let library = RouteLibrary::new(dir.path().join("routes"));
+        let manifest = sample_manifest("yt-bad", "youtube://bad;id".to_string());
+        library.save_manifest(&manifest).expect("save manifest");
+
+        let mut progress_events = Vec::new();
+        let err = cache_and_optimize_route_video(&library, "yt-bad", |p| {
+            progress_events.push(p);
+        })
+        .await
+        .expect_err("invalid youtube id must fail");
+        assert!(err.to_string().contains("URL YouTube invalide"));
+        let last = progress_events.last().expect("error progress event");
+        assert_eq!(last.catalog_id, "yt-bad");
+        assert_eq!(last.status, DownloadStatus::Error);
+        assert!(last.message.contains("URL YouTube invalide"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cache_route_video_handles_non_utf8_ytdlp_stdout_and_deletes_legacy_video_mp4() {
+        let dir = tempdir().expect("tempdir");
+        let mock_bin_dir = dir.path().join("mock-bin");
+        std::fs::create_dir_all(&mock_bin_dir).expect("mkdir mock bin");
+
+        let mock_ytdlp = write_mock_script(
+            &mock_bin_dir,
+            "yt-dlp",
+            "#!/bin/sh\nset -e\nout=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then\n    out=\"$2\"\n    shift 2\n    continue\n  fi\n  shift\ndone\nprintf '[download] Destination: C:\\\\Users\\\\\\311ric\\\\video.mp4\\n'\nprintf '[download]  50.0%% of 10.00MiB at 5.00MiB/s\\n'\nprintf '[download] 100.0%% of 10.00MiB in 00:02\\n'\nprintf 'mock-utf8-tolerant-video' > \"$out\"\n",
+        );
+
+        let mock_ffprobe = write_mock_script(
+            &mock_bin_dir,
+            "ffprobe",
+            "#!/bin/sh\necho \"codec_name=h264\"\necho \"height=1080\"\necho \"r_frame_rate=60/1\"\necho \"avg_frame_rate=60/1\"\n",
+        );
+
+        let mock_ffmpeg = write_mock_script(
+            &mock_bin_dir,
+            "ffmpeg",
+            "#!/bin/sh\nset -e\nsrc=\"\"\nout=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"-i\" ]; then\n    src=\"$2\"\n    shift 2\n    continue\n  fi\n  out=\"$1\"\n  shift\ndone\ncp \"$src\" \"$out\"\n",
+        );
+
+        let library = RouteLibrary::new(dir.path().join("routes"));
+        let manifest = sample_manifest("yt-non-utf8", "youtube://X9pjATWhGas".to_string());
+        library.save_manifest(&manifest).expect("save manifest");
+
+        let mut progress_events = Vec::new();
+        let updated = cache_and_optimize_route_video_with_tools(
+            &library,
+            "yt-non-utf8",
+            ToolOverrides {
+                ytdlp: Some(mock_ytdlp),
+                ffmpeg: Some(mock_ffmpeg.clone()),
+                ffprobe: Some(mock_ffprobe.clone()),
+            },
+            |p| progress_events.push(p),
+        )
+        .await
+        .expect("non-utf8 stdout must not fail");
+        assert_eq!(updated.video_file.as_deref(), Some(VIDEO_60FPS_FILENAME));
+        assert!(progress_events
+            .iter()
+            .any(|p| p.status == DownloadStatus::Downloading && p.progress_pct > 20.0));
+
+        let mut legacy_manifest =
+            sample_manifest("legacy-cleanup", "https://example.com/ride.mp4".to_string());
+        let legacy_dir = library.route_dir("legacy-cleanup");
+        std::fs::create_dir_all(&legacy_dir).expect("mkdir legacy");
+        std::fs::write(legacy_dir.join(VIDEO_LOCAL_FILENAME), b"old-video-mp4")
+            .expect("write legacy video.mp4");
+        legacy_manifest.video_file = Some(VIDEO_LOCAL_FILENAME.to_string());
+        library
+            .save_manifest(&legacy_manifest)
+            .expect("save legacy manifest");
+
+        let upgraded = cache_and_optimize_route_video_with_tools(
+            &library,
+            "legacy-cleanup",
+            ToolOverrides {
+                ytdlp: None,
+                ffmpeg: Some(mock_ffmpeg),
+                ffprobe: Some(mock_ffprobe),
+            },
+            |_| {},
+        )
+        .await
+        .expect("upgrade legacy video.mp4");
+        assert_eq!(upgraded.video_file.as_deref(), Some(VIDEO_60FPS_FILENAME));
+        assert!(legacy_dir.join(VIDEO_60FPS_FILENAME).is_file());
+        assert!(!legacy_dir.join(VIDEO_LOCAL_FILENAME).exists());
     }
 
     #[tokio::test]
@@ -658,5 +2329,82 @@ mod tests {
         assert!(res.is_err());
         assert!(!dir.path().join(VIDEO_60FPS_TMP_FILENAME).exists());
         assert!(!dir.path().join(VIDEO_60FPS_FILENAME).exists());
+    }
+
+    #[tokio::test]
+    async fn download_stream_to_file_rejects_200_ok_when_range_requested() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let body = b"PK\x03\x04full-zip-archive-body";
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+            }
+        });
+
+        let dir = tempdir().expect("tempdir");
+        let dest = dir.path().join("video_raw.mp4.tmp");
+        let url = format!("http://{addr}/archive.zip");
+        let mut progress = |_p: DownloadProgress| {};
+        let res = download_stream_to_file(
+            &url,
+            Some((10, 20)),
+            Some(11),
+            &dest,
+            "zip-range-test",
+            55.0,
+            &mut progress,
+        )
+        .await;
+        server_task.abort();
+
+        assert!(matches!(res, Err(VelowayError::InvalidRoute(_))));
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn cleanup_stale_temp_files_removes_only_temp_artifacts() {
+        let dir = tempdir().expect("tempdir");
+        let routes_dir = dir.path().join("routes");
+        let route_dir = routes_dir.join("sample-route");
+        let tools_dir = tools_dir_for_routes(&routes_dir);
+        std::fs::create_dir_all(&route_dir).expect("mkdir route");
+        std::fs::create_dir_all(&tools_dir).expect("mkdir tools");
+
+        let stale_files = [
+            route_dir.join("video_raw.mp4.tmp"),
+            route_dir.join("video_raw.mp4.tmp.part"),
+            route_dir.join("video_60fps.tmp.mp4"),
+            route_dir.join("archive.zip.tmp"),
+            tools_dir.join("yt-dlp.tmp"),
+            tools_dir.join("ffmpeg.zip.tmp"),
+        ];
+        for path in &stale_files {
+            std::fs::write(path, b"stale").expect("write stale");
+        }
+        let keep_files = [
+            route_dir.join("route.json"),
+            route_dir.join("video_60fps.mp4"),
+            tools_dir.join("yt-dlp"),
+        ];
+        for path in &keep_files {
+            std::fs::write(path, b"keep").expect("write keep");
+        }
+
+        cleanup_stale_temp_files(&routes_dir);
+
+        for path in &stale_files {
+            assert!(!path.exists());
+        }
+        for path in &keep_files {
+            assert!(path.exists());
+        }
     }
 }

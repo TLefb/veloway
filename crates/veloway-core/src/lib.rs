@@ -84,7 +84,10 @@ pub use types::{
     VisualMode, WorkoutBlock, WorkoutPreset,
 };
 pub use video_cache::{
-    cache_and_optimize_route_video, is_ffmpeg_available, optimize_local_video_file,
+    cache_and_optimize_route_video, cleanup_stale_temp_files, is_ffmpeg_available,
+    is_ffmpeg_available_in, needs_video_transcode, optimize_local_video_file, parse_ffprobe_output,
+    parse_youtube_video_id, probe_video_duration_secs, resolve_ffprobe_bin_for_routes,
+    terminate_active_video_processes, tools_dir_for_routes, VideoStreamProbe,
 };
 pub use workout::{
     all_workouts, builtin_workouts, find_workout, find_workout_with_storage, parse_zwo_workout,
