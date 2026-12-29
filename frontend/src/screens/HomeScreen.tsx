@@ -226,8 +226,8 @@ export function HomeScreen({
 
   const preloadSummary = useMemo(() => {
     const videoRoutes = routes.filter((r) => r.visualMode === "video");
-    const readyVideoCount = videoRoutes.filter(
-      (r) => r.videoOptimized60fps || r.videoCachedLocal
+    const readyVideoCount = videoRoutes.filter((r) =>
+      Boolean(r.videoOptimized60fps)
     ).length;
     const activeDownload =
       Object.values(downloads).find(
@@ -562,10 +562,8 @@ export function HomeScreen({
           </section>
         )}
 
-        {preloadSummary.activeDownload &&
-          preloadSummary.videoRoutes.length > 0 &&
-          preloadSummary.readyVideoCount <
-            preloadSummary.videoRoutes.length && (
+        {preloadSummary.activeDownload !== null &&
+          preloadSummary.videoRoutes.length > 0 && (
             <section
               className="preload-banner"
               aria-label="Préparation locale des parcours vidéo"

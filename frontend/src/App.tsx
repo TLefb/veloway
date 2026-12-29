@@ -394,6 +394,32 @@ export function App() {
       () => {
         void velowayApi.getSensorState().then(setSensors).catch(() => undefined);
         void velowayApi.getTelemetry().then(setTelemetry).catch(() => undefined);
+        void velowayApi
+          .listRoutes()
+          .then((nextRoutes) => {
+            setRoutes(nextRoutes);
+            setSelectedRoute((prev) =>
+              prev
+                ? (nextRoutes.find((r) => r.id === prev.id) ?? prev)
+                : null
+            );
+          })
+          .catch(() => undefined);
+        const activeRouteId = activeStartAttemptRef.current?.routeId ?? null;
+        setDownloads((prev) => {
+          const keys = Object.keys(prev);
+          if (keys.length === 0) {
+            return prev;
+          }
+          const activeEntry = activeRouteId ? prev[activeRouteId] : undefined;
+          if (activeRouteId && activeEntry) {
+            if (keys.length === 1) {
+              return prev;
+            }
+            return { [activeRouteId]: activeEntry };
+          }
+          return {};
+        });
       }
     );
 
