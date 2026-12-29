@@ -80,6 +80,7 @@ async fn http_api_end_to_end_profile_routes_and_ride_lifecycle() {
         simulator: true,
         static_dir: None,
         offline_seed: true,
+        preload_videos: false,
     };
     let server = TestServer::start(config).await;
     let client = reqwest::Client::new();
@@ -401,6 +402,7 @@ async fn media_range_206_streaming_and_path_traversal_protection() {
         simulator: true,
         static_dir: None,
         offline_seed: true,
+        preload_videos: false,
     };
     let server = TestServer::start(config).await;
     let client = reqwest::Client::new();
@@ -529,6 +531,7 @@ async fn websocket_streams_sensors_telemetry_and_routes_changed() {
         simulator: true,
         static_dir: None,
         offline_seed: true,
+        preload_videos: false,
     };
     let server = TestServer::start(config).await;
     let client = reqwest::Client::new();
@@ -684,6 +687,7 @@ async fn static_dir_spa_fallback_and_cli_commands_work() {
         simulator: true,
         static_dir: Some(static_dir),
         offline_seed: true,
+        preload_videos: false,
     };
     let server = TestServer::start(config).await;
     let client = reqwest::Client::new();
@@ -777,6 +781,7 @@ async fn remote_video_and_thumbnail_urls_are_preserved_in_api_responses() {
         simulator: true,
         static_dir: None,
         offline_seed: true,
+        preload_videos: false,
     };
     let server = TestServer::start(config).await;
     let client = reqwest::Client::new();
@@ -882,6 +887,7 @@ async fn streaming_proxy_endpoints_return_404_and_cancel_endpoint_returns_204() 
         simulator: true,
         static_dir: None,
         offline_seed: true,
+        preload_videos: false,
     };
     let server = TestServer::start(config).await;
     let client = reqwest::Client::new();
@@ -943,6 +949,7 @@ async fn workouts_start_distance_checkpoints_and_gpx_tcx_export_api() {
         simulator: true,
         static_dir: None,
         offline_seed: true,
+        preload_videos: false,
     };
     let server = TestServer::start(config).await;
     let client = reqwest::Client::new();
@@ -1083,6 +1090,7 @@ async fn import_zwo_workout_persists_lists_and_runs_in_erg_mode() {
         simulator: true,
         static_dir: None,
         offline_seed: true,
+        preload_videos: false,
     };
     let server = TestServer::start(config).await;
     let client = reqwest::Client::new();
@@ -1180,6 +1188,7 @@ async fn resistance_test_weekly_goal_clamping_and_history_deletion_api() {
         simulator: true,
         static_dir: None,
         offline_seed: true,
+        preload_videos: false,
     };
     let server = TestServer::start(config).await;
     let client = reqwest::Client::new();
@@ -1430,6 +1439,7 @@ async fn system_capabilities_remote_stream_and_cache_video_api_work() {
         simulator: true,
         static_dir: None,
         offline_seed: true,
+        preload_videos: false,
     };
     let server = TestServer::start(config).await;
     let client = reqwest::Client::new();
@@ -1576,6 +1586,7 @@ async fn system_debug_log_endpoint_returns_log_and_file_path() {
         simulator: true,
         static_dir: None,
         offline_seed: true,
+        preload_videos: false,
     };
     let server = TestServer::start(config).await;
     let client = reqwest::Client::new();
@@ -1620,5 +1631,203 @@ async fn system_debug_log_endpoint_returns_log_and_file_path() {
         .expect("debug log after ride json");
     assert!(after.log.contains("RIDE state=Running"));
 
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn startup_preloader_prepares_all_present_videos_and_emits_ws_events() {
+    use std::process::Command as StdCommand;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempdir().expect("tempdir");
+    let has_ffmpeg = veloway_core::is_ffmpeg_available();
+    let mp4_body: Vec<u8> = if has_ffmpeg {
+        let sample_mp4 = dir.path().join("preload_sample.mp4");
+        let status = StdCommand::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1:size=320x180:rate=25",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&sample_mp4)
+            .status()
+            .expect("generate sample mp4");
+        assert!(status.success());
+        fs::read(&sample_mp4).expect("read generated mp4")
+    } else {
+        (0..12_288usize).map(|i| ((i * 29) % 251) as u8).collect()
+    };
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let upstream_addr = upstream_listener.local_addr().expect("addr");
+    let upstream_bytes = mp4_body.clone();
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = upstream_listener.accept().await else {
+                break;
+            };
+            let bytes = upstream_bytes.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&bytes).await;
+            });
+        }
+    });
+
+    let storage = Storage::new(dir.path().to_path_buf());
+    let library = RouteLibrary::new(storage.routes_dir());
+    for (route_id, name, distance_m) in [
+        ("preload-route-alpha", "Preload Alpha", 800.0),
+        ("preload-route-beta", "Preload Beta", 1500.0),
+    ] {
+        let manifest = RouteManifest {
+            id: route_id.to_string(),
+            name: name.to_string(),
+            region: "Alpes".to_string(),
+            country: "France".to_string(),
+            visual_mode: VisualMode::Video,
+            distance_m,
+            elevation_gain_m: 40.0,
+            max_grade_pct: 5.0,
+            avg_grade_pct: 3.0,
+            difficulty: Difficulty::Plat,
+            video_file: None,
+            video_url: Some(format!("http://{upstream_addr}/{route_id}.mp4")),
+            thumbnail_file: None,
+            thumbnail_url: None,
+            points: vec![
+                RoutePoint {
+                    dist_m: 0.0,
+                    lat: 45.0,
+                    lon: 6.0,
+                    alt_m: 500.0,
+                    grade_pct: 3.0,
+                    bearing_deg: 0.0,
+                    video_sec: Some(0.0),
+                    pano_url: None,
+                },
+                RoutePoint {
+                    dist_m: distance_m,
+                    lat: 45.008,
+                    lon: 6.0,
+                    alt_m: 540.0,
+                    grade_pct: 3.0,
+                    bearing_deg: 0.0,
+                    video_sec: Some(60.0),
+                    pano_url: None,
+                },
+            ],
+        };
+        library.save_manifest(&manifest).expect("save manifest");
+    }
+
+    let config = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        data_dir: dir.path().to_path_buf(),
+        simulator: true,
+        static_dir: None,
+        offline_seed: true,
+        preload_videos: true,
+    };
+    let server = TestServer::start(config).await;
+    let client = reqwest::Client::new();
+    let base = server.base_url();
+
+    let (mut ws_stream, _) = connect_async(server.ws_url()).await.expect("ws connect");
+    let ws_task = tokio::spawn(async move {
+        let mut saw_progress = false;
+        let mut saw_routes_changed = false;
+        for _ in 0..80 {
+            if saw_progress && saw_routes_changed {
+                break;
+            }
+            let Ok(Some(Ok(msg))) = timeout(Duration::from_secs(5), ws_stream.next()).await else {
+                break;
+            };
+            if let WsMessage::Text(text) = msg {
+                if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                    match val.get("type").and_then(|v| v.as_str()) {
+                        Some("downloadProgress") => saw_progress = true,
+                        Some("routesChanged") => saw_routes_changed = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        (saw_progress, saw_routes_changed)
+    });
+
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let routes: Vec<RouteSummary> = client
+                .get(format!("{base}/api/routes"))
+                .send()
+                .await
+                .expect("list routes")
+                .error_for_status()
+                .expect("routes ok")
+                .json()
+                .await
+                .expect("routes json");
+            let alpha = routes.iter().find(|r| r.id == "preload-route-alpha");
+            let beta = routes.iter().find(|r| r.id == "preload-route-beta");
+            if let (Some(a), Some(b)) = (alpha, beta) {
+                if a.video_cached_local
+                    && b.video_cached_local
+                    && a.video_optimized_60fps == has_ffmpeg
+                    && b.video_optimized_60fps == has_ffmpeg
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    })
+    .await
+    .expect("both video routes must be prepared automatically at startup");
+
+    let (saw_progress, saw_routes_changed) = timeout(Duration::from_secs(3), ws_task)
+        .await
+        .expect("ws task finish")
+        .expect("join ws task");
+    assert!(saw_progress);
+    assert!(saw_routes_changed);
+
+    for route_id in ["preload-route-alpha", "preload-route-beta"] {
+        let start_resp = client
+            .post(format!("{base}/api/ride/start"))
+            .json(&json!({
+                "routeId": route_id,
+                "ghost": { "mode": "none" }
+            }))
+            .send()
+            .await
+            .expect("start preloaded route");
+        assert_eq!(start_resp.status(), StatusCode::OK);
+        let finish_resp = client
+            .post(format!("{base}/api/ride/finish"))
+            .send()
+            .await
+            .expect("finish preloaded route");
+        assert_eq!(finish_resp.status(), StatusCode::OK);
+    }
+
+    upstream_task.abort();
     server.shutdown();
 }

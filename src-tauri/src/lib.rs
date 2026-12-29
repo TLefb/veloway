@@ -15,15 +15,15 @@ use tokio::sync::Notify;
 use tokio::time::MissedTickBehavior;
 use veloway_core::{
     all_workouts, begin_route_operation, cache_and_optimize_route_video_with_cancel,
-    cancel_route_video_download, cleanup_stale_temp_files, curated_catalog_entries,
-    ensure_demo_routes, ensure_starter_routes, export_ride_gpx, export_ride_tcx,
-    fetch_catalog as fetch_remote_catalog, format_ride_debug_line, french_youtube_catalog_entries,
-    install_catalog_entry_with_cancel, is_ffmpeg_available_in, route_cancel_error,
-    terminate_active_video_processes, tools_dir_for_routes, CatalogEntry, DebugLogSnapshot,
-    DownloadProgress, DownloadStatus, ExportedRideFile, GhostConfig, PanoramaxClient, RideEngine,
-    RideRecord, RideState, RideTelemetry, RouteDetail, RouteLibrary, RoutePoint, RouteSummary,
-    SensorHub, SensorState, SimulatorInput, Storage, SystemCapabilities, TrainerCommand,
-    UpdateCheckResult, UpdateProgress, UserProfile, VelowayError, VisualMode, WorkoutPreset,
+    cleanup_stale_temp_files, curated_catalog_entries, ensure_demo_routes, ensure_starter_routes,
+    export_ride_gpx, export_ride_tcx, fetch_catalog as fetch_remote_catalog,
+    format_ride_debug_line, french_youtube_catalog_entries, install_catalog_entry_with_cancel,
+    is_ffmpeg_available_in, route_cancel_error, terminate_active_video_processes,
+    tools_dir_for_routes, CatalogEntry, DebugLogSnapshot, DownloadProgress, DownloadStatus,
+    ExportedRideFile, GhostConfig, PanoramaxClient, RideEngine, RideRecord, RideState,
+    RideTelemetry, RouteDetail, RouteLibrary, RoutePoint, RouteSummary, SensorHub, SensorState,
+    SimulatorInput, Storage, SystemCapabilities, TrainerCommand, UpdateCheckResult, UpdateProgress,
+    UserProfile, VelowayError, VideoPreloader, VisualMode, WorkoutPreset,
 };
 
 const EVENT_TELEMETRY: &str = "veloway:telemetry";
@@ -37,6 +37,7 @@ struct AppState {
     routes_dir: Arc<RwLock<PathBuf>>,
     engine: Arc<Mutex<RideEngine>>,
     sensors: SensorHub,
+    preloader: VideoPreloader,
     media_base_url: String,
     catalog_cache: RwLock<Vec<CatalogEntry>>,
     watcher: Mutex<Option<RecommendedWatcher>>,
@@ -187,6 +188,7 @@ async fn cache_route_video(
     state: State<'_, AppState>,
     route_id: String,
 ) -> Result<RouteSummary, String> {
+    let _preload_guard = state.preloader.begin_foreground(&route_id).await;
     let cancel_guard = begin_route_operation(&route_id);
     let cancel_token = cancel_guard.token();
     let library = state.current_library();
@@ -236,8 +238,8 @@ async fn cache_route_video(
 }
 
 #[tauri::command]
-async fn cancel_route_video(route_id: String) {
-    let _ = tokio::task::spawn_blocking(move || cancel_route_video_download(&route_id)).await;
+async fn cancel_route_video(state: State<'_, AppState>, route_id: String) {
+    state.preloader.cancel_route(&route_id).await;
 }
 
 #[tauri::command]
@@ -303,6 +305,7 @@ fn save_profile(
     }
 
     if dir_changed {
+        state.preloader.trigger_scan();
         let _ = app.emit(EVENT_ROUTES_CHANGED, ());
     }
 
@@ -429,7 +432,12 @@ fn import_zwo_workout(
 }
 
 #[tauri::command]
-fn delete_route(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
+async fn delete_route(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
+    state.preloader.notify_route_deleted(&id).await;
     let library = state.current_library();
     library.delete_route(&id).map_err(|e| e.to_string())?;
     let _ = app.emit(EVENT_ROUTES_CHANGED, ());
@@ -555,6 +563,7 @@ async fn start_ride(
     state
         .sensors
         .set_ride_active(telemetry.state == RideState::Running && !telemetry.auto_paused);
+    state.preloader.set_ride_active(true).await;
     let _ = app.emit(EVENT_TELEMETRY, telemetry.clone());
     Ok(telemetry)
 }
@@ -624,7 +633,7 @@ fn set_slope_intensity(state: State<'_, AppState>, pct: f64) {
 }
 
 #[tauri::command]
-fn finish_ride(app: AppHandle, state: State<'_, AppState>) -> Result<RideRecord, String> {
+async fn finish_ride(app: AppHandle, state: State<'_, AppState>) -> Result<RideRecord, String> {
     let (record, telemetry) = {
         let mut engine = state.engine.lock().unwrap_or_else(|e| e.into_inner());
         let record = engine.finish_ride().map_err(|e| e.to_string())?;
@@ -633,6 +642,7 @@ fn finish_ride(app: AppHandle, state: State<'_, AppState>) -> Result<RideRecord,
     };
     state.sensors.set_ride_active(false);
     state.sensors.send_simulation_grade(0.0);
+    state.preloader.set_ride_active(false).await;
     let _ = app.emit(EVENT_TELEMETRY, telemetry);
     let _ = app.emit(EVENT_ROUTES_CHANGED, ());
     Ok(record)
@@ -700,6 +710,7 @@ async fn install_catalog_route(
     state: State<'_, AppState>,
     catalog_id: String,
 ) -> Result<RouteSummary, String> {
+    let _preload_guard = state.preloader.begin_foreground(&catalog_id).await;
     let cancel_guard = begin_route_operation(&catalog_id);
     let cancel_token = cancel_guard.token();
     let library = state.current_library();
@@ -904,6 +915,7 @@ pub fn run() {
 
             let engine = Arc::new(Mutex::new(RideEngine::new(storage.clone(), library)?));
             let sensors = SensorHub::new(profile.use_simulator);
+            let preloader = VideoPreloader::new();
             sensors.set_debug_log_file(debug_log_path);
             sensors.configure_remote_debug(
                 profile.remote_debug_enabled,
@@ -986,6 +998,7 @@ pub fn run() {
 
             let engine_for_tick = engine.clone();
             let sensors_for_tick = sensors.clone();
+            let preloader_for_tick = preloader.clone();
             let app_for_tick = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_millis(100));
@@ -1026,6 +1039,9 @@ pub fn run() {
                             sensors_for_tick.set_ride_active(
                                 telemetry.state == RideState::Running && !telemetry.auto_paused,
                             );
+                            if !matches!(telemetry.state, RideState::Running | RideState::Paused) {
+                                preloader_for_tick.set_ride_inactive();
+                            }
                             if let Some(cmd) = trainer_cmd {
                                 match cmd {
                                     TrainerCommand::SimGrade(grade_pct) => {
@@ -1049,6 +1065,7 @@ pub fn run() {
                         }
                         RideState::Idle | RideState::Finished => {
                             sensors_for_tick.set_ride_active(false);
+                            preloader_for_tick.set_ride_inactive();
                             last_debug_log_at = None;
                         }
                     }
@@ -1056,6 +1073,7 @@ pub fn run() {
             });
 
             let app_for_watcher = app.handle().clone();
+            let preloader_for_watcher = preloader.clone();
             tauri::async_runtime::spawn(async move {
                 loop {
                     routes_notify.notified().await;
@@ -1067,12 +1085,38 @@ pub fn run() {
                             }
                         }
                     }
+                    preloader_for_watcher.trigger_scan();
                     let _ = app_for_watcher.emit(EVENT_ROUTES_CHANGED, ());
                 }
             });
 
+            let preloader_for_loop = preloader.clone();
+            let routes_dir_for_preload = shared_routes_dir.clone();
+            let storage_for_preload = storage.clone();
+            let app_for_preload_progress = app.handle().clone();
+            let app_for_preload_ready = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = preloader_for_loop.spawn_loop(
+                    move || {
+                        let dir = routes_dir_for_preload
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        RouteLibrary::new(dir)
+                    },
+                    move || storage_for_preload.load_favorites().unwrap_or_default(),
+                    move |progress| {
+                        let _ = app_for_preload_progress.emit(EVENT_DOWNLOAD_PROGRESS, progress);
+                    },
+                    move |_route_id| {
+                        let _ = app_for_preload_ready.emit(EVENT_ROUTES_CHANGED, ());
+                    },
+                );
+            });
+
             let routes_dir_for_seed = shared_routes_dir.clone();
             let app_for_seed = app.handle().clone();
+            let preloader_for_seed = preloader.clone();
             tauri::async_runtime::spawn(async move {
                 let dir = routes_dir_for_seed
                     .read()
@@ -1099,6 +1143,7 @@ pub fn run() {
                         let _ = app_for_seed.emit(EVENT_ROUTES_CHANGED, ());
                     }
                 }
+                preloader_for_seed.trigger_scan();
             });
 
             let engine_for_pano = engine.clone();
@@ -1170,6 +1215,7 @@ pub fn run() {
                 routes_dir: shared_routes_dir,
                 engine,
                 sensors,
+                preloader,
                 media_base_url,
                 catalog_cache: RwLock::new(Vec::new()),
                 watcher: Mutex::new(watcher),
@@ -1261,6 +1307,7 @@ fn perform_exit_cleanup(app_handle: &AppHandle) {
             }
         }
     }
+    state.preloader.shutdown();
     terminate_active_video_processes();
     state.sensors.set_ride_active(false);
     state.sensors.send_simulation_grade(0.0);

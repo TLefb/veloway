@@ -411,6 +411,7 @@ pub enum DownloadStatus {
     Extracting,
     Ready,
     Error,
+    Cancelled,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -462,6 +463,10 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&Difficulty::Vallonne).expect("vallonne"),
             r#""vallonne""#
+        );
+        assert_eq!(
+            serde_json::to_string(&DownloadStatus::Cancelled).expect("cancelled"),
+            r#""cancelled""#
         );
     }
 
