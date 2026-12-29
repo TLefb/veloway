@@ -47,8 +47,9 @@ pub type Result<T> = std::result::Result<T, VelowayError>;
 
 pub use ble::{format_ride_debug_line, SensorHub, SensorReading, TrainerCommand};
 pub use catalog::{
-    curated_catalog_entries, fetch_catalog, install_catalog_entry, install_incyclist_api_route,
-    INCYCLIST_PUBLIC_API, MEISTERLAMPE_API, VANGESTEL_CATALOG_URL,
+    curated_catalog_entries, fetch_catalog, install_catalog_entry,
+    install_catalog_entry_with_cancel, install_incyclist_api_route, INCYCLIST_PUBLIC_API,
+    MEISTERLAMPE_API, VANGESTEL_CATALOG_URL,
 };
 pub use demo::{ensure_demo_routes, ensure_starter_routes, generate_route_thumbnail_svg};
 pub use elevation::{
@@ -84,10 +85,12 @@ pub use types::{
     VisualMode, WorkoutBlock, WorkoutPreset,
 };
 pub use video_cache::{
-    cache_and_optimize_route_video, cancel_route_video_download, cleanup_stale_temp_files,
-    is_ffmpeg_available, is_ffmpeg_available_in, needs_video_transcode, optimize_local_video_file,
-    parse_ffprobe_output, parse_youtube_video_id, probe_video_duration_secs,
-    resolve_ffprobe_bin_for_routes, terminate_active_video_processes, tools_dir_for_routes,
+    begin_route_operation, cache_and_optimize_route_video,
+    cache_and_optimize_route_video_with_cancel, cancel_route_video_download,
+    cleanup_stale_temp_files, is_ffmpeg_available, is_ffmpeg_available_in, needs_video_transcode,
+    optimize_local_video_file, parse_ffprobe_output, parse_youtube_video_id,
+    probe_video_duration_secs, resolve_ffprobe_bin_for_routes, route_cancel_error,
+    terminate_active_video_processes, tools_dir_for_routes, RouteCancelGuard, RouteCancelToken,
     VideoStreamProbe,
 };
 pub use workout::{

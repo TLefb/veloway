@@ -20,16 +20,19 @@ use tokio::task::JoinHandle;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tracing::{info, warn};
-use veloway_core::catalog::{curated_catalog_entries, fetch_catalog, install_catalog_entry};
+use veloway_core::catalog::{
+    curated_catalog_entries, fetch_catalog, install_catalog_entry_with_cancel,
+};
 use veloway_core::{
-    all_workouts, cache_and_optimize_route_video, cancel_route_video_download, ensure_demo_routes,
+    all_workouts, begin_route_operation, cache_and_optimize_route_video_with_cancel,
+    cancel_route_video_download, cleanup_stale_temp_files, ensure_demo_routes,
     ensure_starter_routes, export_ride_gpx, export_ride_tcx, format_ride_debug_line,
-    french_youtube_catalog_entries, is_ffmpeg_available_in, tools_dir_for_routes, CatalogEntry,
-    DebugLogSnapshot, DownloadProgress, DownloadStatus, ExportedRideFile, GhostConfig,
-    PanoramaxClient, RideEngine, RideRecord, RideState, RideTelemetry, RouteDetail, RouteLibrary,
-    RouteManifest, RoutePoint, RouteSummary, SensorHub, SensorState, SimulatorInput, Storage,
-    SystemCapabilities, TrainerCommand, UpdateCheckResult, UserProfile, VelowayError, VisualMode,
-    WorkoutPreset,
+    french_youtube_catalog_entries, is_ffmpeg_available_in, route_cancel_error,
+    tools_dir_for_routes, CatalogEntry, DebugLogSnapshot, DownloadProgress, DownloadStatus,
+    ExportedRideFile, GhostConfig, PanoramaxClient, RideEngine, RideRecord, RideState,
+    RideTelemetry, RouteDetail, RouteLibrary, RouteManifest, RoutePoint, RouteSummary, SensorHub,
+    SensorState, SimulatorInput, Storage, SystemCapabilities, TrainerCommand, UpdateCheckResult,
+    UserProfile, VelowayError, VisualMode, WorkoutPreset,
 };
 
 use crate::media::serve_media;
@@ -254,6 +257,7 @@ pub async fn build_server(config: &ServerConfig) -> Result<ServerRuntime> {
     let storage = Storage::new(config.data_dir.clone());
     let library = RouteLibrary::new(storage.routes_dir());
     std::fs::create_dir_all(library.routes_dir())?;
+    cleanup_stale_temp_files(library.routes_dir());
 
     if config.offline_seed {
         let _ = ensure_demo_routes(&library)?;
@@ -634,15 +638,22 @@ async fn cache_route_video(
     State(state): State<SharedState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<RouteSummary>, ApiError> {
+    let cancel_guard = begin_route_operation(&id);
+    let cancel_token = cancel_guard.token();
     let event_tx = state.event_tx.clone();
     let error_emitted = Arc::new(AtomicBool::new(false));
     let error_emitted_cb = Arc::clone(&error_emitted);
-    let manifest = cache_and_optimize_route_video(&state.library, &id, move |progress| {
-        if progress.status == DownloadStatus::Error {
-            error_emitted_cb.store(true, Ordering::Release);
-        }
-        let _ = event_tx.send(ServerEvent::DownloadProgress { data: progress });
-    })
+    let manifest = cache_and_optimize_route_video_with_cancel(
+        &state.library,
+        &id,
+        &cancel_token,
+        move |progress| {
+            if progress.status == DownloadStatus::Error {
+                error_emitted_cb.store(true, Ordering::Release);
+            }
+            let _ = event_tx.send(ServerEvent::DownloadProgress { data: progress });
+        },
+    )
     .await
     .map_err(|err| {
         if !error_emitted.swap(true, Ordering::AcqRel) {
@@ -674,7 +685,7 @@ async fn cache_route_video(
 }
 
 async fn cancel_route_video(AxumPath(id): AxumPath<String>) -> StatusCode {
-    cancel_route_video_download(&id);
+    let _ = tokio::task::spawn_blocking(move || cancel_route_video_download(&id)).await;
     StatusCode::NO_CONTENT
 }
 
@@ -1008,6 +1019,8 @@ async fn install_catalog(
     State(state): State<SharedState>,
     Json(req): Json<InstallCatalogRequest>,
 ) -> Result<Json<RouteSummary>, ApiError> {
+    let cancel_guard = begin_route_operation(&req.catalog_id);
+    let cancel_token = cancel_guard.token();
     let entry = if let Some(preset) = curated_catalog_entries()
         .into_iter()
         .chain(french_youtube_catalog_entries())
@@ -1015,7 +1028,34 @@ async fn install_catalog(
     {
         preset
     } else {
-        let catalog = fetch_catalog(&state.library, None).await;
+        let catalog = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                let err = route_cancel_error();
+                let _ = state.event_tx.send(ServerEvent::DownloadProgress {
+                    data: DownloadProgress {
+                        catalog_id: req.catalog_id.clone(),
+                        status: DownloadStatus::Error,
+                        progress_pct: 0.0,
+                        message: err.to_string(),
+                    },
+                });
+                return Err(ApiError(err));
+            }
+            catalog = fetch_catalog(&state.library, None) => catalog,
+        };
+        if cancel_guard.is_cancelled() {
+            let err = route_cancel_error();
+            let _ = state.event_tx.send(ServerEvent::DownloadProgress {
+                data: DownloadProgress {
+                    catalog_id: req.catalog_id.clone(),
+                    status: DownloadStatus::Error,
+                    progress_pct: 0.0,
+                    message: err.to_string(),
+                },
+            });
+            return Err(ApiError(err));
+        }
         catalog
             .into_iter()
             .find(|e| e.id == req.catalog_id)
@@ -1033,29 +1073,43 @@ async fn install_catalog(
             })?
     };
 
+    if cancel_guard.is_cancelled() {
+        let err = route_cancel_error();
+        let _ = state.event_tx.send(ServerEvent::DownloadProgress {
+            data: DownloadProgress {
+                catalog_id: req.catalog_id.clone(),
+                status: DownloadStatus::Error,
+                progress_pct: 0.0,
+                message: err.to_string(),
+            },
+        });
+        return Err(ApiError(err));
+    }
+
     let event_tx = state.event_tx.clone();
     let error_emitted = Arc::new(AtomicBool::new(false));
     let error_emitted_cb = Arc::clone(&error_emitted);
-    let manifest = install_catalog_entry(&entry, &state.library, move |progress| {
-        if progress.status == DownloadStatus::Error {
-            error_emitted_cb.store(true, Ordering::Release);
-        }
-        let _ = event_tx.send(ServerEvent::DownloadProgress { data: progress });
-    })
-    .await
-    .map_err(|err| {
-        if !error_emitted.swap(true, Ordering::AcqRel) {
-            let _ = state.event_tx.send(ServerEvent::DownloadProgress {
-                data: DownloadProgress {
-                    catalog_id: req.catalog_id.clone(),
-                    status: DownloadStatus::Error,
-                    progress_pct: 0.0,
-                    message: err.to_string(),
-                },
-            });
-        }
-        ApiError(err)
-    })?;
+    let manifest =
+        install_catalog_entry_with_cancel(&entry, &state.library, &cancel_token, move |progress| {
+            if progress.status == DownloadStatus::Error {
+                error_emitted_cb.store(true, Ordering::Release);
+            }
+            let _ = event_tx.send(ServerEvent::DownloadProgress { data: progress });
+        })
+        .await
+        .map_err(|err| {
+            if !error_emitted.swap(true, Ordering::AcqRel) {
+                let _ = state.event_tx.send(ServerEvent::DownloadProgress {
+                    data: DownloadProgress {
+                        catalog_id: req.catalog_id.clone(),
+                        status: DownloadStatus::Error,
+                        progress_pct: 0.0,
+                        message: err.to_string(),
+                    },
+                });
+            }
+            ApiError(err)
+        })?;
 
     let _ = state.event_tx.send(ServerEvent::RoutesChanged);
 
