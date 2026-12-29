@@ -11,7 +11,8 @@ use crate::catalog::{
     normalize_incyclist_title, StreamingRouteTarget,
 };
 use crate::elevation::{
-    compute_grades_and_gain, resample_track, smooth_elevation_savgol, RawTrackPoint,
+    bearing_deg, compute_grades_and_gain, resample_track, smooth_elevation_savgol,
+    smooth_elevation_savgol_with_distances, RawTrackPoint,
 };
 use crate::french_catalog::{
     french_youtube_starter_specs, install_youtube_hd_route_with_client, FrenchYouTubeSpec,
@@ -285,7 +286,8 @@ pub fn generate_route_thumbnail_svg(manifest: &RouteManifest) -> String {
 pub fn ensure_demo_routes(library: &RouteLibrary) -> Result<Vec<RouteManifest>> {
     let existing = library.list_manifests()?;
     if !existing.is_empty() {
-        return Ok(existing);
+        let _ = sanitize_installed_routes(library);
+        return library.list_manifests();
     }
 
     let demos = vec![
@@ -437,11 +439,155 @@ enum StarterJob {
     YouTube(&'static FrenchYouTubeSpec),
 }
 
+fn resample_manifest_points_preserving_media(
+    points: &[RoutePoint],
+    step_m: f64,
+) -> Vec<RoutePoint> {
+    if points.len() < 2 {
+        return points.to_vec();
+    }
+    let total_dist = points.last().map(|p| p.dist_m).unwrap_or(0.0);
+    if total_dist < 1.0 {
+        return points.to_vec();
+    }
+
+    let step = step_m.max(1.0);
+    let mut targets = Vec::new();
+    let mut d = 0.0;
+    while d < total_dist {
+        targets.push(d);
+        d += step;
+    }
+    if targets.last().is_none_or(|last| (total_dist - *last) > 0.5) {
+        targets.push(total_dist);
+    }
+
+    let mut out = Vec::with_capacity(targets.len());
+    let mut seg_idx = 0usize;
+    for target_d in targets {
+        while seg_idx + 1 < points.len() - 1 && points[seg_idx + 1].dist_m < target_d {
+            seg_idx += 1;
+        }
+        let p0 = &points[seg_idx];
+        let p1 = &points[seg_idx + 1];
+        let span = p1.dist_m - p0.dist_m;
+        let t = if span > 1e-6 {
+            ((target_d - p0.dist_m) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let video_sec = match (p0.video_sec, p1.video_sec) {
+            (Some(v0), Some(v1)) => Some(v0 + (v1 - v0) * t),
+            (Some(v0), None) => Some(v0),
+            (None, Some(v1)) => Some(v1),
+            (None, None) => None,
+        };
+        let pano_url = if t < 0.5 {
+            p0.pano_url.clone().or_else(|| p1.pano_url.clone())
+        } else {
+            p1.pano_url.clone().or_else(|| p0.pano_url.clone())
+        };
+        out.push(RoutePoint {
+            dist_m: target_d,
+            lat: p0.lat + (p1.lat - p0.lat) * t,
+            lon: p0.lon + (p1.lon - p0.lon) * t,
+            alt_m: p0.alt_m + (p1.alt_m - p0.alt_m) * t,
+            grade_pct: 0.0,
+            bearing_deg: p0.bearing_deg,
+            video_sec,
+            pano_url,
+        });
+    }
+
+    for i in 0..out.len() {
+        if i + 1 < out.len() {
+            if (out[i + 1].lat - out[i].lat).abs() > 1e-9
+                || (out[i + 1].lon - out[i].lon).abs() > 1e-9
+            {
+                out[i].bearing_deg =
+                    bearing_deg(out[i].lat, out[i].lon, out[i + 1].lat, out[i + 1].lon);
+            }
+        } else if i > 0 {
+            out[i].bearing_deg = out[i - 1].bearing_deg;
+        }
+    }
+
+    out
+}
+
+pub fn sanitize_installed_routes(library: &RouteLibrary) -> Result<usize> {
+    let manifests = library.list_manifests()?;
+    let mut sanitized_count = 0usize;
+
+    for mut manifest in manifests {
+        if manifest.points.len() < 2 {
+            continue;
+        }
+        let is_streaming_api =
+            manifest.id.starts_with("meisterlampe-") || manifest.id.starts_with("incyclist-");
+        if !is_streaming_api {
+            continue;
+        }
+        let start_spike = manifest
+            .points
+            .first()
+            .is_some_and(|p| p.grade_pct.abs() >= 20.0);
+        let end_spike = manifest
+            .points
+            .last()
+            .is_some_and(|p| p.grade_pct.abs() >= 20.0);
+        let max_spike = manifest.max_grade_pct.abs() >= 24.5
+            || manifest.points.iter().any(|p| p.grade_pct.abs() >= 24.5);
+
+        if !start_spike && !end_spike && !max_spike {
+            continue;
+        }
+
+        let old_max = manifest.max_grade_pct;
+        let old_first = manifest.points.first().map(|p| p.grade_pct).unwrap_or(0.0);
+        let old_last = manifest.points.last().map(|p| p.grade_pct).unwrap_or(0.0);
+
+        let mut points = resample_manifest_points_preserving_media(&manifest.points, 20.0);
+
+        let dists: Vec<f64> = points.iter().map(|p| p.dist_m).collect();
+        let alts: Vec<f64> = points.iter().map(|p| p.alt_m).collect();
+        let smoothed = smooth_elevation_savgol_with_distances(&dists, &alts);
+        for (pt, alt) in points.iter_mut().zip(smoothed) {
+            pt.alt_m = alt;
+        }
+        let stats = compute_grades_and_gain(&mut points);
+        let new_first = points.first().map(|p| p.grade_pct).unwrap_or(0.0);
+        let new_last = points.last().map(|p| p.grade_pct).unwrap_or(0.0);
+
+        let grade_decreased = (max_spike && (old_max - stats.max_grade_pct) >= 0.5)
+            || (start_spike && (old_first.abs() - new_first.abs()) >= 0.5)
+            || (end_spike && (old_last.abs() - new_last.abs()) >= 0.5);
+        if !grade_decreased {
+            continue;
+        }
+
+        manifest.distance_m = points
+            .last()
+            .map(|p| p.dist_m)
+            .unwrap_or(manifest.distance_m);
+        manifest.elevation_gain_m = stats.total_gain_m;
+        manifest.max_grade_pct = stats.max_grade_pct;
+        manifest.avg_grade_pct = stats.avg_grade_pct;
+        manifest.difficulty = stats.difficulty;
+        manifest.points = points;
+        library.save_manifest(&manifest)?;
+        sanitized_count += 1;
+    }
+
+    Ok(sanitized_count)
+}
+
 pub async fn ensure_starter_routes(library: &RouteLibrary) -> Result<Vec<RouteManifest>> {
     migrate_synthetic_alpe_video(library)?;
     cleanup_legacy_photo_starter_routes(library)?;
     cleanup_broken_legacy_vg_routes(library)?;
     refresh_starter_manifest_titles(library)?;
+    sanitize_installed_routes(library)?;
 
     let existing_video_ids: HashSet<String> = library
         .list_manifests()?
@@ -712,5 +858,175 @@ mod tests {
             .expect("reload menglonnais");
         assert_eq!(updated_meng.name, "Le Petit Menglonnais — Vercors");
         assert_eq!(updated_meng.region, "Drôme · Vercors");
+    }
+
+    #[test]
+    fn sanitize_installed_routes_fixes_spiked_manifest_and_preserves_media() {
+        let dir = tempdir().expect("tempdir");
+        let library = RouteLibrary::new(dir.path().join("routes"));
+
+        let mut points = Vec::new();
+        for i in 0..20 {
+            let dist_m = (i as f64) * 20.0;
+            let alt_m = if i == 0 {
+                120.0
+            } else {
+                100.0 + (i as f64) * 0.4
+            };
+            points.push(RoutePoint {
+                dist_m,
+                lat: 52.3 + (i as f64) * 0.00018,
+                lon: 9.7,
+                alt_m,
+                grade_pct: if i == 0 { -25.0 } else { 2.0 },
+                bearing_deg: 0.0,
+                video_sec: Some(dist_m / 8.0),
+                pano_url: None,
+            });
+        }
+
+        let spiked = RouteManifest {
+            id: "meisterlampe-spiked-test".to_string(),
+            name: "Spiked Test".to_string(),
+            region: "Deister".to_string(),
+            country: "Allemagne".to_string(),
+            visual_mode: VisualMode::Video,
+            distance_m: 380.0,
+            elevation_gain_m: 7.6,
+            max_grade_pct: 25.0,
+            avg_grade_pct: 2.0,
+            difficulty: Difficulty::Montagne,
+            video_file: Some("video_60fps.mp4".to_string()),
+            video_url: Some("https://example.com/spiked.mp4".to_string()),
+            thumbnail_file: Some("thumb.jpg".to_string()),
+            thumbnail_url: Some("https://example.com/thumb.jpg".to_string()),
+            points,
+        };
+        library.save_manifest(&spiked).expect("save spiked");
+
+        let count = sanitize_installed_routes(&library).expect("sanitize");
+        assert_eq!(count, 1);
+
+        let cleaned = library
+            .load_manifest("meisterlampe-spiked-test")
+            .expect("reload cleaned");
+        assert!(cleaned.points[0].grade_pct.abs() < 5.0);
+        assert!(cleaned.max_grade_pct < 5.0);
+        assert_eq!(cleaned.difficulty, Difficulty::Vallonne);
+        assert_eq!(cleaned.video_file.as_deref(), Some("video_60fps.mp4"));
+        assert_eq!(
+            cleaned.video_url.as_deref(),
+            Some("https://example.com/spiked.mp4")
+        );
+        assert_eq!(cleaned.thumbnail_file.as_deref(), Some("thumb.jpg"));
+        assert_eq!(
+            cleaned.thumbnail_url.as_deref(),
+            Some("https://example.com/thumb.jpg")
+        );
+        assert!(cleaned.points[5].video_sec.is_some());
+
+        let second_pass = sanitize_installed_routes(&library).expect("idempotent sanitize");
+        assert_eq!(second_pass, 0);
+    }
+
+    #[test]
+    fn sanitize_installed_routes_skips_user_gpx_and_does_not_drift_on_steady_steep_grade() {
+        let dir = tempdir().expect("tempdir");
+        let library = RouteLibrary::new(dir.path().join("routes"));
+
+        let mut user_points = Vec::new();
+        for i in 0..20 {
+            let dist_m = (i as f64) * 20.0;
+            let alt_m = if i == 0 {
+                120.0
+            } else {
+                100.0 + (i as f64) * 0.4
+            };
+            user_points.push(RoutePoint {
+                dist_m,
+                lat: 45.0 + (i as f64) * 0.00018,
+                lon: 6.0,
+                alt_m,
+                grade_pct: if i == 0 { -25.0 } else { 2.0 },
+                bearing_deg: 0.0,
+                video_sec: None,
+                pano_url: None,
+            });
+        }
+        let user_route = RouteManifest {
+            id: "custom-user-gpx".to_string(),
+            name: "User Steep GPX".to_string(),
+            region: "Alpes".to_string(),
+            country: "France".to_string(),
+            visual_mode: VisualMode::StreetView,
+            distance_m: 380.0,
+            elevation_gain_m: 7.6,
+            max_grade_pct: 25.0,
+            avg_grade_pct: 2.0,
+            difficulty: Difficulty::Montagne,
+            video_file: None,
+            video_url: None,
+            thumbnail_file: None,
+            thumbnail_url: None,
+            points: user_points,
+        };
+        library.save_manifest(&user_route).expect("save user route");
+
+        let mut steep_points = Vec::new();
+        for i in 0..20 {
+            let dist_m = (i as f64) * 20.0;
+            steep_points.push(RoutePoint {
+                dist_m,
+                lat: 45.0 + (i as f64) * 0.00018,
+                lon: 6.1,
+                alt_m: 500.0 + dist_m * 0.25,
+                grade_pct: 25.0,
+                bearing_deg: 0.0,
+                video_sec: Some(dist_m / 4.0),
+                pano_url: None,
+            });
+        }
+        let steady_steep = RouteManifest {
+            id: "incyclist-steady-wall".to_string(),
+            name: "Steady Wall".to_string(),
+            region: "Alpes".to_string(),
+            country: "France".to_string(),
+            visual_mode: VisualMode::Video,
+            distance_m: 380.0,
+            elevation_gain_m: 95.0,
+            max_grade_pct: 25.0,
+            avg_grade_pct: 25.0,
+            difficulty: Difficulty::Montagne,
+            video_file: None,
+            video_url: Some("https://example.com/wall.mp4".to_string()),
+            thumbnail_file: None,
+            thumbnail_url: None,
+            points: steep_points,
+        };
+        library
+            .save_manifest(&steady_steep)
+            .expect("save steady steep");
+
+        let first_pass = sanitize_installed_routes(&library).expect("first sanitize");
+        assert_eq!(first_pass, 1);
+
+        let reloaded_user = library
+            .load_manifest("custom-user-gpx")
+            .expect("reload user");
+        assert_eq!(reloaded_user.points[0].grade_pct, -25.0);
+        assert_eq!(reloaded_user.max_grade_pct, 25.0);
+
+        let wall_after_first = library
+            .load_manifest("incyclist-steady-wall")
+            .expect("reload wall after first");
+        assert!(wall_after_first.max_grade_pct >= 24.5);
+
+        let second_pass = sanitize_installed_routes(&library).expect("second sanitize");
+        assert_eq!(second_pass, 0);
+
+        let wall_after_second = library
+            .load_manifest("incyclist-steady-wall")
+            .expect("reload wall after second");
+        assert_eq!(wall_after_second.points, wall_after_first.points);
     }
 }

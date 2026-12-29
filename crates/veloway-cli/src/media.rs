@@ -20,6 +20,7 @@ fn is_safe_segment(segment: &str) -> bool {
         && !segment.starts_with('.')
         && !segment.contains('/')
         && !segment.contains('\\')
+        && !segment.contains(':')
         && !segment.contains("..")
         && !segment.contains('\0')
 }

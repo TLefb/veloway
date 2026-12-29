@@ -68,7 +68,7 @@ fn gpx_import_google_street_view_and_engine_flow() {
     assert!(tel.distance_m > 20.0);
 
     let record = engine.finish_ride().expect("finish");
-    assert!(record.is_personal_best);
+    assert!(!record.is_personal_best);
     assert_eq!(record.route_id, manifest.id);
 }
 

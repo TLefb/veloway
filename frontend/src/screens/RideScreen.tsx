@@ -1,4 +1,6 @@
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { isTauriRuntime } from "../api/client";
 import { ElevationProfile } from "../components/ElevationProfile";
 import {
   CloseIcon,
@@ -62,13 +64,18 @@ export function RideScreen({
   onSimulatorInput,
 }: RideScreenProps) {
   const [controlsVisible, setControlsVisible] = useState(true);
+  const [pointerIdle, setPointerIdle] = useState(false);
   const [confirmFinishOpen, setConfirmFinishOpen] = useState(false);
   const hideTimerRef = useRef<number | null>(null);
+  const cursorTimerRef = useRef<number | null>(null);
+  const resumeBtnRef = useRef<HTMLButtonElement | null>(null);
   const prevWorkoutBlockRef = useRef<number | null>(null);
   const confirmTitleId = useId();
 
   const isPaused = telemetry.state === "paused";
   const stagePaused = isPaused || telemetry.autoPaused;
+  const trainerDisconnected =
+    !sensors.trainerConnected && !sensors.simulatorActive;
   const currentPauseSec = telemetry.currentPauseSec ?? 0;
 
   useEffect(() => {
@@ -91,12 +98,19 @@ export function RideScreen({
 
   const revealControls = useCallback(() => {
     setControlsVisible(true);
+    setPointerIdle(false);
     if (hideTimerRef.current !== null) {
       window.clearTimeout(hideTimerRef.current);
+    }
+    if (cursorTimerRef.current !== null) {
+      window.clearTimeout(cursorTimerRef.current);
     }
     hideTimerRef.current = window.setTimeout(() => {
       setControlsVisible(false);
     }, 2400);
+    cursorTimerRef.current = window.setTimeout(() => {
+      setPointerIdle(true);
+    }, 3000);
   }, []);
 
   useEffect(() => {
@@ -105,8 +119,19 @@ export function RideScreen({
       if (hideTimerRef.current !== null) {
         window.clearTimeout(hideTimerRef.current);
       }
+      if (cursorTimerRef.current !== null) {
+        window.clearTimeout(cursorTimerRef.current);
+      }
     };
   }, [revealControls]);
+
+  useEffect(() => {
+    if (isPaused && !confirmFinishOpen) {
+      resumeBtnRef.current?.focus({ preventScroll: true });
+    } else if (!isPaused && !confirmFinishOpen) {
+      revealControls();
+    }
+  }, [isPaused, confirmFinishOpen, revealControls]);
 
   const activeWorkout = telemetry.workout;
 
@@ -130,6 +155,15 @@ export function RideScreen({
       }
 
       if (event.code === "Space") {
+        if (event.repeat) {
+          return;
+        }
+        if (
+          (isPaused || confirmFinishOpen) &&
+          target?.closest("button, a, [role='button']")
+        ) {
+          return;
+        }
         event.preventDefault();
         revealControls();
         if (isPaused) {
@@ -138,6 +172,9 @@ export function RideScreen({
           onPause();
         }
       } else if (event.key === "Escape") {
+        if (event.repeat) {
+          return;
+        }
         event.preventDefault();
         revealControls();
         if (!isPaused) {
@@ -166,8 +203,17 @@ export function RideScreen({
           onChangeSlopeIntensity(Math.max(25, slopeIntensityPct - 5));
         }
       } else if (event.key === "f" || event.key === "F") {
+        if (event.repeat) {
+          return;
+        }
         event.preventDefault();
-        if (document.fullscreenElement) {
+        if (isTauriRuntime()) {
+          const currentWindow = getCurrentWindow();
+          void currentWindow
+            .isFullscreen()
+            .then((isFs) => currentWindow.setFullscreen(!isFs))
+            .catch(() => undefined);
+        } else if (document.fullscreenElement) {
           void document.exitFullscreen().catch(() => undefined);
         } else if (
           typeof document.documentElement.requestFullscreen === "function"
@@ -194,7 +240,11 @@ export function RideScreen({
   const slopeColor = getSlopeColor(telemetry.gradePct);
   const hrZoneColor = getHrZoneColor(telemetry.hrZone);
   const clampedSlopeAngle = Math.max(-20, Math.min(20, telemetry.gradePct * 1.4));
-  const displayedPowerW = Math.round(telemetry.power3sW || telemetry.powerW);
+  const displayedPowerW = isPaused
+    ? 0
+    : stagePaused
+      ? Math.round(telemetry.powerW)
+      : Math.round(telemetry.power3sW || telemetry.powerW);
   const workoutTargetW = activeWorkout
     ? Math.round(activeWorkout.targetWatts)
     : 0;
@@ -226,9 +276,11 @@ export function RideScreen({
         }))
       : route.profilePreview;
 
+  const hideCursor = pointerIdle && !isPaused && !confirmFinishOpen;
+
   return (
     <main
-      className="ride-screen"
+      className={`ride-screen ${hideCursor ? "ride-screen--cursor-hidden" : ""}`}
       onPointerMove={revealControls}
       onPointerDown={revealControls}
     >
@@ -318,9 +370,10 @@ export function RideScreen({
                     type="button"
                     className="workout-ctrl-btn tabular"
                     disabled={activeWorkout.biasPct <= 80}
-                    onClick={() =>
-                      onSetWorkoutBias(Math.max(80, activeWorkout.biasPct - 5))
-                    }
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      onSetWorkoutBias(Math.max(80, activeWorkout.biasPct - 5));
+                    }}
                     aria-label="Réduire la cible ERG de 5 pour cent"
                   >
                     -5%
@@ -332,9 +385,10 @@ export function RideScreen({
                     type="button"
                     className="workout-ctrl-btn tabular"
                     disabled={activeWorkout.biasPct >= 120}
-                    onClick={() =>
-                      onSetWorkoutBias(Math.min(120, activeWorkout.biasPct + 5))
-                    }
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      onSetWorkoutBias(Math.min(120, activeWorkout.biasPct + 5));
+                    }}
                     aria-label="Augmenter la cible ERG de 5 pour cent"
                   >
                     +5%
@@ -343,7 +397,10 @@ export function RideScreen({
                     type="button"
                     className="workout-ctrl-btn workout-ctrl-btn--skip"
                     disabled={activeWorkout.completed}
-                    onClick={onSkipWorkoutBlock}
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      onSkipWorkoutBlock();
+                    }}
                     aria-label="Bloc suivant"
                     title="Bloc suivant"
                   >
@@ -392,21 +449,31 @@ export function RideScreen({
             </section>
           )}
 
-          {telemetry.autoPaused && !isPaused && (
-            <div role="status" className="autopause-banner">
-              <span className="autopause-dot" aria-hidden="true" />
-              <span className="tabular">
-                {currentPauseSec >= 1
-                  ? `Pause automatique (${formatClock(currentPauseSec)}) — reprenez le pédalage pour continuer`
-                  : "Pause automatique — reprenez le pédalage pour continuer"}
-              </span>
+          {trainerDisconnected && !isPaused ? (
+            <div role="alert" className="trainer-disconnected-banner">
+              <span className="trainer-disconnected-dot" aria-hidden="true" />
+              <span>Home-trainer déconnecté — reconnexion en cours…</span>
             </div>
+          ) : (
+            telemetry.autoPaused &&
+            !isPaused && (
+              <div role="status" className="autopause-banner">
+                <span className="autopause-dot" aria-hidden="true" />
+                <span className="tabular">
+                  {currentPauseSec >= 1
+                    ? `Pause automatique (${formatClock(currentPauseSec)}) — reprenez le pédalage pour continuer`
+                    : "Pause automatique — reprenez le pédalage pour continuer"}
+                </span>
+              </div>
+            )
           )}
 
           {!isPaused && (
             <div
               className={`cockpit-controls ${
-                controlsVisible ? "cockpit-controls--visible" : ""
+                controlsVisible && !pointerIdle
+                  ? "cockpit-controls--visible"
+                  : ""
               }`}
             >
               <span className="cockpit-route-name">{route.name}</span>
@@ -415,7 +482,10 @@ export function RideScreen({
                 <button
                   type="button"
                   className="btn btn--secondary"
-                  onClick={onPause}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onPause();
+                  }}
                 >
                   <PauseIcon size={16} />
                   <span>Mettre en pause</span>
@@ -437,7 +507,10 @@ export function RideScreen({
                             : ""
                         }`}
                         aria-pressed={slopeIntensityPct === pct}
-                        onClick={() => onChangeSlopeIntensity(pct)}
+                        onClick={(e) => {
+                          e.currentTarget.blur();
+                          onChangeSlopeIntensity(pct);
+                        }}
                       >
                         {pct} %
                       </button>
@@ -455,7 +528,10 @@ export function RideScreen({
                 <button
                   type="button"
                   className="btn btn--danger"
-                  onClick={() => setConfirmFinishOpen(true)}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    setConfirmFinishOpen(true);
+                  }}
                 >
                   <FlagIcon size={16} />
                   <span>Terminer la sortie</span>
@@ -571,6 +647,7 @@ export function RideScreen({
             </p>
             <div className="pause-actions">
               <button
+                ref={resumeBtnRef}
                 type="button"
                 className="btn btn--primary btn--large"
                 onClick={onResume}
@@ -617,7 +694,12 @@ export function RideScreen({
       )}
 
       {sensors.simulatorActive && (
-        <SimulatorBar onChangeInput={onSimulatorInput} />
+        <SimulatorBar
+          livePowerW={sensors.livePowerW}
+          liveCadenceRpm={sensors.liveCadenceRpm}
+          liveHrBpm={sensors.liveHrBpm}
+          onChangeInput={onSimulatorInput}
+        />
       )}
 
       <div className="cockpit-bottom-strip">
@@ -661,6 +743,7 @@ export function RideScreen({
               type="button"
               className="btn btn--secondary"
               onClick={() => setConfirmFinishOpen(false)}
+              data-autofocus="true"
               autoFocus
             >
               Continuer

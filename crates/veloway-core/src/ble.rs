@@ -2,9 +2,8 @@ use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-#[cfg(feature = "ble")]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch, Notify};
 use uuid::Uuid;
@@ -29,8 +28,9 @@ use crate::ftms::{
     INDOOR_BIKE_DATA,
 };
 
-const TRAINER_STALE_TIMEOUT: Duration = Duration::from_millis(1500);
+const TRAINER_STALE_TIMEOUT: Duration = Duration::from_millis(2500);
 const HR_STALE_TIMEOUT: Duration = Duration::from_secs(8);
+#[cfg(feature = "ble")]
 const MAX_DISCOVERED_DEVICES: usize = 12;
 const MAX_DEBUG_LOG_LINES: usize = 2000;
 const MAX_DEBUG_LOG_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -51,6 +51,10 @@ const BLE_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(8);
 const BLE_SCAN_LOG_INTERVAL: Duration = Duration::from_secs(10);
 #[cfg(any(feature = "ble", test))]
 const TRAINER_CONNECT_FAIL_REFRESH_THRESHOLD: u8 = 4;
+#[cfg(any(feature = "ble", test))]
+const FTMS_WRITE_FAIL_REACQUIRE_THRESHOLD: u8 = 3;
+#[cfg(any(feature = "ble", test))]
+const FTMS_WRITE_FAIL_DISCONNECT_THRESHOLD: u8 = 6;
 #[cfg(feature = "ble")]
 const TRAINER_CONNECT_ATTEMPTS: usize = 3;
 #[cfg(feature = "ble")]
@@ -63,7 +67,7 @@ const BLE_INTER_DEVICE_DELAY: Duration = Duration::from_millis(500);
 const BLE_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(500);
 #[cfg(any(feature = "ble", test))]
 const FTMS_REACQUIRE_BACKOFF: Duration = Duration::from_secs(15);
-#[cfg(any(feature = "ble", test))]
+#[cfg(feature = "ble")]
 const HR_SCAN_BACKOFF_MIN_SECS: u64 = 4;
 #[cfg(any(feature = "ble", test))]
 const HR_SCAN_BACKOFF_MID_SECS: u64 = 15;
@@ -152,7 +156,29 @@ pub fn is_hr_manufacturer(manufacturer_ids: &[u16]) -> bool {
 }
 
 pub fn is_trainer_device(name: &str, services: &[Uuid], manufacturer_ids: &[u16]) -> bool {
-    is_trainer_candidate(name, services) || is_trainer_manufacturer(manufacturer_ids)
+    if is_trainer_candidate(name, services) {
+        return true;
+    }
+    !is_hr_candidate(name, services) && is_trainer_manufacturer(manufacturer_ids)
+}
+
+pub fn trainer_candidate_priority(name: &str, services: &[Uuid], manufacturer_ids: &[u16]) -> u8 {
+    if services.contains(&FTMS_SERVICE) {
+        0
+    } else if services.contains(&CPS_SERVICE) {
+        1
+    } else if services.contains(&TACX_FEC_SERVICE) {
+        2
+    } else {
+        let lower = name.to_lowercase();
+        if TRAINER_NAME_KEYWORDS.iter().any(|kw| lower.contains(kw)) {
+            3
+        } else if is_trainer_manufacturer(manufacturer_ids) {
+            4
+        } else {
+            5
+        }
+    }
 }
 
 pub fn is_hr_device(name: &str, services: &[Uuid], manufacturer_ids: &[u16]) -> bool {
@@ -223,7 +249,7 @@ pub fn format_ride_debug_line(telemetry: &RideTelemetry) -> String {
     )
 }
 
-#[cfg(any(feature = "ble", test))]
+#[cfg(feature = "ble")]
 fn format_short_uuid(uuid: Uuid) -> String {
     let s = uuid.to_string();
     if s.ends_with("-0000-1000-8000-00805f9b34fb") && s.starts_with("0000") {
@@ -362,6 +388,63 @@ fn should_refresh_adapters_after_trainer_failure(consecutive_failures: u8) -> bo
     consecutive_failures >= TRAINER_CONNECT_FAIL_REFRESH_THRESHOLD
 }
 
+#[cfg(any(feature = "ble", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FtmsWriteFailureAction {
+    None,
+    Reacquire,
+    ForceDisconnect,
+}
+
+#[cfg(any(feature = "ble", test))]
+fn classify_ftms_write_failures(consecutive_failures: u8) -> FtmsWriteFailureAction {
+    if consecutive_failures >= FTMS_WRITE_FAIL_DISCONNECT_THRESHOLD {
+        FtmsWriteFailureAction::ForceDisconnect
+    } else if consecutive_failures >= FTMS_WRITE_FAIL_REACQUIRE_THRESHOLD {
+        FtmsWriteFailureAction::Reacquire
+    } else {
+        FtmsWriteFailureAction::None
+    }
+}
+
+#[cfg(any(feature = "ble", test))]
+fn should_force_disconnect_on_write_failures(consecutive_failures: u8, already_used: bool) -> bool {
+    !already_used
+        && classify_ftms_write_failures(consecutive_failures)
+            == FtmsWriteFailureAction::ForceDisconnect
+}
+
+#[cfg(any(feature = "ble", test))]
+fn should_auto_scan_ble(
+    has_trainer: bool,
+    has_hr: bool,
+    ride_active: bool,
+    manual_scan_requested: bool,
+    hr_backoff_elapsed: bool,
+) -> bool {
+    if !has_trainer {
+        return true;
+    }
+    if has_hr {
+        return false;
+    }
+    if manual_scan_requested {
+        return true;
+    }
+    !ride_active && hr_backoff_elapsed
+}
+
+#[cfg(any(feature = "ble", test))]
+fn should_use_cps_power(
+    has_bike_data: bool,
+    last_ftms_power_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    !has_bike_data
+        || last_ftms_power_at
+            .is_none_or(|ts| now.saturating_duration_since(ts) > TRAINER_STALE_TIMEOUT)
+}
+
 #[derive(Debug, Default)]
 struct LiveReading {
     reading: SensorReading,
@@ -376,11 +459,17 @@ struct SensorHubInner {
     live_reading: RwLock<LiveReading>,
     simulator_input: RwLock<SimulatorInput>,
     use_simulator: RwLock<bool>,
+    ride_active: AtomicBool,
+    shutdown_requested: AtomicBool,
     trainer_cmd_tx: watch::Sender<Option<TrainerCommand>>,
     state_tx: broadcast::Sender<SensorState>,
     scan_notify: Notify,
+    reacquire_notify: Notify,
+    shutdown_notify: Notify,
+    shutdown_done_tx: watch::Sender<bool>,
     debug_log: RwLock<VecDeque<String>>,
     debug_file_path: RwLock<Option<PathBuf>>,
+    debug_log_file_lock: Mutex<()>,
     remote_debug: RwLock<RemoteDebugConfig>,
     remote_debug_queue: RwLock<VecDeque<String>>,
 }
@@ -394,6 +483,7 @@ impl SensorHub {
     pub fn new(use_simulator: bool) -> Self {
         let (trainer_cmd_tx, _trainer_cmd_rx) = watch::channel(None);
         let (state_tx, _state_rx) = broadcast::channel(32);
+        let (shutdown_done_tx, _shutdown_done_rx) = watch::channel(false);
 
         let initial_state = if use_simulator {
             SensorState {
@@ -422,11 +512,17 @@ impl SensorHub {
                 live_reading: RwLock::new(LiveReading::default()),
                 simulator_input: RwLock::new(default_sim),
                 use_simulator: RwLock::new(use_simulator),
+                ride_active: AtomicBool::new(false),
+                shutdown_requested: AtomicBool::new(false),
                 trainer_cmd_tx,
                 state_tx,
                 scan_notify: Notify::new(),
+                reacquire_notify: Notify::new(),
+                shutdown_notify: Notify::new(),
+                shutdown_done_tx,
                 debug_log: RwLock::new(VecDeque::with_capacity(MAX_DEBUG_LOG_LINES)),
                 debug_file_path: RwLock::new(None),
+                debug_log_file_lock: Mutex::new(()),
                 remote_debug: RwLock::new(RemoteDebugConfig::default()),
                 remote_debug_queue: RwLock::new(VecDeque::with_capacity(
                     MAX_REMOTE_DEBUG_QUEUE_LINES,
@@ -531,19 +627,54 @@ impl SensorHub {
         })
     }
 
+    pub fn set_ride_active(&self, active: bool) {
+        self.inner.ride_active.store(active, Ordering::Release);
+    }
+
+    pub fn is_ride_active(&self) -> bool {
+        self.inner.ride_active.load(Ordering::Acquire)
+    }
+
+    pub fn shutdown_ble(&self) {
+        self.send_simulation_grade(0.0);
+        self.inner.shutdown_requested.store(true, Ordering::Release);
+        self.inner.shutdown_notify.notify_one();
+        self.inner.reacquire_notify.notify_one();
+        self.inner.scan_notify.notify_one();
+    }
+
+    pub fn is_shutdown_requested(&self) -> bool {
+        self.inner.shutdown_requested.load(Ordering::Acquire)
+    }
+
+    pub async fn wait_for_ble_shutdown(&self, timeout: Duration) {
+        let mut rx = self.inner.shutdown_done_tx.subscribe();
+        if *rx.borrow() {
+            return;
+        }
+        let _ = tokio::time::timeout(timeout, rx.wait_for(|&done| done)).await;
+    }
+
     pub fn set_debug_log_file(&self, path: PathBuf) {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 0 {
-            rotate_debug_log_file(&path);
-        }
         let header = format!(
             "{} Veloway v{} debug log",
             chrono::Utc::now().format("%H:%M:%S%.3f"),
             env!("CARGO_PKG_VERSION")
         );
-        let _ = fs::write(&path, format!("{header}\n"));
+        {
+            let _file_lock = self
+                .inner
+                .debug_log_file_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 0 {
+                rotate_debug_log_file(&path);
+            }
+            let _ = fs::write(&path, format!("{header}\n"));
+        }
         {
             let mut file_guard = self
                 .inner
@@ -612,6 +743,11 @@ impl SensorHub {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         if let Some(path) = path_opt {
+            let _file_lock = self
+                .inner
+                .debug_log_file_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let current_size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             if current_size >= MAX_DEBUG_LOG_FILE_BYTES {
                 rotate_debug_log_file(&path);
@@ -733,6 +869,9 @@ impl SensorHub {
                 .use_simulator
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
+            if *flag == enabled {
+                return;
+            }
             *flag = enabled;
         }
         let sim = *self
@@ -806,26 +945,41 @@ impl SensorHub {
     }
 
     pub fn trigger_resistance_test(&self) -> SensorState {
+        self.trigger_resistance_test_with_delay(Duration::from_secs(3))
+    }
+
+    fn trigger_resistance_test_with_delay(&self, delay: Duration) -> SensorState {
         self.record_debug_line("SENSOR TEST resistance Sim +6.0 % (3s)".to_string());
         self.send_simulation_grade(6.0);
+        let hub = self.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let hub = self.clone();
             handle.spawn(async move {
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                let still_test = hub
-                    .inner
-                    .state
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .last_trainer_command
-                    .as_deref()
-                    == Some("Sim +6.0 %");
-                if still_test {
-                    hub.send_simulation_grade(0.0);
-                }
+                tokio::time::sleep(delay).await;
+                hub.reset_resistance_if_still_test();
             });
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("veloway-resistance-reset".to_string())
+                .spawn(move || {
+                    std::thread::sleep(delay);
+                    hub.reset_resistance_if_still_test();
+                });
         }
         self.state()
+    }
+
+    fn reset_resistance_if_still_test(&self) {
+        let still_test = self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_trainer_command
+            .as_deref()
+            == Some("Sim +6.0 %");
+        if still_test {
+            self.send_simulation_grade(0.0);
+        }
     }
 
     pub fn subscribe_state(&self) -> broadcast::Receiver<SensorState> {
@@ -884,13 +1038,25 @@ impl SensorHub {
             #[cfg(not(feature = "ble"))]
             {
                 loop {
-                    hub.inner.scan_notify.notified().await;
-                    if !hub.is_simulator_enabled() {
-                        hub.update_state(|state| {
-                            state.scanning = false;
-                            state.last_error =
-                                Some("Support Bluetooth désactivé à la compilation".to_string());
-                        });
+                    if hub.is_shutdown_requested() {
+                        let _ = hub.inner.shutdown_done_tx.send_replace(true);
+                        break;
+                    }
+                    tokio::select! {
+                        _ = hub.inner.shutdown_notify.notified() => {
+                            let _ = hub.inner.shutdown_done_tx.send_replace(true);
+                            break;
+                        }
+                        _ = hub.inner.scan_notify.notified() => {
+                            if !hub.is_simulator_enabled() {
+                                hub.update_state(|state| {
+                                    state.scanning = false;
+                                    state.last_error = Some(
+                                        "Support Bluetooth désactivé à la compilation".to_string(),
+                                    );
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -906,6 +1072,7 @@ struct ConnectedTrainer {
     stream_alive: Arc<AtomicBool>,
     reacquire_control: Arc<AtomicBool>,
     last_reacquire_at: Option<Instant>,
+    consecutive_write_failures: u8,
     notif_task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -980,78 +1147,116 @@ impl BtleplugBackend {
             return false;
         }
         conn.last_reacquire_at = Some(now);
-        if let Some(ref ctrl) = conn.control_point {
-            let req = encode_request_control();
-            if !self
-                .write_ftms(
-                    &conn.peripheral,
-                    ctrl,
-                    &req,
-                    WriteType::WithResponse,
-                    "RequestControl",
-                )
-                .await
-            {
-                let _ = self
-                    .write_ftms(
-                        &conn.peripheral,
-                        ctrl,
-                        &req,
-                        WriteType::WithoutResponse,
-                        "RequestControl(no-resp)",
-                    )
-                    .await;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let start = encode_start_resume();
-            let _ = self
-                .write_ftms(
-                    &conn.peripheral,
-                    ctrl,
-                    &start,
-                    WriteType::WithResponse,
-                    "StartResume",
-                )
-                .await;
-            self.hub
-                .record_debug_line("FTMS TX re-acquired control".to_string());
-            return true;
+        let Some(ctrl) = conn.control_point.clone() else {
+            return false;
+        };
+        let req = encode_request_control();
+        let req_ok = if self
+            .write_ftms(
+                &conn.peripheral,
+                &ctrl,
+                &req,
+                WriteType::WithResponse,
+                "RequestControl",
+            )
+            .await
+        {
+            true
+        } else {
+            self.write_ftms(
+                &conn.peripheral,
+                &ctrl,
+                &req,
+                WriteType::WithoutResponse,
+                "RequestControl(no-resp)",
+            )
+            .await
+        };
+        if !req_ok {
+            conn.consecutive_write_failures = conn.consecutive_write_failures.saturating_add(1);
         }
-        false
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let start = encode_start_resume();
+        let start_ok = self
+            .write_ftms(
+                &conn.peripheral,
+                &ctrl,
+                &start,
+                WriteType::WithResponse,
+                "StartResume",
+            )
+            .await;
+        if start_ok {
+            conn.consecutive_write_failures = 0;
+        } else {
+            conn.consecutive_write_failures = conn.consecutive_write_failures.saturating_add(1);
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        self.hub
+            .record_debug_line("FTMS TX re-acquired control".to_string());
+        true
     }
 
-    async fn send_trainer_command(&self, conn: &mut ConnectedTrainer, cmd: TrainerCommand) {
+    async fn send_trainer_command(
+        &self,
+        conn: &mut ConnectedTrainer,
+        cmd: TrainerCommand,
+        forced_write_failure_reconnect_used: &mut bool,
+    ) {
         if conn.control_point.is_none() {
             return;
         }
         if conn.reacquire_control.swap(false, Ordering::AcqRel) {
             let _ = self.reacquire_ftms_control(conn).await;
         }
-        if let Some(ref ctrl) = conn.control_point {
-            let (payload, log_label) = match cmd {
-                TrainerCommand::SimGrade(grade_pct) => {
-                    let norm = if grade_pct == 0.0 { 0.0 } else { grade_pct };
-                    let pkt = encode_indoor_bike_simulation(0.0, grade_pct, 0.004, 0.51);
-                    let label = format!("SimGrade {norm:+.1}%");
-                    (pkt, label)
+        let Some(ctrl) = conn.control_point.clone() else {
+            return;
+        };
+        let (payload, log_label) = match cmd {
+            TrainerCommand::SimGrade(grade_pct) => {
+                let norm = if grade_pct == 0.0 { 0.0 } else { grade_pct };
+                let pkt = encode_indoor_bike_simulation(0.0, grade_pct, 0.004, 0.51);
+                let label = format!("SimGrade {norm:+.1}%");
+                (pkt, label)
+            }
+            TrainerCommand::ErgWatts(watts) => {
+                let pkt = encode_set_target_power(watts.min(2000) as i16);
+                let label = format!("ErgWatts {watts}W");
+                (pkt, label)
+            }
+        };
+        self.hub
+            .record_debug_line(format!("FTMS TX {log_label} hex={}", format_hex(&payload)));
+        let ok = self
+            .write_ftms(
+                &conn.peripheral,
+                &ctrl,
+                &payload,
+                WriteType::WithResponse,
+                &log_label,
+            )
+            .await;
+        if ok {
+            conn.consecutive_write_failures = 0;
+            *forced_write_failure_reconnect_used = false;
+        } else {
+            conn.consecutive_write_failures = conn.consecutive_write_failures.saturating_add(1);
+            match classify_ftms_write_failures(conn.consecutive_write_failures) {
+                FtmsWriteFailureAction::None => {}
+                FtmsWriteFailureAction::Reacquire => {
+                    conn.reacquire_control.store(true, Ordering::Release);
+                    self.hub.inner.reacquire_notify.notify_one();
                 }
-                TrainerCommand::ErgWatts(watts) => {
-                    let pkt = encode_set_target_power(watts.min(2000) as i16);
-                    let label = format!("ErgWatts {watts}W");
-                    (pkt, label)
+                FtmsWriteFailureAction::ForceDisconnect => {
+                    if !*forced_write_failure_reconnect_used {
+                        self.hub.record_debug_line(format!(
+                            "FTMS TX wedged after {} consecutive failures — forcing reconnect",
+                            conn.consecutive_write_failures
+                        ));
+                        self.hub.inner.reacquire_notify.notify_one();
+                    }
                 }
-            };
-            self.hub
-                .record_debug_line(format!("FTMS TX {log_label} hex={}", format_hex(&payload)));
-            let _ = self
-                .write_ftms(
-                    &conn.peripheral,
-                    ctrl,
-                    &payload,
-                    WriteType::WithResponse,
-                    &log_label,
-                )
-                .await;
+            }
         }
     }
 
@@ -1065,11 +1270,36 @@ impl BtleplugBackend {
         let mut last_scan_log_at: Option<Instant> = None;
         let mut trainer_connect_failures: u8 = 0;
         let mut manual_scan_requested = false;
+        let mut forced_write_failure_reconnect_used = false;
+        let mut was_ride_active = false;
 
         loop {
+            if self.hub.is_shutdown_requested() {
+                if let Some(mut conn) = trainer.take() {
+                    self.send_trainer_command(
+                        &mut conn,
+                        TrainerCommand::SimGrade(0.0),
+                        &mut forced_write_failure_reconnect_used,
+                    )
+                    .await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(2), conn.peripheral.disconnect())
+                            .await;
+                }
+                if let Some(conn) = hr_strap.take() {
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(2), conn.peripheral.disconnect())
+                            .await;
+                }
+                let _ = self.hub.inner.shutdown_done_tx.send_replace(true);
+                return;
+            }
+
             if self.hub.is_simulator_enabled() {
                 if let Some(conn) = trainer.take() {
-                    let _ = conn.peripheral.disconnect().await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(2), conn.peripheral.disconnect())
+                            .await;
                     self.hub.update_live_reading(|live| {
                         live.reading.power_w = 0.0;
                         live.reading.cadence_rpm = 0.0;
@@ -1080,7 +1310,9 @@ impl BtleplugBackend {
                     });
                 }
                 if let Some(conn) = hr_strap.take() {
-                    let _ = conn.peripheral.disconnect().await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(2), conn.peripheral.disconnect())
+                            .await;
                     self.hub.update_live_reading(|live| {
                         live.reading.heart_rate_bpm = None;
                         live.last_hr_at = None;
@@ -1091,12 +1323,21 @@ impl BtleplugBackend {
                 last_scan_log_at = None;
                 trainer_connect_failures = 0;
                 manual_scan_requested = false;
+                forced_write_failure_reconnect_used = false;
+                was_ride_active = false;
                 tokio::select! {
+                    _ = self.hub.inner.shutdown_notify.notified() => {}
                     _ = self.hub.inner.scan_notify.notified() => {}
                     _ = tokio::time::sleep(Duration::from_secs(2)) => {}
                 }
                 continue;
             }
+
+            let ride_active_now = self.hub.is_ride_active();
+            if ride_active_now && !was_ride_active {
+                forced_write_failure_reconnect_used = false;
+            }
+            was_ride_active = ride_active_now;
 
             if let Some(ref conn) = trainer {
                 let connected = conn.peripheral.is_connected().await.unwrap_or(false);
@@ -1115,11 +1356,21 @@ impl BtleplugBackend {
                     now,
                     TRAINER_SILENT_WATCHDOG,
                 );
-                if !connected || !stream_ok || watchdog_tripped {
+                let tx_wedged = should_force_disconnect_on_write_failures(
+                    conn.consecutive_write_failures,
+                    forced_write_failure_reconnect_used,
+                );
+                if !connected || !stream_ok || watchdog_tripped || tx_wedged {
                     let silent_s = now
                         .saturating_duration_since(last_notif.unwrap_or(conn.connected_at))
                         .as_secs_f64();
-                    if watchdog_tripped {
+                    if tx_wedged {
+                        forced_write_failure_reconnect_used = true;
+                        self.hub.record_debug_line(format!(
+                            "BLE TX WEDGED trainer failures={} connected={connected} stream_ok={stream_ok}",
+                            conn.consecutive_write_failures
+                        ));
+                    } else if watchdog_tripped {
                         self.hub.record_debug_line(format!(
                             "BLE WATCHDOG trainer connected={connected} stream_ok={stream_ok} silent={silent_s:.1}s"
                         ));
@@ -1128,9 +1379,9 @@ impl BtleplugBackend {
                             "BLE DISCONNECT trainer connected={connected} stream_ok={stream_ok} silent={silent_s:.1}s"
                         ));
                     }
-                    if connected || watchdog_tripped {
-                        let _ = conn.peripheral.disconnect().await;
-                    }
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(2), conn.peripheral.disconnect())
+                            .await;
                     trainer = None;
                     self.hub.update_live_reading(|live| {
                         live.reading.power_w = 0.0;
@@ -1177,9 +1428,9 @@ impl BtleplugBackend {
                             "BLE DISCONNECT hr connected={connected} stream_ok={stream_ok} silent={silent_s:.1}s"
                         ));
                     }
-                    if connected || watchdog_tripped {
-                        let _ = conn.peripheral.disconnect().await;
-                    }
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(2), conn.peripheral.disconnect())
+                            .await;
                     hr_strap = None;
                     self.hub.update_live_reading(|live| {
                         live.reading.heart_rate_bpm = None;
@@ -1198,7 +1449,12 @@ impl BtleplugBackend {
                 {
                     let maybe_cmd = *trainer_cmd_rx.borrow();
                     if let Some(cmd) = maybe_cmd {
-                        self.send_trainer_command(conn, cmd).await;
+                        self.send_trainer_command(
+                            conn,
+                            cmd,
+                            &mut forced_write_failure_reconnect_used,
+                        )
+                        .await;
                     }
                 }
             }
@@ -1207,17 +1463,17 @@ impl BtleplugBackend {
                 hr_missing_backoff_secs = HR_SCAN_BACKOFF_MIN_SECS;
             }
 
-            let should_scan = if trainer.is_none() {
-                true
-            } else if hr_strap.is_none() {
-                manual_scan_requested
-                    || last_scan_at.is_none_or(|ts| {
-                        Instant::now().saturating_duration_since(ts)
-                            >= Duration::from_secs(hr_missing_backoff_secs)
-                    })
-            } else {
-                false
-            };
+            let hr_backoff_elapsed = last_scan_at.is_none_or(|ts| {
+                Instant::now().saturating_duration_since(ts)
+                    >= Duration::from_secs(hr_missing_backoff_secs)
+            });
+            let should_scan = should_auto_scan_ble(
+                trainer.is_some(),
+                hr_strap.is_some(),
+                self.hub.is_ride_active(),
+                manual_scan_requested,
+                hr_backoff_elapsed,
+            );
 
             if should_scan {
                 let had_trainer_before_scan = trainer.is_some();
@@ -1230,10 +1486,16 @@ impl BtleplugBackend {
                         Err(err) => {
                             self.hub
                                 .record_debug_line(format!("BLE ADAPTER ERROR: {err}"));
-                            self.hub.update_state(|s| {
-                                s.scanning = false;
-                                s.last_error = Some(err);
-                            });
+                            if trainer.is_none() {
+                                self.hub.update_state(|s| {
+                                    s.scanning = false;
+                                    s.last_error = Some(err);
+                                });
+                            } else {
+                                self.hub.update_state(|s| {
+                                    s.scanning = false;
+                                });
+                            }
                         }
                     }
                 }
@@ -1249,11 +1511,33 @@ impl BtleplugBackend {
                         .await
                     {
                         self.hub.record_debug_line(format!("BLE SCAN ERROR: {err}"));
-                        cached_adapters.clear();
-                        self.hub.update_state(|s| {
-                            s.scanning = false;
-                            s.last_error = Some(err);
-                        });
+                        if trainer.is_none() {
+                            cached_adapters.clear();
+                            self.hub.update_state(|s| {
+                                s.scanning = false;
+                                s.last_error = Some(err);
+                            });
+                        } else {
+                            self.hub.update_state(|s| {
+                                s.scanning = false;
+                            });
+                        }
+                    }
+                }
+                if self.hub.is_shutdown_requested() {
+                    continue;
+                }
+                if !had_trainer_before_scan {
+                    if let Some(ref mut conn) = trainer {
+                        let maybe_cmd = *trainer_cmd_rx.borrow_and_update();
+                        if let Some(cmd) = maybe_cmd {
+                            self.send_trainer_command(
+                                conn,
+                                cmd,
+                                &mut forced_write_failure_reconnect_used,
+                            )
+                            .await;
+                        }
                     }
                 }
                 if trainer.is_some() {
@@ -1283,12 +1567,19 @@ impl BtleplugBackend {
             }
 
             tokio::select! {
+                _ = self.hub.inner.shutdown_notify.notified() => {}
+                _ = self.hub.inner.reacquire_notify.notified() => {}
                 changed = trainer_cmd_rx.changed() => {
                     if changed.is_ok() {
                         let maybe_cmd = *trainer_cmd_rx.borrow();
                         if let Some(cmd) = maybe_cmd {
                             if let Some(ref mut conn) = trainer {
-                                self.send_trainer_command(conn, cmd).await;
+                                self.send_trainer_command(
+                                    conn,
+                                    cmd,
+                                    &mut forced_write_failure_reconnect_used,
+                                )
+                                .await;
                             }
                         }
                     }
@@ -1326,7 +1617,9 @@ impl BtleplugBackend {
     ) -> std::result::Result<(), String> {
         self.hub.update_state(|s| {
             s.scanning = true;
-            s.last_error = None;
+            if trainer.is_none() {
+                s.last_error = None;
+            }
         });
 
         let mut active_adapters: Vec<&Adapter> = Vec::new();
@@ -1345,11 +1638,20 @@ impl BtleplugBackend {
             }));
         }
 
-        tokio::time::sleep(Duration::from_secs(4)).await;
+        tokio::select! {
+            _ = self.hub.inner.shutdown_notify.notified() => {}
+            _ = tokio::time::sleep(Duration::from_secs(4)) => {}
+        }
         for adapter in &active_adapters {
             let _ = adapter.stop_scan().await;
         }
+        if self.hub.is_shutdown_requested() {
+            return Ok(());
+        }
         tokio::time::sleep(BLE_POST_SCAN_SETTLE).await;
+        if self.hub.is_shutdown_requested() {
+            return Ok(());
+        }
 
         let mut peripherals = Vec::new();
         let mut read_any_adapter = false;
@@ -1373,9 +1675,10 @@ impl BtleplugBackend {
         let total_peripherals = peripherals.len();
         let mut priority_discovered: Vec<String> = Vec::new();
         let mut other_discovered: Vec<String> = Vec::new();
-        let mut trainer_candidates: Vec<(Peripheral, String)> = Vec::new();
+        let mut trainer_candidates: Vec<(u8, Peripheral, String)> = Vec::new();
         let mut hr_candidates: Vec<(Peripheral, String)> = Vec::new();
         let mut trainer_id: Option<PeripheralId> = trainer.as_ref().map(|c| c.peripheral.id());
+        let hr_id: Option<PeripheralId> = hr_strap.as_ref().map(|c| c.peripheral.id());
         let mut last_trainer_connect_err: Option<String> = None;
         let mut last_hr_connect_err: Option<String> = None;
 
@@ -1408,17 +1711,25 @@ impl BtleplugBackend {
                 }
             }
 
-            if trainer_match {
-                trainer_candidates.push((peripheral.clone(), name.clone()));
+            let is_connected_hr = hr_id.as_ref().is_some_and(|id| *id == peripheral.id());
+            if trainer_match && !is_connected_hr {
+                let priority =
+                    trainer_candidate_priority(&name, &props.services, &manufacturer_ids);
+                trainer_candidates.push((priority, peripheral.clone(), name.clone()));
             }
             if hr_match {
                 hr_candidates.push((peripheral, name));
             }
         }
 
+        trainer_candidates.sort_by_key(|(priority, _, _)| *priority);
+
         let mut attempted_trainer_connect = false;
         if trainer.is_none() {
-            for (peripheral, name) in trainer_candidates {
+            for (_, peripheral, name) in trainer_candidates {
+                if self.hub.is_shutdown_requested() {
+                    return Ok(());
+                }
                 attempted_trainer_connect = true;
                 match self.connect_trainer(&peripheral, &name).await {
                     Ok(connected_trainer) => {
@@ -1439,10 +1750,16 @@ impl BtleplugBackend {
         }
 
         if hr_strap.is_none() && !hr_candidates.is_empty() {
+            if self.hub.is_shutdown_requested() {
+                return Ok(());
+            }
             if attempted_trainer_connect {
                 tokio::time::sleep(BLE_INTER_DEVICE_DELAY).await;
             }
             for (peripheral, name) in hr_candidates {
+                if self.hub.is_shutdown_requested() {
+                    return Ok(());
+                }
                 let is_connected_trainer =
                     trainer_id.as_ref().is_some_and(|id| *id == peripheral.id());
                 if is_connected_trainer {
@@ -1697,7 +2014,7 @@ impl BtleplugBackend {
                 let alive_flag = stream_alive.clone();
                 let reacquire_flag = reacquire_control.clone();
                 tokio::spawn(async move {
-                    let mut seen_ftms_power = false;
+                    let mut last_ftms_power_at: Option<Instant> = None;
                     let mut last_rx_log_at: Option<Instant> = None;
                     while let Some(notif) = stream.next().await {
                         if notif.uuid == INDOOR_BIKE_DATA {
@@ -1705,7 +2022,7 @@ impl BtleplugBackend {
                                 let hr_connected = hub.state().hr_connected;
                                 let now = Instant::now();
                                 if sample.instantaneous_power_w.is_some() {
-                                    seen_ftms_power = true;
+                                    last_ftms_power_at = Some(now);
                                 }
                                 let (sanitized_power, spike_clamped) = sanitize_indoor_bike_power(
                                     sample.instantaneous_cadence_rpm,
@@ -1770,9 +2087,17 @@ impl BtleplugBackend {
                         } else if notif.uuid == CYCLING_POWER_MEASUREMENT {
                             if let Ok(watts) = parse_cycling_power_measurement(&notif.value) {
                                 let now = Instant::now();
-                                let used = !has_bike_data || !seen_ftms_power;
+                                let used =
+                                    should_use_cps_power(has_bike_data, last_ftms_power_at, now);
                                 hub.update_live_reading(|live| {
-                                    live.last_trainer_at = Some(now);
+                                    if used
+                                        || live.last_trainer_at.is_none_or(|ts| {
+                                            now.saturating_duration_since(ts)
+                                                > TRAINER_STALE_TIMEOUT
+                                        })
+                                    {
+                                        live.last_trainer_at = Some(now);
+                                    }
                                     if used {
                                         live.reading.power_w = f64::from(watts.max(0));
                                         live.last_power_at = Some(now);
@@ -1796,6 +2121,7 @@ impl BtleplugBackend {
                             if let Some(resp) = parse_ftms_control_response(&notif.value) {
                                 if resp.is_control_not_permitted() && resp.request_opcode != 0x00 {
                                     reacquire_flag.store(true, Ordering::Release);
+                                    hub.inner.reacquire_notify.notify_one();
                                     hub.record_debug_line(
                                         "FTMS RX Control Not Permitted — re-requesting control"
                                             .to_string(),
@@ -1863,6 +2189,7 @@ impl BtleplugBackend {
                     "InitStartResume",
                 )
                 .await;
+            tokio::time::sleep(Duration::from_millis(120)).await;
         }
 
         self.hub.record_debug_line(format!(
@@ -1883,6 +2210,7 @@ impl BtleplugBackend {
             stream_alive,
             reacquire_control,
             last_reacquire_at: None,
+            consecutive_write_failures: 0,
             notif_task: Some(notif_task),
         })
     }
@@ -2066,7 +2394,15 @@ mod tests {
         assert_eq!(current.cadence_rpm, 88.0);
         assert_eq!(current.heart_rate_bpm, Some(150));
 
-        if let Some(stale_power) = fresh.checked_sub(Duration::from_millis(1600)) {
+        if let Some(still_fresh) = fresh.checked_sub(Duration::from_millis(1600)) {
+            hub.update_live_reading(|live| {
+                live.last_power_at = Some(still_fresh);
+            });
+            let after_1600ms = hub.reading();
+            assert_eq!(after_1600ms.power_w, 220.0);
+        }
+
+        if let Some(stale_power) = fresh.checked_sub(Duration::from_millis(2600)) {
             hub.update_live_reading(|live| {
                 live.last_power_at = Some(stale_power);
             });
@@ -2076,7 +2412,7 @@ mod tests {
             assert_eq!(after_power_stale.trainer_speed_kmh, 32.0);
         }
 
-        if let Some(stale_cadence) = fresh.checked_sub(Duration::from_millis(1600)) {
+        if let Some(stale_cadence) = fresh.checked_sub(Duration::from_millis(2600)) {
             hub.update_live_reading(|live| {
                 live.last_power_at = Some(fresh);
                 live.last_cadence_at = Some(stale_cadence);
@@ -2087,7 +2423,7 @@ mod tests {
             assert_eq!(after_cadence_stale.trainer_speed_kmh, 32.0);
         }
 
-        if let Some(stale_trainer) = fresh.checked_sub(Duration::from_secs(2)) {
+        if let Some(stale_trainer) = fresh.checked_sub(Duration::from_secs(3)) {
             hub.update_live_reading(|live| {
                 live.last_trainer_at = Some(stale_trainer);
             });
@@ -2546,5 +2882,175 @@ mod tests {
         assert!(!should_refresh_adapters_after_trainer_failure(3));
         assert!(should_refresh_adapters_after_trainer_failure(4));
         assert!(should_refresh_adapters_after_trainer_failure(6));
+    }
+
+    #[test]
+    fn set_use_simulator_noop_preserves_connected_ble_state() {
+        let hub = SensorHub::new(false);
+        hub.update_state(|state| {
+            state.trainer_connected = true;
+            state.trainer_name = Some("TACX FLUX 2 12345".to_string());
+            state.hr_connected = true;
+            state.hr_name = Some("Polar H10".to_string());
+        });
+
+        hub.set_use_simulator(false);
+
+        let state = hub.state();
+        assert!(!state.simulator_active);
+        assert!(state.trainer_connected);
+        assert_eq!(state.trainer_name.as_deref(), Some("TACX FLUX 2 12345"));
+        assert!(state.hr_connected);
+        assert_eq!(state.hr_name.as_deref(), Some("Polar H10"));
+    }
+
+    #[test]
+    fn resistance_test_resets_to_zero_without_tokio_runtime() {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let hub = SensorHub::new(false);
+        let rx = hub.inner.trainer_cmd_tx.subscribe();
+
+        let tested = hub.trigger_resistance_test_with_delay(Duration::from_millis(60));
+        assert_eq!(tested.last_trainer_command.as_deref(), Some("Sim +6.0 %"));
+        assert_eq!(*rx.borrow(), Some(TrainerCommand::SimGrade(6.0)));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if hub.state().last_trainer_command.as_deref() == Some("Sim +0.0 %") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        assert_eq!(
+            hub.state().last_trainer_command.as_deref(),
+            Some("Sim +0.0 %")
+        );
+        assert_eq!(*rx.borrow(), Some(TrainerCommand::SimGrade(0.0)));
+    }
+
+    #[test]
+    fn garmin_hr_strap_is_not_matched_as_trainer_and_candidates_sort_by_priority() {
+        assert!(!is_trainer_device(
+            "Garmin HRM-Pro",
+            &[HRS_SERVICE],
+            &[MANUFACTURER_ID_GARMIN_TACX]
+        ));
+        assert!(!is_trainer_device(
+            "Garmin HRM-Dual",
+            &[],
+            &[MANUFACTURER_ID_GARMIN_TACX]
+        ));
+        assert!(!is_trainer_device(
+            "Capteur Bluetooth",
+            &[HRS_SERVICE],
+            &[MANUFACTURER_ID_GARMIN_TACX]
+        ));
+        assert!(is_trainer_device(
+            "Capteur Bluetooth",
+            &[],
+            &[MANUFACTURER_ID_GARMIN_TACX]
+        ));
+        assert!(is_trainer_device(
+            "TACX FLUX 2",
+            &[FTMS_SERVICE, HRS_SERVICE],
+            &[MANUFACTURER_ID_GARMIN_TACX]
+        ));
+
+        let mut candidates = vec![
+            (
+                trainer_candidate_priority("Capteur", &[], &[MANUFACTURER_ID_GARMIN_TACX]),
+                "garmin-mfr",
+            ),
+            (
+                trainer_candidate_priority("Tacx Flux 2", &[], &[]),
+                "name-kw",
+            ),
+            (
+                trainer_candidate_priority("Capteur", &[TACX_FEC_SERVICE], &[]),
+                "fec",
+            ),
+            (
+                trainer_candidate_priority("Capteur", &[CPS_SERVICE], &[]),
+                "cps",
+            ),
+            (
+                trainer_candidate_priority("Capteur", &[FTMS_SERVICE], &[]),
+                "ftms",
+            ),
+        ];
+        candidates.sort_by_key(|(prio, _)| *prio);
+        let ordered: Vec<&str> = candidates.into_iter().map(|(_, tag)| tag).collect();
+        assert_eq!(ordered, vec!["ftms", "cps", "fec", "name-kw", "garmin-mfr"]);
+    }
+
+    #[test]
+    fn auto_scan_skips_missing_hr_during_active_ride_unless_manual() {
+        assert!(should_auto_scan_ble(false, false, true, false, false));
+        assert!(!should_auto_scan_ble(true, false, true, false, true));
+        assert!(should_auto_scan_ble(true, false, true, true, false));
+        assert!(should_auto_scan_ble(true, false, false, false, true));
+        assert!(!should_auto_scan_ble(true, false, false, false, false));
+        assert!(!should_auto_scan_ble(true, true, false, true, true));
+    }
+
+    #[test]
+    fn cps_power_fallback_activates_when_ftms_power_stalls() {
+        let now = Instant::now();
+        assert!(should_use_cps_power(false, Some(now), now));
+        assert!(should_use_cps_power(true, None, now));
+        assert!(!should_use_cps_power(true, Some(now), now));
+        if let Some(fresh_ts) = now.checked_sub(Duration::from_millis(1500)) {
+            assert!(!should_use_cps_power(true, Some(fresh_ts), now));
+        }
+        if let Some(stale_ts) = now.checked_sub(Duration::from_millis(2600)) {
+            assert!(should_use_cps_power(true, Some(stale_ts), now));
+        }
+    }
+
+    #[test]
+    fn ftms_write_failure_thresholds_trigger_reacquire_and_disconnect() {
+        assert_eq!(
+            classify_ftms_write_failures(0),
+            FtmsWriteFailureAction::None
+        );
+        assert_eq!(
+            classify_ftms_write_failures(2),
+            FtmsWriteFailureAction::None
+        );
+        assert_eq!(
+            classify_ftms_write_failures(3),
+            FtmsWriteFailureAction::Reacquire
+        );
+        assert_eq!(
+            classify_ftms_write_failures(5),
+            FtmsWriteFailureAction::Reacquire
+        );
+        assert_eq!(
+            classify_ftms_write_failures(6),
+            FtmsWriteFailureAction::ForceDisconnect
+        );
+        assert!(should_force_disconnect_on_write_failures(6, false));
+        assert!(!should_force_disconnect_on_write_failures(6, true));
+        assert!(!should_force_disconnect_on_write_failures(5, false));
+    }
+
+    #[tokio::test]
+    async fn wait_for_ble_shutdown_completes_even_when_shutdown_finishes_before_wait() {
+        let hub = SensorHub::new(true);
+        let loop_handle = hub.spawn_background_loop();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        hub.shutdown_ble();
+        tokio::time::timeout(Duration::from_secs(2), loop_handle)
+            .await
+            .expect("background loop finishes promptly")
+            .expect("background loop join");
+
+        let wait_res = tokio::time::timeout(
+            Duration::from_millis(200),
+            hub.wait_for_ble_shutdown(Duration::from_secs(5)),
+        )
+        .await;
+        assert!(wait_res.is_ok());
     }
 }

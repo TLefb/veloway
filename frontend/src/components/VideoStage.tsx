@@ -81,28 +81,50 @@ function loadYouTubeIframeApi(): Promise<YouTubeNamespace> {
   }
 
   ytApiPromise = new Promise<YouTubeNamespace>((resolve, reject) => {
+    let settled = false;
+    let scriptEl = document.querySelector<HTMLScriptElement>(
+      'script[src="https://www.youtube.com/iframe_api"]'
+    );
+
+    const fail = (message: string) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      window.clearTimeout(timeoutId);
+      scriptEl?.remove();
+      ytApiPromise = null;
+      reject(new Error(message));
+    };
+
+    const timeoutId = window.setTimeout(() => {
+      fail("Timed out loading YouTube IFrame API");
+    }, 15000);
+
     const prevReady = win.onYouTubeIframeAPIReady;
     win.onYouTubeIframeAPIReady = () => {
       prevReady?.();
+      if (settled) {
+        return;
+      }
       if (win.YT?.Player) {
+        settled = true;
+        window.clearTimeout(timeoutId);
         resolve(win.YT);
       } else {
-        ytApiPromise = null;
-        reject(new Error("YouTube IFrame API failed to initialize"));
+        fail("YouTube IFrame API failed to initialize");
       }
     };
 
-    const existing = document.querySelector<HTMLScriptElement>(
-      'script[src="https://www.youtube.com/iframe_api"]'
-    );
-    if (!existing) {
+    if (!scriptEl) {
       const script = document.createElement("script");
       script.src = "https://www.youtube.com/iframe_api";
       script.async = true;
       script.onerror = () => {
-        ytApiPromise = null;
-        reject(new Error("Failed to load YouTube IFrame API"));
+        script.remove();
+        fail("Failed to load YouTube IFrame API");
       };
+      scriptEl = script;
       document.head.appendChild(script);
     }
   });
@@ -227,9 +249,22 @@ function YouTubeVideoStage({
   const activeRateRef = useRef<number>(1);
   const ytStateRef = useRef<number>(-1);
   const ytTimeRef = useRef<number>(startSec);
+  const initialTargetSecRef = useRef<number | null>(
+    videoTargetSec !== null && Number.isFinite(videoTargetSec)
+      ? videoTargetSec
+      : null
+  );
+  if (
+    !readyRef.current &&
+    videoTargetSec !== null &&
+    Number.isFinite(videoTargetSec)
+  ) {
+    initialTargetSecRef.current = videoTargetSec;
+  }
 
   const [playerReady, setPlayerReady] = useState(false);
   const [playing, setPlaying] = useState(false);
+  const [ytState, setYtState] = useState<number>(-1);
   const [hasError, setHasError] = useState(false);
 
   const shouldPause = paused || speedKmh < 0.5;
@@ -258,9 +293,13 @@ function YouTubeVideoStage({
     lastRateChangeAtRef.current = -Infinity;
     activeRateRef.current = 1;
     ytStateRef.current = -1;
-    ytTimeRef.current = startSec;
+    ytTimeRef.current = Math.max(
+      startSec,
+      initialTargetSecRef.current ?? startSec
+    );
     setPlayerReady(false);
     setPlaying(false);
+    setYtState(-1);
     setHasError(false);
     syncStageDataset();
 
@@ -278,6 +317,10 @@ function YouTubeVideoStage({
         const hostDiv = document.createElement("div");
         wrapper.appendChild(hostDiv);
 
+        const seededStart = Math.max(
+          startSec,
+          initialTargetSecRef.current ?? startSec
+        );
         const playerVars: Record<string, string | number> = {
           autoplay: 0,
           mute: 1,
@@ -288,7 +331,7 @@ function YouTubeVideoStage({
           iv_load_policy: 3,
           cc_load_policy: 0,
           fs: 0,
-          start: Math.floor(startSec),
+          start: Math.floor(seededStart),
         };
         if (
           typeof window !== "undefined" &&
@@ -318,6 +361,19 @@ function YouTubeVideoStage({
               event.target.mute();
               event.target.unloadModule?.("captions");
               event.target.unloadModule?.("cc");
+              const targetOnReady = Math.max(
+                startSec,
+                initialTargetSecRef.current ?? startSec
+              );
+              if (targetOnReady > Math.floor(seededStart) + 1) {
+                try {
+                  event.target.seekTo(targetOnReady, true);
+                  ytTimeRef.current = targetOnReady;
+                  lastSeekAtRef.current = performance.now();
+                } catch {
+                  undefined;
+                }
+              }
               if (!shouldPauseRef.current) {
                 event.target.playVideo();
               } else {
@@ -338,6 +394,7 @@ function YouTubeVideoStage({
                 return;
               }
               ytStateRef.current = nextState;
+              setYtState(nextState);
               if (stageRef.current) {
                 stageRef.current.dataset.ytState = String(nextState);
               }
@@ -405,6 +462,9 @@ function YouTubeVideoStage({
         }
         const state = player.getPlayerState();
         if (Number.isFinite(state)) {
+          if (ytStateRef.current !== state) {
+            setYtState(state);
+          }
           ytStateRef.current = state;
           if (shouldPauseRef.current && state === 1) {
             player.pauseVideo();
@@ -557,7 +617,8 @@ function YouTubeVideoStage({
     );
   }
 
-  const cropPausedChrome = !playing || paused || speedKmh < 0.5;
+  const cropPausedChrome =
+    !playing || paused || speedKmh < 0.5 || ytState === 0;
   const showWaitingPedal =
     !hasError && playerReady && !playing && shouldPause && !paused;
   const showLoading =
@@ -609,6 +670,14 @@ interface Html5VideoStageProps {
   paused: boolean;
 }
 
+function canSafelyPlayHtml5Video(video: HTMLVideoElement): boolean {
+  return (
+    !video.ended &&
+    (!Number.isFinite(video.duration) ||
+      video.currentTime < video.duration - 0.3)
+  );
+}
+
 function Html5VideoStage({
   resolvedSrc,
   routeName,
@@ -624,8 +693,12 @@ function Html5VideoStage({
   const smoothedRateRef = useRef<number>(1);
   const lastSeekAtRef = useRef<number>(-Infinity);
   const lastRateUpdateAtRef = useRef<number>(-Infinity);
+  const initialSeekDoneRef = useRef<boolean>(false);
+  const wasPausedRef = useRef<boolean>(false);
+  const retryCountRef = useRef<number>(0);
   const [hasError, setHasError] = useState(false);
   const [buffering, setBuffering] = useState(true);
+  const [metadataReady, setMetadataReady] = useState(false);
 
   const shouldPause = paused || speedKmh < 0.5;
   const shouldPauseRef = useRef(shouldPause);
@@ -633,11 +706,21 @@ function Html5VideoStage({
 
   useEffect(() => {
     setHasError(false);
-    setBuffering(true);
+    setBuffering(!shouldPauseRef.current);
+    setMetadataReady(false);
     smoothedRateRef.current = 1;
     lastSeekAtRef.current = -Infinity;
     lastRateUpdateAtRef.current = -Infinity;
+    initialSeekDoneRef.current = false;
+    wasPausedRef.current = false;
+    retryCountRef.current = 0;
   }, [resolvedSrc]);
+
+  useEffect(() => {
+    if (shouldPause) {
+      setBuffering(false);
+    }
+  }, [shouldPause]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -651,14 +734,30 @@ function Html5VideoStage({
     if (
       videoTargetSec !== null &&
       Number.isFinite(videoTargetSec) &&
-      video.readyState >= 2
+      video.readyState >= 1
     ) {
-      const duration = Number.isFinite(video.duration)
-        ? video.duration
-        : Infinity;
-      const clampedTarget = Math.max(0, Math.min(videoTargetSec, duration));
+      const duration = video.duration;
+      const maxClamped =
+        Number.isFinite(duration) && duration > 0.7
+          ? Math.min(videoTargetSec, duration - 0.35)
+          : videoTargetSec;
+      const clampedTarget = Math.max(0, maxClamped);
       drift = clampedTarget - video.currentTime;
-      if (
+      if (!initialSeekDoneRef.current) {
+        if (!video.seeking) {
+          initialSeekDoneRef.current = true;
+          if (Math.abs(clampedTarget - video.currentTime) > 0.5) {
+            try {
+              video.currentTime = clampedTarget;
+              lastSeekAtRef.current = now;
+              drift = 0;
+            } catch {
+              return;
+            }
+          }
+        }
+      } else if (
+        video.readyState >= 2 &&
         drift > 10.0 &&
         !video.seeking &&
         now - lastSeekAtRef.current > 6000
@@ -674,6 +773,7 @@ function Html5VideoStage({
     }
 
     if (shouldPause) {
+      wasPausedRef.current = true;
       if (!video.paused) {
         video.pause();
       }
@@ -684,27 +784,44 @@ function Html5VideoStage({
       Number.isFinite(videoPlaybackRate) && videoPlaybackRate > 0
         ? videoPlaybackRate
         : 1;
-    const driftCorrection = Math.max(0.55, Math.min(1.45, 1 + 0.12 * drift));
+    const driftCorrection = Math.max(0.55, Math.min(1.45, 1 + 0.1 * drift));
     const targetRate = Math.min(2.2, Math.max(0.25, rawRate * driftCorrection));
-    smoothedRateRef.current =
-      smoothedRateRef.current * 0.65 + targetRate * 0.35;
+    if (wasPausedRef.current) {
+      smoothedRateRef.current = targetRate;
+      wasPausedRef.current = false;
+      lastRateUpdateAtRef.current = -Infinity;
+    } else {
+      smoothedRateRef.current =
+        smoothedRateRef.current * 0.6 + targetRate * 0.4;
+    }
     const finalRate = Math.min(2.2, Math.max(0.25, smoothedRateRef.current));
 
     if (
-      Math.abs(video.playbackRate - finalRate) > 0.03 &&
-      now - lastRateUpdateAtRef.current >= 250
+      Math.abs(video.playbackRate - finalRate) > 0.025 &&
+      now - lastRateUpdateAtRef.current >= 200
     ) {
       video.playbackRate = finalRate;
       lastRateUpdateAtRef.current = now;
     }
 
-    if (video.paused && !video.seeking) {
+    const awaitingInitialSeek =
+      videoTargetSec !== null &&
+      Number.isFinite(videoTargetSec) &&
+      !initialSeekDoneRef.current;
+
+    if (
+      video.paused &&
+      !video.seeking &&
+      !awaitingInitialSeek &&
+      canSafelyPlayHtml5Video(video)
+    ) {
       void video.play().catch(() => undefined);
     }
   }, [
     resolvedSrc,
     hasError,
     buffering,
+    metadataReady,
     shouldPause,
     paused,
     speedKmh,
@@ -734,9 +851,32 @@ function Html5VideoStage({
         muted
         playsInline
         preload="auto"
-        onLoadedData={() => setBuffering(false)}
-        onCanPlay={() => setBuffering(false)}
-        onWaiting={() => setBuffering(true)}
+        onLoadedMetadata={() => setMetadataReady(true)}
+        onLoadedData={() => {
+          setMetadataReady(true);
+          setBuffering(false);
+        }}
+        onCanPlay={() => {
+          setMetadataReady(true);
+          setBuffering(false);
+        }}
+        onSeeked={() => {
+          setBuffering(false);
+          const video = videoRef.current;
+          if (
+            video &&
+            !shouldPauseRef.current &&
+            video.paused &&
+            canSafelyPlayHtml5Video(video)
+          ) {
+            void video.play().catch(() => undefined);
+          }
+        }}
+        onWaiting={() => {
+          if (!shouldPauseRef.current) {
+            setBuffering(true);
+          }
+        }}
         onPlaying={() => {
           setBuffering(false);
           if (shouldPauseRef.current) {
@@ -744,6 +884,15 @@ function Html5VideoStage({
           }
         }}
         onError={() => {
+          const video = videoRef.current;
+          if (video && retryCountRef.current < 1) {
+            retryCountRef.current += 1;
+            initialSeekDoneRef.current = false;
+            setMetadataReady(false);
+            setBuffering(!shouldPauseRef.current);
+            video.load();
+            return;
+          }
           setBuffering(false);
           setHasError(true);
         }}

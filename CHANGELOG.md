@@ -3,6 +3,16 @@
 Toutes les évolutions notables de **Veloway** sont documentées dans ce fichier.
 Ce projet suit la gestion de version sémantique ([SemVer](https://semver.org/lang/fr/)).
 
+## [1.1.0] - 2026-12-29
+
+### Vidéo 100 % locale 1080p · 60 fps pour tous les circuits & grand durcissement qualité
+- **Téléchargement 100 % local pour tous les circuits vidéo (YouTube inclus)** : bouton **« Télécharger en local »** disponible sur chaque circuit vidéo, avec installation automatique silencieuse de `yt-dlp` et `ffmpeg`/`ffprobe` dans `%LOCALAPPDATA%\Veloway\tools\` (zéro console Windows, support chemins accentués UTF-8, nettoyage automatique de l'ancien `video.mp4` après optimisation, `kill_on_drop`).
+- **Remux rapide intelligent 1080p · 60 fps** : sonde `ffprobe` automatique — si la vidéo est déjà en H.264 1080p 50–60 fps, simple remux `-c:v copy -movflags +faststart` en quelques secondes sans perte de qualité (décodage matériel Intel HD 530 < 5 % CPU), sinon transcodage 1080p 60 fps. Badges **« Local 60 fps »** sur l'accueil.
+- **Physique, pentes & vitesse vidéo** : suppression du blocage à `0 km/h` en forte pente à basse puissance (`MIN_PROPULSION_SPEED_MPS = 0.25`), lissage/désécrêtage complet des pentes Meisterlampe/GPX/YouTube (fin des pics `-25 %` à `0 m` et migration automatique des circuits déjà installés), vitesse filmée robuste aux arrêts du filmeur (médiane par segment), `D+ restant` cohérent avec l'hystérésis `1,5 m`, et téléchargement ZIP en streaming disque sans pic RAM.
+- **Stabilité Bluetooth / FTMS** : correction de `set_use_simulator` qui effaçait l'état des capteurs à chaque sauvegarde de réglages, reset `0 %` garanti après le test de résistance, replay automatique de la pente/ERG après reconnexion du home-trainer, coupure des scans HR pendant la sortie, fallback `2A63` (CPS) si `2AD2` se fige, priorité FTMS > CPS > nom > Garmin (`0x0087`), verrou fichier log Windows, et sauvegarde/déconnexion BLE propre à la fermeture de l'application.
+- **Pause, records & exports** : remise à zéro de `slope_limiter`, `speed_mps` et `power_3s_w` en pause (fin du coup de frein brutal à la reprise et de la puissance fantôme), persistance atomique avant vidage à la fin de sortie, records/fantômes réservés aux sorties complètes (avec départ fantôme aligné sur le checkpoint), reprise réelle au checkpoint (`resumeDistanceM`), récupération automatique d'un `profile.json` corrompu, et distances TCX corrigées sur reprise.
+- **Lecteur vidéo & ergonomie sans souris** : fin de la boucle `0:00 → fin` quand la vidéo se termine avant le GPS, calage initial exact avant `play()`, reprise sur erreur YouTube hors-ligne, déverrouillage après échec de téléchargement et réinstallation après suppression, bandeau **« Home-trainer déconnecté »** en sortie, vrais messages d'erreur Tauri affichés, focus clavier `Entrée` dans tous les modals, plein écran Tauri natif (`F`), masquage du curseur en roulant, et validation stricte de l'URL Homy.
+
 ## [1.0.5] - 2026-12-29
 
 ### Synchronisation vidéo sans retour arrière, stabilité FTMS & roue libre affinée

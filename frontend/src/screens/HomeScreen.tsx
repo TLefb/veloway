@@ -2,6 +2,7 @@ import { useId, useMemo, useState } from "react";
 import { resolveMediaUrl } from "../api/client";
 import { ElevationProfile } from "../components/ElevationProfile";
 import {
+  CheckIcon,
   CloseIcon,
   DownloadIcon,
   MountainIcon,
@@ -486,7 +487,7 @@ export function HomeScreen({
                 <div className="update-banner-progress">
                   <progress
                     value={
-                      updateProgress
+                      updateProgress && updateProgress.totalBytes !== null
                         ? Math.max(0, Math.min(100, updateProgress.progressPct))
                         : undefined
                     }
@@ -495,7 +496,9 @@ export function HomeScreen({
                   />
                   <span className="update-banner-progress-text tabular">
                     {updateProgress
-                      ? `${updateProgress.message} (${Math.round(updateProgress.progressPct)} %)`
+                      ? updateProgress.totalBytes !== null
+                        ? `${updateProgress.message} (${Math.round(updateProgress.progressPct)} %)`
+                        : updateProgress.message
                       : "Téléchargement de la mise à jour…"}
                   </span>
                 </div>
@@ -588,6 +591,21 @@ export function HomeScreen({
                     <RoadIcon size={14} />
                     {formatVisualModeLabel(featuredRoute.visualMode)}
                   </span>
+                  {featuredRoute.visualMode === "video" &&
+                    featuredRoute.videoOptimized60fps && (
+                      <span className="tag-chip tag-chip--local-optimal">
+                        <CheckIcon size={12} />
+                        Local 60 fps
+                      </span>
+                    )}
+                  {featuredRoute.visualMode === "video" &&
+                    featuredRoute.videoCachedLocal &&
+                    !featuredRoute.videoOptimized60fps && (
+                      <span className="tag-chip tag-chip--local">
+                        <CheckIcon size={12} />
+                        Local
+                      </span>
+                    )}
                 </div>
               </div>
 
@@ -1072,6 +1090,21 @@ export function HomeScreen({
                         <span className="tag-chip tag-chip--dark">
                           {formatVisualModeLabel(route.visualMode)}
                         </span>
+                        {route.visualMode === "video" &&
+                          route.videoOptimized60fps && (
+                            <span className="tag-chip tag-chip--local-optimal">
+                              <CheckIcon size={12} />
+                              Local 60 fps
+                            </span>
+                          )}
+                        {route.visualMode === "video" &&
+                          route.videoCachedLocal &&
+                          !route.videoOptimized60fps && (
+                            <span className="tag-chip tag-chip--local">
+                              <CheckIcon size={12} />
+                              Local
+                            </span>
+                          )}
                         {route.resumeDistanceM !== null &&
                           route.resumeDistanceM >= 300 && (
                             <span className="tag-chip tag-chip--gold tabular">

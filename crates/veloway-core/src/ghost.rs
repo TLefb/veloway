@@ -2,6 +2,16 @@ use crate::physics::CyclingPhysics;
 use crate::route::sample_at_distance;
 use crate::types::{GhostConfig, RideRecord, RideSample, RoutePoint};
 
+pub const FULL_RIDE_PB_START_LIMIT_M: f64 = 100.0;
+
+fn normalize_zero(v: f64) -> f64 {
+    if v == 0.0 || v.abs() < 1e-9 {
+        0.0
+    } else {
+        v
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct GhostStatus {
     pub ghost_distance_m: Option<f64>,
@@ -37,26 +47,47 @@ impl Default for GhostTracker {
 
 impl GhostTracker {
     pub fn new(config: GhostConfig, personal_best: Option<&RideRecord>) -> Self {
+        Self::new_with_start_distance(config, personal_best, 0.0)
+    }
+
+    pub fn new_with_start_distance(
+        config: GhostConfig,
+        personal_best: Option<&RideRecord>,
+        start_distance_m: f64,
+    ) -> Self {
+        let start_dist = if start_distance_m.is_finite() {
+            start_distance_m.max(0.0)
+        } else {
+            0.0
+        };
         match config {
             GhostConfig::None => Self {
                 mode: GhostModeState::Disabled,
             },
-            GhostConfig::PersonalBest => match personal_best {
-                Some(record) if !record.samples.is_empty() => Self {
-                    mode: GhostModeState::PersonalBest {
-                        samples: record.samples.clone(),
-                    },
-                },
-                _ => Self {
-                    mode: GhostModeState::Disabled,
-                },
-            },
+            GhostConfig::PersonalBest => {
+                if start_dist >= FULL_RIDE_PB_START_LIMIT_M {
+                    Self {
+                        mode: GhostModeState::Disabled,
+                    }
+                } else {
+                    match personal_best {
+                        Some(record) if !record.samples.is_empty() => Self {
+                            mode: GhostModeState::PersonalBest {
+                                samples: record.samples.clone(),
+                            },
+                        },
+                        _ => Self {
+                            mode: GhostModeState::Disabled,
+                        },
+                    }
+                }
+            }
             GhostConfig::Pacer { target_watts } => Self {
                 mode: GhostModeState::Pacer {
                     target_watts: target_watts.clamp(50.0, 600.0),
-                    distance_m: 0.0,
+                    distance_m: start_dist,
                     speed_mps: 0.0,
-                    timeline: vec![(0.0, 0.0)],
+                    timeline: vec![(0.0, start_dist)],
                 },
             },
         }
@@ -75,10 +106,14 @@ impl GhostTracker {
         match &mut self.mode {
             GhostModeState::Disabled => GhostStatus::default(),
             GhostModeState::PersonalBest { samples } => {
+                let last_sample_elapsed = samples.last().map(|s| s.elapsed_sec).unwrap_or(0.0);
                 let ghost_dist = interpolate_distance_at_time(samples, rider_elapsed_sec);
-                let ghost_time_at_rider_dist =
-                    interpolate_time_at_distance(samples, rider_distance_m);
-                let delta = ghost_time_at_rider_dist.map(|gt| rider_elapsed_sec - gt);
+                let delta = if rider_elapsed_sec > last_sample_elapsed {
+                    None
+                } else {
+                    interpolate_time_at_distance(samples, rider_distance_m)
+                        .map(|gt| normalize_zero(rider_elapsed_sec - gt))
+                };
                 GhostStatus {
                     ghost_distance_m: Some(ghost_dist.min(route_total_m)),
                     ghost_delta_sec: delta,
@@ -105,10 +140,10 @@ impl GhostTracker {
 
                 let delta = if rider_distance_m <= *distance_m {
                     interpolate_pair_time_at_distance(timeline, rider_distance_m)
-                        .map(|pacer_t| rider_elapsed_sec - pacer_t)
+                        .map(|pacer_t| normalize_zero(rider_elapsed_sec - pacer_t))
                 } else {
                     let ref_speed = speed_mps.max(1.5);
-                    Some((*distance_m - rider_distance_m) / ref_speed)
+                    Some(normalize_zero((*distance_m - rider_distance_m) / ref_speed))
                 };
 
                 GhostStatus {
@@ -291,5 +326,74 @@ mod tests {
         let ghost_dist = last.ghost_distance_m.expect("pacer dist");
         assert!(ghost_dist > 190.0);
         assert!(last.ghost_delta_sec.expect("delta") > 0.0);
+    }
+
+    #[test]
+    fn personal_best_returns_none_after_last_sample_and_disables_on_checkpoint() {
+        let pb = RideRecord {
+            id: "r1".to_string(),
+            route_id: "test".to_string(),
+            route_name: "Test".to_string(),
+            started_at_iso: "2026-01-01T00:00:00Z".to_string(),
+            duration_sec: 100.0,
+            distance_m: 1000.0,
+            elevation_gain_m: 0.0,
+            avg_speed_kmh: 36.0,
+            avg_power_w: 200.0,
+            max_power_w: 220.0,
+            avg_hr_bpm: None,
+            max_hr_bpm: None,
+            is_personal_best: true,
+            previous_best_sec: None,
+            samples: (0..=100)
+                .map(|s| RideSample {
+                    elapsed_sec: s as f64,
+                    distance_m: (s as f64) * 10.0,
+                    speed_kmh: 36.0,
+                    power_w: 200.0,
+                    cadence_rpm: 85.0,
+                    heart_rate_bpm: None,
+                    grade_pct: 0.0,
+                    altitude_m: 100.0,
+                })
+                .collect(),
+            normalized_power_w: 200.0,
+            kilojoules: 20.0,
+            avg_cadence_rpm: 85.0,
+            hr_zone_sec: [0.0; 5],
+            workout_name: None,
+            paused_sec: 0.0,
+            pause_count: 0,
+        };
+
+        let route = flat_route(20_000.0);
+        let physics = CyclingPhysics::default();
+        let mut tracker = GhostTracker::new(GhostConfig::PersonalBest, Some(&pb));
+
+        let tied = tracker.step(0.1, 40.0, 400.0, &route, &physics);
+        let tied_delta = tied.ghost_delta_sec.expect("tied delta");
+        assert_eq!(tied_delta, 0.0);
+        assert!(tied_delta.is_sign_positive());
+
+        let past_end = tracker.step(0.1, 125.0, 900.0, &route, &physics);
+        assert_eq!(past_end.ghost_delta_sec, None);
+
+        let mut checkpoint_pb =
+            GhostTracker::new_with_start_distance(GhostConfig::PersonalBest, Some(&pb), 10_000.0);
+        let disabled = checkpoint_pb.step(0.1, 10.0, 10_100.0, &route, &physics);
+        assert_eq!(disabled, GhostStatus::default());
+
+        let mut checkpoint_pacer = GhostTracker::new_with_start_distance(
+            GhostConfig::Pacer {
+                target_watts: 220.0,
+            },
+            None,
+            10_000.0,
+        );
+        let pacer_status = checkpoint_pacer.step(1.0, 1.0, 10_005.0, &route, &physics);
+        assert!(
+            pacer_status.ghost_distance_m.expect("pacer dist") >= 10_000.0,
+            "checkpoint pacer must start at 10_000m"
+        );
     }
 }

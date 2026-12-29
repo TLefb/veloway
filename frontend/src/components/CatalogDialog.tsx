@@ -16,6 +16,7 @@ import type {
   RouteSummary,
   WorkoutPreset,
 } from "../types";
+import { extractErrorMessage } from "../utils/errors";
 import {
   formatDifficultyLabel,
   formatDistanceKm,
@@ -37,6 +38,7 @@ interface CatalogDialogProps {
   onClose: () => void;
   onRouteAdded: (route: RouteSummary) => void;
   onWorkoutImported?: (workout: WorkoutPreset) => void;
+  onDownloadError?: (catalogId: string, message: string) => void;
 }
 
 type CatalogTab = "catalog" | "add-video" | "workouts";
@@ -259,6 +261,7 @@ export function CatalogDialog({
   onClose,
   onRouteAdded,
   onWorkoutImported,
+  onDownloadError,
 }: CatalogDialogProps) {
   const { dialogRef, dialogProps } = useModalDialog({ open, onClose });
   const titleId = useId();
@@ -274,6 +277,7 @@ export function CatalogDialog({
   const zwoInputRef = useRef<HTMLInputElement | null>(null);
   const copyTimersRef = useRef<Record<string, number>>({});
   const lastAnnouncementRef = useRef<string>("");
+  const activeSessionDownloadsRef = useRef<Set<string>>(new Set());
 
   const [activeTab, setActiveTab] = useState<CatalogTab>("catalog");
   const [catalogFilter, setCatalogFilter] = useState<CatalogFilter>("tous");
@@ -301,6 +305,7 @@ export function CatalogDialog({
       return;
     }
     let cancelled = false;
+    activeSessionDownloadsRef.current = new Set();
     setLoading(true);
     setErrorMsg(null);
     setCatalogFilter("tous");
@@ -320,9 +325,7 @@ export function CatalogDialog({
       .catch((err: unknown) => {
         if (!cancelled) {
           setErrorMsg(
-            err instanceof Error
-              ? err.message
-              : "Impossible de charger le catalogue."
+            extractErrorMessage(err, "Impossible de charger le catalogue.")
           );
         }
       })
@@ -336,6 +339,17 @@ export function CatalogDialog({
       cancelled = true;
     };
   }, [open]);
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    for (const [id, progress] of Object.entries(downloads)) {
+      if (progress.status === "downloading" || progress.status === "extracting") {
+        activeSessionDownloadsRef.current.add(id);
+      }
+    }
+  }, [open, downloads]);
 
   const searchTokens = useMemo(() => {
     const normalized = normalizeSearchText(searchQuery);
@@ -424,9 +438,7 @@ export function CatalogDialog({
       onWorkoutImported?.(imported);
     } catch (err: unknown) {
       setZwoError(
-        err instanceof Error
-          ? err.message
-          : "Impossible d'importer cette séance .zwo."
+        extractErrorMessage(err, "Impossible d'importer cette séance .zwo.")
       );
     } finally {
       setZwoImporting(false);
@@ -466,6 +478,7 @@ export function CatalogDialog({
   };
 
   const handleInstall = async (entry: CatalogEntry) => {
+    activeSessionDownloadsRef.current.add(entry.id);
     setInstallingIds((prev) => ({ ...prev, [entry.id]: true }));
     setErrorMsg(null);
     try {
@@ -477,11 +490,13 @@ export function CatalogDialog({
       );
       onRouteAdded(created);
     } catch (err: unknown) {
-      setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : "Échec du téléchargement du parcours."
+      activeSessionDownloadsRef.current.delete(entry.id);
+      const message = extractErrorMessage(
+        err,
+        "Échec du téléchargement du parcours."
       );
+      setErrorMsg(message);
+      onDownloadError?.(entry.id, message);
     } finally {
       setInstallingIds((prev) => ({ ...prev, [entry.id]: false }));
     }
@@ -583,6 +598,7 @@ export function CatalogDialog({
             tabIndex={activeTab === "catalog" ? 0 : -1}
             className="modal-tab"
             onClick={() => setActiveTab("catalog")}
+            data-autofocus="true"
             autoFocus
           >
             Catalogue gratuit
@@ -753,7 +769,9 @@ export function CatalogDialog({
                           progress?.status === "downloading" ||
                           progress?.status === "extracting";
                         const isInstalled =
-                          entry.installed || progress?.status === "ready";
+                          entry.installed ||
+                          (activeSessionDownloadsRef.current.has(entry.id) &&
+                            progress?.status === "ready");
                         const codecInfo = getCodecBadge(entry);
 
                         return (

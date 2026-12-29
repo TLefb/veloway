@@ -179,3 +179,30 @@ export function formatCompassHeading(bearingDeg: number): string {
   const idx = Math.round(normalized / 45) % 8;
   return dirs[idx] ?? "N";
 }
+
+export function isValidRemoteDebugUrl(
+  rawUrl: string | null | undefined
+): boolean {
+  const trimmed = (rawUrl ?? "").trim();
+  if (!trimmed) {
+    return false;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:") {
+      return parsed.hostname.length > 0;
+    }
+    if (parsed.protocol === "http:") {
+      const host = parsed.hostname.toLowerCase();
+      return (
+        host === "127.0.0.1" ||
+        host === "localhost" ||
+        host === "::1" ||
+        host === "[::1]"
+      );
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}

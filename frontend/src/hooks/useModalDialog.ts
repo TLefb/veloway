@@ -4,16 +4,20 @@ export interface UseModalDialogOptions {
   open: boolean;
   onClose: () => void;
   lightDismiss?: boolean;
+  preventClose?: boolean;
 }
 
 export function useModalDialog({
   open,
   onClose,
   lightDismiss = true,
+  preventClose = false,
 }: UseModalDialogOptions) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const preventCloseRef = useRef(preventClose);
+  preventCloseRef.current = preventClose;
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -23,6 +27,10 @@ export function useModalDialog({
 
     if (open && !dialog.open) {
       dialog.showModal();
+      const target = dialog.querySelector<HTMLElement>("[data-autofocus]");
+      if (target && !target.hasAttribute("disabled")) {
+        target.focus({ preventScroll: true });
+      }
     } else if (!open && dialog.open) {
       dialog.close();
     }
@@ -34,17 +42,31 @@ export function useModalDialog({
       return;
     }
 
+    const handleCancel = (event: Event) => {
+      if (preventCloseRef.current) {
+        event.preventDefault();
+      }
+    };
+
     const handleClose = () => {
+      if (preventCloseRef.current) {
+        if (!dialog.open) {
+          dialog.showModal();
+        }
+        return;
+      }
       dialog.returnValue = "";
       onCloseRef.current();
     };
 
+    dialog.addEventListener("cancel", handleCancel);
     dialog.addEventListener("close", handleClose);
 
     let cleanupFallback: (() => void) | undefined;
 
     if (
       lightDismiss &&
+      !preventClose &&
       typeof HTMLDialogElement !== "undefined" &&
       !("closedBy" in HTMLDialogElement.prototype)
     ) {
@@ -65,7 +87,12 @@ export function useModalDialog({
       };
 
       const handlePointerUp = (event: PointerEvent) => {
-        if (pressedOutside && isOutside(event) && dialog.open) {
+        if (
+          !preventCloseRef.current &&
+          pressedOutside &&
+          isOutside(event) &&
+          dialog.open
+        ) {
           dialog.close();
         }
         pressedOutside = false;
@@ -81,16 +108,19 @@ export function useModalDialog({
     }
 
     return () => {
+      dialog.removeEventListener("cancel", handleCancel);
       dialog.removeEventListener("close", handleClose);
       if (cleanupFallback) {
         cleanupFallback();
       }
     };
-  }, [lightDismiss]);
+  }, [lightDismiss, preventClose]);
 
-  const dialogProps: Record<string, string> = lightDismiss
-    ? { closedby: "any" }
-    : { closedby: "closerequest" };
+  const dialogProps: Record<string, string> = preventClose
+    ? { closedby: "none" }
+    : lightDismiss
+      ? { closedby: "any" }
+      : { closedby: "closerequest" };
 
   return { dialogRef, dialogProps };
 }
