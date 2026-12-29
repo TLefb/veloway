@@ -450,7 +450,7 @@ mod tests {
         };
 
         let partial = make("partial", 5_000.0, 600.0);
-        assert!(select_best_ride(&[partial.clone()], "col-test", 10_000.0).is_none());
+        assert!(select_best_ride(std::slice::from_ref(&partial), "col-test", 10_000.0).is_none());
 
         let slow_complete = make("complete-slow", 9_900.0, 1_800.0);
         let fast_complete = make("complete-fast", 10_000.0, 1_500.0);
