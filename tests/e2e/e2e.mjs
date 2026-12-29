@@ -90,6 +90,7 @@ const serverProc = spawn(
     "--data-dir",
     dataDir,
     "--simulator",
+    "--no-preload",
     "--static-dir",
     frontendDist,
   ],
@@ -616,6 +617,40 @@ try {
     .click();
   await page.getByRole("button", { name: /^Tous/i }).click();
   await page.waitForTimeout(200);
+
+  const bgPreloadPromise = fetch(`${baseUrl}/api/routes/${landesRoute.id}/cache-video`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({}),
+  }).catch(() => null);
+  await page.locator(".preload-banner").waitFor({ state: "visible", timeout: 10000 });
+  const preloadBannerText = (await page.locator(".preload-banner").textContent()) || "";
+  assert(
+    preloadBannerText.includes("Préparation locale") && preloadBannerText.includes("Landes de Gascogne"),
+    `Expected Home preload banner to display active route, got: ${preloadBannerText}`
+  );
+  await page
+    .locator("li.route-card", { hasText: "Landes de Gascogne" })
+    .locator(".tag-chip--preparing")
+    .waitFor({ state: "visible", timeout: 10000 });
+  await page
+    .locator("li.route-card", { hasText: "Landes de Gascogne" })
+    .locator(".route-card-body")
+    .click();
+  await page.waitForSelector("dialog[open]");
+  const bgStartBtn = page
+    .locator("dialog[open]")
+    .getByRole("button", { name: /Démarrer la sortie/i });
+  assert(
+    await bgStartBtn.isEnabled(),
+    "Start ride button must remain enabled when route is already preparing in background"
+  );
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(150);
+  await fetch(`${baseUrl}/api/routes/${landesRoute.id}/cancel-video`, { method: "POST" });
+  await bgPreloadPromise;
+  await page.locator(".preload-banner").waitFor({ state: "hidden", timeout: 10000 });
+  console.log(`HOME_PRELOAD_BANNER_OK: "${preloadBannerText.trim()}"`);
 
   await page
     .locator("li.route-card", { hasText: "Landes de Gascogne" })
