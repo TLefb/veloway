@@ -5,6 +5,8 @@ import type {
   UpdateProgress,
   UserProfile,
 } from "../types";
+import { extractErrorMessage } from "../utils/errors";
+import { isValidRemoteDebugUrl } from "../utils/format";
 import { CloseIcon, DownloadIcon } from "./Icons";
 
 const DEFAULT_REMOTE_DEBUG_URL = "https://veloway.homylab.dev/v1/telemetry";
@@ -26,6 +28,40 @@ interface SettingsDialogProps {
   onSave: (profile: UserProfile) => Promise<void>;
 }
 
+interface NumericFieldsDraft {
+  weightKg: string;
+  bikeWeightKg: string;
+  maxHr: string;
+  ftpWatts: string;
+  weeklyGoalKm: string;
+}
+
+function buildNumericDraft(source: UserProfile): NumericFieldsDraft {
+  return {
+    weightKg: String(source.weightKg),
+    bikeWeightKg: String(source.bikeWeightKg),
+    maxHr: String(source.maxHr),
+    ftpWatts: String(source.ftpWatts ?? 200),
+    weeklyGoalKm: String(source.weeklyGoalKm ?? 80),
+  };
+}
+
+function parseNumberField(
+  raw: string,
+  min: number,
+  max: number
+): number | null {
+  const normalized = raw.trim().replace(",", ".");
+  if (!normalized) {
+    return null;
+  }
+  const value = Number(normalized);
+  if (!Number.isFinite(value) || value < min || value > max) {
+    return null;
+  }
+  return value;
+}
+
 export function SettingsDialog({
   open,
   profile,
@@ -42,7 +78,11 @@ export function SettingsDialog({
   onClose,
   onSave,
 }: SettingsDialogProps) {
-  const { dialogRef, dialogProps } = useModalDialog({ open, onClose });
+  const { dialogRef, dialogProps } = useModalDialog({
+    open,
+    onClose,
+    preventClose: installingUpdate,
+  });
   const titleId = useId();
   const riderNameId = useId();
   const weightId = useId();
@@ -72,12 +112,16 @@ export function SettingsDialog({
   });
 
   const [draft, setDraft] = useState<UserProfile>(() => normalizeDraft(profile));
+  const [numDraft, setNumDraft] = useState<NumericFieldsDraft>(() =>
+    buildNumericDraft(profile)
+  );
   const [showRemoteToken, setShowRemoteToken] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) {
       setDraft(normalizeDraft(profile));
+      setNumDraft(buildNumericDraft(profile));
       setShowRemoteToken(false);
       setErrorMsg(null);
     }
@@ -85,13 +129,69 @@ export function SettingsDialog({
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
+    if (installingUpdate) {
+      return;
+    }
     setErrorMsg(null);
+
+    const trimmedName = draft.riderName.trim();
+    if (!trimmedName) {
+      setErrorMsg("Veuillez renseigner votre prénom.");
+      return;
+    }
+
+    const weightKg = parseNumberField(numDraft.weightKg, 35, 180);
+    if (weightKg === null) {
+      setErrorMsg("Le poids du cycliste doit être compris entre 35 et 180 kg.");
+      return;
+    }
+    const bikeWeightKg = parseNumberField(numDraft.bikeWeightKg, 4, 25);
+    if (bikeWeightKg === null) {
+      setErrorMsg("Le poids du vélo doit être compris entre 4 et 25 kg.");
+      return;
+    }
+    const maxHr = parseNumberField(numDraft.maxHr, 120, 220);
+    if (maxHr === null) {
+      setErrorMsg(
+        "La fréquence cardiaque maximale doit être comprise entre 120 et 220 bpm."
+      );
+      return;
+    }
+    const ftpWatts = parseNumberField(numDraft.ftpWatts, 80, 500);
+    if (ftpWatts === null) {
+      setErrorMsg("La FTP doit être comprise entre 80 et 500 W.");
+      return;
+    }
+    const weeklyGoalKm = parseNumberField(numDraft.weeklyGoalKm, 10, 500);
+    if (weeklyGoalKm === null) {
+      setErrorMsg(
+        "L'objectif hebdomadaire doit être compris entre 10 et 500 km."
+      );
+      return;
+    }
+
+    const remoteEnabled = Boolean(draft.remoteDebugEnabled);
+    const trimmedRemoteUrl = (draft.remoteDebugUrl ?? "").trim();
+    if (remoteEnabled && !isValidRemoteDebugUrl(trimmedRemoteUrl)) {
+      setErrorMsg(
+        "L'URL du collecteur Homy doit utiliser HTTPS (ou HTTP local : 127.0.0.1, localhost, [::1])."
+      );
+      return;
+    }
+
     try {
       await onSave({
         ...draft,
-        remoteDebugEnabled: Boolean(draft.remoteDebugEnabled),
-        remoteDebugUrl:
-          (draft.remoteDebugUrl ?? "").trim() || DEFAULT_REMOTE_DEBUG_URL,
+        riderName: trimmedName,
+        weightKg,
+        bikeWeightKg,
+        maxHr: Math.round(maxHr),
+        ftpWatts: Math.round(ftpWatts),
+        weeklyGoalKm: Math.round(weeklyGoalKm),
+        remoteDebugEnabled: remoteEnabled,
+        remoteDebugUrl: remoteEnabled
+          ? trimmedRemoteUrl
+          : trimmedRemoteUrl || DEFAULT_REMOTE_DEBUG_URL,
         remoteDebugToken: (draft.remoteDebugToken ?? "").trim(),
         streetViewProvider: profile.streetViewProvider,
         googleStreetViewApiKey: profile.googleStreetViewApiKey,
@@ -99,9 +199,7 @@ export function SettingsDialog({
       onClose();
     } catch (err: unknown) {
       setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : "Impossible d'enregistrer les réglages."
+        extractErrorMessage(err, "Impossible d'enregistrer les réglages.")
       );
     }
   };
@@ -126,6 +224,7 @@ export function SettingsDialog({
           <button
             type="button"
             className="icon-btn"
+            disabled={installingUpdate}
             onClick={onClose}
             aria-label="Fermer les réglages"
           >
@@ -154,6 +253,7 @@ export function SettingsDialog({
                     setDraft({ ...draft, riderName: e.target.value })
                   }
                   required
+                  data-autofocus="true"
                   autoFocus
                 />
               </div>
@@ -166,9 +266,9 @@ export function SettingsDialog({
                   min={35}
                   max={180}
                   step={0.5}
-                  value={draft.weightKg}
+                  value={numDraft.weightKg}
                   onChange={(e) =>
-                    setDraft({ ...draft, weightKg: Number(e.target.value) })
+                    setNumDraft({ ...numDraft, weightKg: e.target.value })
                   }
                   required
                 />
@@ -182,9 +282,9 @@ export function SettingsDialog({
                   min={4}
                   max={25}
                   step={0.5}
-                  value={draft.bikeWeightKg}
+                  value={numDraft.bikeWeightKg}
                   onChange={(e) =>
-                    setDraft({ ...draft, bikeWeightKg: Number(e.target.value) })
+                    setNumDraft({ ...numDraft, bikeWeightKg: e.target.value })
                   }
                   required
                 />
@@ -198,9 +298,9 @@ export function SettingsDialog({
                   min={120}
                   max={220}
                   step={1}
-                  value={draft.maxHr}
+                  value={numDraft.maxHr}
                   onChange={(e) =>
-                    setDraft({ ...draft, maxHr: Number(e.target.value) })
+                    setNumDraft({ ...numDraft, maxHr: e.target.value })
                   }
                   required
                 />
@@ -214,9 +314,9 @@ export function SettingsDialog({
                   min={80}
                   max={500}
                   step={5}
-                  value={draft.ftpWatts}
+                  value={numDraft.ftpWatts}
                   onChange={(e) =>
-                    setDraft({ ...draft, ftpWatts: Number(e.target.value) })
+                    setNumDraft({ ...numDraft, ftpWatts: e.target.value })
                   }
                   required
                 />
@@ -233,11 +333,11 @@ export function SettingsDialog({
                   min={10}
                   max={500}
                   step={5}
-                  value={draft.weeklyGoalKm}
+                  value={numDraft.weeklyGoalKm}
                   onChange={(e) =>
-                    setDraft({
-                      ...draft,
-                      weeklyGoalKm: Number(e.target.value),
+                    setNumDraft({
+                      ...numDraft,
+                      weeklyGoalKm: e.target.value,
                     })
                   }
                   required
@@ -346,7 +446,7 @@ export function SettingsDialog({
                   <div className="update-banner-progress">
                     <progress
                       value={
-                        updateProgress
+                        updateProgress && updateProgress.totalBytes !== null
                           ? Math.max(
                               0,
                               Math.min(100, updateProgress.progressPct)
@@ -358,7 +458,9 @@ export function SettingsDialog({
                     />
                     <span className="update-banner-progress-text tabular">
                       {updateProgress
-                        ? `${updateProgress.message} (${Math.round(updateProgress.progressPct)} %)`
+                        ? updateProgress.totalBytes !== null
+                          ? `${updateProgress.message} (${Math.round(updateProgress.progressPct)} %)`
+                          : updateProgress.message
                         : "Téléchargement de la mise à jour…"}
                     </span>
                   </div>
@@ -476,10 +578,19 @@ export function SettingsDialog({
         </div>
 
         <div className="modal-footer">
-          <button type="button" className="btn btn--secondary" onClick={onClose}>
+          <button
+            type="button"
+            className="btn btn--secondary"
+            disabled={installingUpdate}
+            onClick={onClose}
+          >
             Annuler
           </button>
-          <button type="submit" className="btn btn--primary" disabled={saving}>
+          <button
+            type="submit"
+            className="btn btn--primary"
+            disabled={saving || installingUpdate}
+          >
             {saving ? "Enregistrement…" : "Enregistrer les réglages"}
           </button>
         </div>

@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ElevationProfile } from "../components/ElevationProfile";
 import { DownloadIcon, TrophyIcon } from "../components/Icons";
 import type { ProfilePreviewPoint, RideRecord } from "../types";
+import { extractErrorMessage } from "../utils/errors";
 import {
   formatDateFr,
   formatDistanceKm,
@@ -32,10 +33,45 @@ export function SummaryScreen({
   onExportRide,
   onBackHome,
 }: SummaryScreenProps) {
+  const backHomeBtnRef = useRef<HTMLButtonElement | null>(null);
   const [exportingFormat, setExportingFormat] = useState<"gpx" | "tcx" | null>(
     null
   );
   const [exportError, setExportError] = useState<string | null>(null);
+
+  useEffect(() => {
+    backHomeBtnRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) {
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onBackHome();
+      } else if (
+        event.key === "Enter" &&
+        !target?.closest("button, a, [role='button']")
+      ) {
+        event.preventDefault();
+        onBackHome();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [onBackHome]);
 
   const improvementSec =
     record.isPersonalBest && record.previousBestSec !== null
@@ -63,9 +99,7 @@ export function SummaryScreen({
       await onExportRide(record.id, format);
     } catch (err: unknown) {
       setExportError(
-        err instanceof Error
-          ? err.message
-          : "Impossible d'exporter le fichier de sortie."
+        extractErrorMessage(err, "Impossible d'exporter le fichier de sortie.")
       );
     } finally {
       setExportingFormat(null);
@@ -256,6 +290,7 @@ export function SummaryScreen({
           </div>
 
           <button
+            ref={backHomeBtnRef}
             type="button"
             className="btn btn--primary btn--large"
             onClick={onBackHome}

@@ -2,7 +2,8 @@ import { useEffect, useId, useRef, useState } from "react";
 import { velowayApi } from "../api/client";
 import { useModalDialog } from "../hooks/useModalDialog";
 import type { DebugLogSnapshot, SensorState, UserProfile } from "../types";
-import { getHrZoneColor } from "../utils/format";
+import { extractErrorMessage } from "../utils/errors";
+import { getHrZoneColor, isValidRemoteDebugUrl } from "../utils/format";
 import {
   BikeIcon,
   BluetoothIcon,
@@ -93,6 +94,7 @@ export function SensorDialog({
   const [testConfirmed, setTestConfirmed] = useState(false);
   const [scanningPending, setScanningPending] = useState(false);
   const [togglingSimulator, setTogglingSimulator] = useState(false);
+  const [confirmSimSwitch, setConfirmSimSwitch] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [debugSnapshot, setDebugSnapshot] = useState<DebugLogSnapshot | null>(
     null
@@ -107,6 +109,7 @@ export function SensorDialog({
     if (!open) {
       setErrorMsg(null);
       setTestConfirmed(false);
+      setConfirmSimSwitch(false);
       setDebugExpanded(false);
       setDebugCopied(false);
       setDebugLoading(false);
@@ -200,9 +203,10 @@ export function SensorDialog({
       }, 3000);
     } catch (err: unknown) {
       setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : "Impossible d'envoyer le test de résistance au home-trainer."
+        extractErrorMessage(
+          err,
+          "Impossible d'envoyer le test de résistance au home-trainer."
+        )
       );
     } finally {
       setTestingResistance(false);
@@ -216,9 +220,10 @@ export function SensorDialog({
       await onScan();
     } catch (err: unknown) {
       setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : "Impossible de relancer la recherche Bluetooth."
+        extractErrorMessage(
+          err,
+          "Impossible de relancer la recherche Bluetooth."
+        )
       );
     } finally {
       setScanningPending(false);
@@ -232,9 +237,7 @@ export function SensorDialog({
       await onToggleSimulator(enabled);
     } catch (err: unknown) {
       setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : "Impossible de modifier le mode simulateur."
+        extractErrorMessage(err, "Impossible de modifier le mode simulateur.")
       );
     } finally {
       setTogglingSimulator(false);
@@ -267,9 +270,7 @@ export function SensorDialog({
       }
     } catch (err: unknown) {
       setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : "Impossible de lire le journal de diagnostic."
+        extractErrorMessage(err, "Impossible de lire le journal de diagnostic.")
       );
     } finally {
       setDebugLoading(false);
@@ -289,9 +290,7 @@ export function SensorDialog({
       setDebugSnapshot(snapshot);
     } catch (err: unknown) {
       setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : "Impossible de lire le journal de diagnostic."
+        extractErrorMessage(err, "Impossible de lire le journal de diagnostic.")
       );
     } finally {
       setDebugLoading(false);
@@ -515,9 +514,53 @@ export function SensorDialog({
               className="switch-input"
               checked={sensors.simulatorActive}
               disabled={togglingSimulator}
-              onChange={(e) => void handleToggleSimulator(e.target.checked)}
+              onChange={(e) => {
+                const nextEnabled = e.target.checked;
+                if (
+                  nextEnabled &&
+                  !sensors.simulatorActive &&
+                  (sensors.trainerConnected || sensors.hrConnected)
+                ) {
+                  setConfirmSimSwitch(true);
+                  return;
+                }
+                setConfirmSimSwitch(false);
+                void handleToggleSimulator(nextEnabled);
+              }}
             />
           </div>
+
+          {confirmSimSwitch &&
+            !sensors.simulatorActive &&
+            (sensors.trainerConnected || sensors.hrConnected) && (
+              <div role="alert" className="inline-warning sensor-sim-confirm">
+                <span>
+                  Un capteur Bluetooth est actuellement connecté. Activer le mode
+                  simulateur le déconnectera.
+                </span>
+                <div className="sensor-sim-confirm-actions">
+                  <button
+                    type="button"
+                    className="btn btn--primary btn--compact"
+                    disabled={togglingSimulator}
+                    onClick={() => {
+                      setConfirmSimSwitch(false);
+                      void handleToggleSimulator(true);
+                    }}
+                  >
+                    Confirmer le simulateur
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn--ghost btn--compact"
+                    disabled={togglingSimulator}
+                    onClick={() => setConfirmSimSwitch(false)}
+                  >
+                    Annuler
+                  </button>
+                </div>
+              </div>
+            )}
 
           <p className="sensor-tip-box">
             Pédalez 2 tours de pédalier pour réveiller votre Tacx Flux 2 et humidifiez les électrodes du Polar H10 avant de lancer la recherche.
@@ -532,12 +575,13 @@ export function SensorDialog({
                 <span className="sensor-debug-title">
                   Journal de diagnostic (BLE &amp; physique)
                 </span>
-                {profile.remoteDebugEnabled && (
-                  <span className="sensor-homy-pill" role="status">
-                    <span className="sensor-dot" aria-hidden="true" />
-                    <span>Flux Homy actif</span>
-                  </span>
-                )}
+                {Boolean(profile.remoteDebugEnabled) &&
+                  isValidRemoteDebugUrl(profile.remoteDebugUrl) && (
+                    <span className="sensor-homy-pill" role="status">
+                      <span className="sensor-dot" aria-hidden="true" />
+                      <span>Flux Homy actif</span>
+                    </span>
+                  )}
               </div>
               <div className="sensor-debug-actions">
                 <button

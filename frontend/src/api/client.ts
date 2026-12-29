@@ -427,7 +427,8 @@ export const velowayApi = {
 
 export function subscribeLiveEvents(
   handler: (event: LiveEvent) => void,
-  onUpdateProgress?: (progress: UpdateProgress) => void
+  onUpdateProgress?: (progress: UpdateProgress) => void,
+  onReconnect?: () => void
 ): () => void {
   if (isTauriRuntime()) {
     let active = true;
@@ -457,7 +458,13 @@ export function subscribeLiveEvents(
         );
       }
 
-      const fns = await Promise.all(registrations);
+      const results = await Promise.allSettled(registrations);
+      const fns: UnlistenFn[] = [];
+      for (const result of results) {
+        if (result.status === "fulfilled") {
+          fns.push(result.value);
+        }
+      }
 
       if (!active) {
         fns.forEach((fn) => fn());
@@ -478,6 +485,7 @@ export function subscribeLiveEvents(
   let socket: WebSocket | null = null;
   let retryTimer: number | null = null;
   let attempt = 0;
+  let hasConnectedOnce = false;
 
   const connect = () => {
     if (closed || typeof window === "undefined") {
@@ -495,7 +503,12 @@ export function subscribeLiveEvents(
     }
 
     socket.onopen = () => {
+      const isReconnect = hasConnectedOnce;
+      hasConnectedOnce = true;
       attempt = 0;
+      if (isReconnect) {
+        onReconnect?.();
+      }
     };
 
     socket.onmessage = (msg) => {

@@ -1,11 +1,13 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useModalDialog } from "../hooks/useModalDialog";
 import type {
   DownloadProgress,
   GhostConfig,
   RouteSummary,
+  SensorState,
   WorkoutPreset,
 } from "../types";
+import { extractErrorMessage } from "../utils/errors";
 import {
   formatDifficultyLabel,
   formatDistanceKm,
@@ -28,10 +30,13 @@ import {
 
 interface StartRideDialogProps {
   route: RouteSummary | null;
+  sensors: SensorState;
   defaultSlopeIntensityPct: number;
   workouts: WorkoutPreset[];
   ftpWatts: number;
   starting: boolean;
+  startError: string | null;
+  installingUpdate?: boolean;
   ffmpegAvailable: boolean;
   cachingProgress: DownloadProgress | null;
   onClose: () => void;
@@ -83,11 +88,13 @@ function getWorkoutWattRangeLabel(
 
 export function StartRideDialog({
   route,
+  sensors,
   defaultSlopeIntensityPct,
   workouts,
   ftpWatts,
   starting,
-  ffmpegAvailable,
+  startError,
+  installingUpdate = false,
   cachingProgress,
   onClose,
   onStart,
@@ -95,7 +102,11 @@ export function StartRideDialog({
   onDeleteRoute,
 }: StartRideDialogProps) {
   const open = route !== null;
-  const { dialogRef, dialogProps } = useModalDialog({ open, onClose });
+  const { dialogRef, dialogProps } = useModalDialog({
+    open,
+    onClose,
+    preventClose: starting,
+  });
   const titleId = useId();
   const wattsId = useId();
   const startKmId = useId();
@@ -116,21 +127,43 @@ export function StartRideDialog({
   const [cachingLocal, setCachingLocal] = useState(false);
   const [cacheError, setCacheError] = useState<string | null>(null);
 
+  const routeId = route?.id ?? null;
+  const initInputsRef = useRef({ route, defaultSlopeIntensityPct, workouts });
+  initInputsRef.current = { route, defaultSlopeIntensityPct, workouts };
+
   useEffect(() => {
-    if (!route) {
+    const {
+      route: currentRoute,
+      defaultSlopeIntensityPct: initialSlopePct,
+      workouts: currentWorkouts,
+    } = initInputsRef.current;
+    if (!routeId || !currentRoute) {
       return;
     }
-    setGhostMode(route.bestTimeSec !== null ? "personalBest" : "none");
-    setSlopeIntensityPct(defaultSlopeIntensityPct);
-    setStartDistanceM(0);
+    const routeMaxStartM = Math.max(
+      0,
+      Math.floor((currentRoute.distanceM - 500) / 100) * 100
+    );
+    const initialResumeM =
+      currentRoute.resumeDistanceM !== null &&
+      currentRoute.resumeDistanceM >= 300 &&
+      routeMaxStartM > 0
+        ? Math.min(
+            routeMaxStartM,
+            Math.round(currentRoute.resumeDistanceM / 100) * 100
+          )
+        : 0;
+    setGhostMode(currentRoute.bestTimeSec !== null ? "personalBest" : "none");
+    setSlopeIntensityPct(initialSlopePct);
+    setStartDistanceM(initialResumeM);
     setRideMode("free");
-    setSelectedWorkoutId(workouts[0]?.id ?? null);
+    setSelectedWorkoutId(currentWorkouts[0]?.id ?? null);
     setConfirmDelete(false);
     setDeleting(false);
     setDeleteError(null);
     setCachingLocal(false);
     setCacheError(null);
-  }, [route?.id, defaultSlopeIntensityPct, workouts]);
+  }, [routeId]);
 
   const safeFtp = ftpWatts > 0 ? ftpWatts : 200;
   const maxStartM = route
@@ -163,9 +196,7 @@ export function StartRideDialog({
     });
   };
 
-  const isCacheableVideoRoute = Boolean(
-    route && route.visualMode === "video" && !route.id.startsWith("yt-")
-  );
+  const isCacheableVideoRoute = Boolean(route && route.visualMode === "video");
   const isCachingBusy =
     cachingLocal ||
     cachingProgress?.status === "downloading" ||
@@ -181,9 +212,7 @@ export function StartRideDialog({
       await onCacheRouteVideo(route);
     } catch (err: unknown) {
       setCacheError(
-        err instanceof Error
-          ? err.message
-          : "Impossible d'enregistrer la vidéo en local."
+        extractErrorMessage(err, "Impossible d'enregistrer la vidéo en local.")
       );
     } finally {
       setCachingLocal(false);
@@ -191,7 +220,7 @@ export function StartRideDialog({
   };
 
   const handleConfirmDelete = async () => {
-    if (!route || !onDeleteRoute || deleting) {
+    if (!route || !onDeleteRoute || deleting || isCachingBusy) {
       return;
     }
     setDeleting(true);
@@ -202,9 +231,7 @@ export function StartRideDialog({
       onClose();
     } catch (err: unknown) {
       setDeleteError(
-        err instanceof Error
-          ? err.message
-          : "Impossible de retirer ce parcours."
+        extractErrorMessage(err, "Impossible de retirer ce parcours.")
       );
     } finally {
       setDeleting(false);
@@ -233,6 +260,7 @@ export function StartRideDialog({
               type="button"
               className="icon-btn"
               onClick={onClose}
+              disabled={starting || deleting}
               aria-label="Fermer la fenêtre"
             >
               <CloseIcon size={20} />
@@ -355,7 +383,7 @@ export function StartRideDialog({
                         <CheckIcon size={14} />
                         <span>Vidéo en local ✓</span>
                       </span>
-                      {ffmpegAvailable && onCacheRouteVideo && (
+                      {onCacheRouteVideo && (
                         <button
                           type="button"
                           className="btn btn--secondary btn--compact"
@@ -365,7 +393,7 @@ export function StartRideDialog({
                           <DownloadIcon size={14} />
                           <span>
                             {isCachingBusy
-                              ? "Optimisation en cours…"
+                              ? "Téléchargement / optimisation…"
                               : "Optimiser en 1080p · 60 fps"}
                           </span>
                         </button>
@@ -375,9 +403,8 @@ export function StartRideDialog({
                     onCacheRouteVideo && (
                       <>
                         <span className="start-video-cache-hint">
-                          {ffmpegAvailable
-                            ? "Téléchargement local avec upscale 1080p & 60 fps auto"
-                            : "Lecture hors-ligne locale (installez ffmpeg pour le 1080p 60 fps auto)"}
+                          Téléchargez en local (1080p · 60 fps) pour une vitesse
+                          continue fluide et hors-ligne
                         </span>
                         <button
                           type="button"
@@ -388,7 +415,7 @@ export function StartRideDialog({
                           <DownloadIcon size={14} />
                           <span>
                             {isCachingBusy
-                              ? "Optimisation en cours…"
+                              ? "Téléchargement / optimisation…"
                               : "Télécharger en local"}
                           </span>
                         </button>
@@ -630,6 +657,18 @@ export function StartRideDialog({
                 </div>
               </fieldset>
             )}
+            {!sensors.trainerConnected && !sensors.simulatorActive && (
+              <div role="status" className="inline-warning">
+                Home-trainer non connecté — vérifiez Capteurs Bluetooth
+              </div>
+            )}
+
+            {startError && (
+              <div role="alert" className="inline-alert">
+                {startError}
+              </div>
+            )}
+
             {deleteError && (
               <div role="alert" className="inline-alert">
                 {deleteError}
@@ -649,7 +688,7 @@ export function StartRideDialog({
                     <button
                       type="button"
                       className="btn btn--danger btn--compact"
-                      disabled={deleting}
+                      disabled={deleting || isCachingBusy}
                       onClick={() => void handleConfirmDelete()}
                     >
                       {deleting ? "Suppression…" : "Confirmer la suppression"}
@@ -670,7 +709,7 @@ export function StartRideDialog({
                   <button
                     type="button"
                     className="btn-text-danger"
-                    disabled={starting}
+                    disabled={starting || isCachingBusy}
                     onClick={() => {
                       setDeleteError(null);
                       setConfirmDelete(true);
@@ -686,7 +725,7 @@ export function StartRideDialog({
                 type="button"
                 className="btn btn--secondary"
                 onClick={onClose}
-                disabled={deleting}
+                disabled={deleting || starting}
               >
                 Annuler
               </button>
@@ -694,11 +733,18 @@ export function StartRideDialog({
                 type="button"
                 className="btn btn--primary btn--large"
                 onClick={handleConfirm}
-                disabled={starting || deleting}
+                disabled={starting || deleting || isCachingBusy || installingUpdate}
+                data-autofocus="true"
                 autoFocus
               >
                 <PlayIcon size={18} />
-                <span>{starting ? "Préparation…" : "Démarrer la sortie"}</span>
+                <span>
+                  {starting
+                    ? "Préparation…"
+                    : hasResume && startDistanceM === resumeTargetM
+                      ? "Reprendre la sortie"
+                      : "Démarrer la sortie"}
+                </span>
               </button>
             </div>
           </div>

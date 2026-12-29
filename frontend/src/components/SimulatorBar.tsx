@@ -3,6 +3,9 @@ import type { SimulatorInput } from "../types";
 import { SlidersIcon } from "./Icons";
 
 interface SimulatorBarProps {
+  livePowerW?: number;
+  liveCadenceRpm?: number;
+  liveHrBpm?: number | null;
   onChangeInput: (input: SimulatorInput) => void;
 }
 
@@ -13,11 +16,28 @@ const PRESETS: { label: string; powerW: number; cadenceRpm: number; heartRateBpm
   { label: "Sprint 360 W", powerW: 360, cadenceRpm: 98, heartRateBpm: 178 },
 ];
 
-export function SimulatorBar({ onChangeInput }: SimulatorBarProps) {
+export function SimulatorBar({
+  livePowerW,
+  liveCadenceRpm,
+  liveHrBpm,
+  onChangeInput,
+}: SimulatorBarProps) {
   const [expanded, setExpanded] = useState(false);
-  const [powerW, setPowerW] = useState(180);
-  const [cadenceRpm, setCadenceRpm] = useState(85);
-  const [heartRateBpm, setHeartRateBpm] = useState(138);
+  const [powerW, setPowerW] = useState(() =>
+    typeof livePowerW === "number" && Number.isFinite(livePowerW)
+      ? Math.max(0, Math.min(500, Math.round(livePowerW)))
+      : 0
+  );
+  const [cadenceRpm, setCadenceRpm] = useState(() =>
+    typeof liveCadenceRpm === "number" && Number.isFinite(liveCadenceRpm)
+      ? Math.max(0, Math.min(120, Math.round(liveCadenceRpm)))
+      : 0
+  );
+  const [heartRateBpm, setHeartRateBpm] = useState(() =>
+    typeof liveHrBpm === "number" && Number.isFinite(liveHrBpm)
+      ? Math.max(55, Math.min(190, Math.round(liveHrBpm)))
+      : 120
+  );
 
   const powerId = useId();
   const cadenceId = useId();
@@ -44,7 +64,12 @@ export function SimulatorBar({ onChangeInput }: SimulatorBarProps) {
         <button
           type="button"
           className="btn btn--ghost btn--compact"
-          onClick={() => setExpanded((prev) => !prev)}
+          onClick={(e) => {
+            if (expanded && e.detail > 0) {
+              e.currentTarget.blur();
+            }
+            setExpanded((prev) => !prev);
+          }}
           aria-expanded={expanded}
         >
           {expanded ? "Réduire" : "Ouvrir"}

@@ -527,7 +527,7 @@ try {
         .click();
       await page.waitForSelector("dialog[open]");
       const pbBtn = page.locator("dialog[open]").getByRole("button", { name: /Mon record/i });
-      assert(!(await pbBtn.isDisabled()), "Mon record ghost should be unlocked");
+      assert(await pbBtn.isDisabled(), "Mon record ghost should remain locked after partial ride");
       await page.keyboard.press("Escape");
       await page.waitForTimeout(200);
     } else {

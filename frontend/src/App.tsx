@@ -24,6 +24,7 @@ import type {
   WorkoutPreset,
 } from "./types";
 import { playFinishChime } from "./utils/audio";
+import { extractErrorMessage } from "./utils/errors";
 
 type Screen = "home" | "ride" | "summary";
 
@@ -138,6 +139,7 @@ export function App() {
   const [sensorDialogOpen, setSensorDialogOpen] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
   const [startingRide, setStartingRide] = useState(false);
+  const [startRideError, setStartRideError] = useState<string | null>(null);
   const [finishingRide, setFinishingRide] = useState(false);
 
   const [activeRoute, setActiveRoute] = useState<RouteDetail | null>(null);
@@ -162,7 +164,10 @@ export function App() {
 
   const screenRef = useRef<Screen>(screen);
   screenRef.current = screen;
+  const selectedRouteRef = useRef<RouteSummary | null>(selectedRoute);
+  selectedRouteRef.current = selectedRoute;
   const autoFinishTriggeredRef = useRef<boolean>(false);
+  const finishingRideRef = useRef<boolean>(false);
 
   const refreshRoutesAndHistory = useCallback(async () => {
     const [nextRoutes, nextHistory] = await Promise.all([
@@ -242,9 +247,7 @@ export function App() {
       } catch (err: unknown) {
         if (!cancelled) {
           setErrorBanner(
-            err instanceof Error
-              ? err.message
-              : "Impossible de joindre le moteur Veloway."
+            extractErrorMessage(err, "Impossible de joindre le moteur Veloway.")
           );
         }
       } finally {
@@ -262,10 +265,11 @@ export function App() {
   }, []);
 
   const handleFinishRide = useCallback(async () => {
-    if (finishingRide || autoFinishTriggeredRef.current) {
+    if (finishingRideRef.current || autoFinishTriggeredRef.current) {
       return;
     }
     autoFinishTriggeredRef.current = true;
+    finishingRideRef.current = true;
     setFinishingRide(true);
     try {
       const record = await velowayApi.finishRide();
@@ -276,14 +280,16 @@ export function App() {
     } catch (err: unknown) {
       autoFinishTriggeredRef.current = false;
       setErrorBanner(
-        err instanceof Error
-          ? err.message
-          : "Impossible d'enregistrer la fin de la sortie."
+        extractErrorMessage(
+          err,
+          "Impossible d'enregistrer la fin de la sortie."
+        )
       );
     } finally {
+      finishingRideRef.current = false;
       setFinishingRide(false);
     }
-  }, [finishingRide, refreshRoutesAndHistory]);
+  }, [refreshRoutesAndHistory]);
 
   useEffect(() => {
     const unsubscribe = subscribeLiveEvents(
@@ -343,6 +349,10 @@ export function App() {
       },
       (progress) => {
         setUpdateProgress(progress);
+      },
+      () => {
+        void velowayApi.getSensorState().then(setSensors).catch(() => undefined);
+        void velowayApi.getTelemetry().then(setTelemetry).catch(() => undefined);
       }
     );
 
@@ -365,9 +375,10 @@ export function App() {
       setSensors(next);
     } catch (err: unknown) {
       setErrorBanner(
-        err instanceof Error
-          ? err.message
-          : "Impossible de lancer la recherche Bluetooth."
+        extractErrorMessage(
+          err,
+          "Impossible de lancer la recherche Bluetooth."
+        )
       );
       throw err;
     }
@@ -393,9 +404,7 @@ export function App() {
       await velowayApi.listRoutes().then(setRoutes).catch(() => undefined);
     } catch (err: unknown) {
       setErrorBanner(
-        err instanceof Error
-          ? err.message
-          : "Impossible de supprimer cette sortie."
+        extractErrorMessage(err, "Impossible de supprimer cette sortie.")
       );
     }
   };
@@ -423,9 +432,7 @@ export function App() {
       );
     } catch (err: unknown) {
       setErrorBanner(
-        err instanceof Error
-          ? err.message
-          : "Impossible de modifier les favoris."
+        extractErrorMessage(err, "Impossible de modifier les favoris.")
       );
     }
   };
@@ -436,7 +443,14 @@ export function App() {
     slopeIntensityPct: number,
     options: { startDistanceM: number; workoutId: string | null }
   ) => {
+    if (installingUpdate) {
+      setStartRideError(
+        "Une mise à jour est en cours d'installation. Patientez jusqu'au redémarrage."
+      );
+      return;
+    }
     setStartingRide(true);
+    setStartRideError(null);
     setErrorBanner(null);
     autoFinishTriggeredRef.current = false;
     try {
@@ -449,17 +463,24 @@ export function App() {
         ghost,
         options
       );
+      if (!options.workoutId) {
+        setProfile((prev) => ({ ...prev, slopeIntensityPct }));
+      }
       setActiveRoute(detail);
       setRideSlopeIntensity(slopeIntensityPct);
       setTelemetry(initialTelemetry);
       setSelectedRoute(null);
+      setStartRideError(null);
       setScreen("ride");
     } catch (err: unknown) {
-      setErrorBanner(
-        err instanceof Error
-          ? err.message
-          : "Impossible de démarrer la sortie."
+      const message = extractErrorMessage(
+        err,
+        "Impossible de démarrer la sortie."
       );
+      setStartRideError(message);
+      if (selectedRouteRef.current?.id !== route.id) {
+        setErrorBanner(message);
+      }
     } finally {
       setStartingRide(false);
     }
@@ -471,9 +492,7 @@ export function App() {
       setTelemetry(next);
     } catch (err: unknown) {
       setErrorBanner(
-        err instanceof Error
-          ? err.message
-          : "Impossible de mettre la sortie en pause."
+        extractErrorMessage(err, "Impossible de mettre la sortie en pause.")
       );
     }
   };
@@ -484,9 +503,7 @@ export function App() {
       setTelemetry(next);
     } catch (err: unknown) {
       setErrorBanner(
-        err instanceof Error
-          ? err.message
-          : "Impossible de reprendre la sortie."
+        extractErrorMessage(err, "Impossible de reprendre la sortie.")
       );
     }
   };
@@ -495,11 +512,13 @@ export function App() {
     setRideSlopeIntensity(pct);
     try {
       await velowayApi.setSlopeIntensity(pct);
+      setProfile((prev) => ({ ...prev, slopeIntensityPct: pct }));
     } catch (err: unknown) {
       setErrorBanner(
-        err instanceof Error
-          ? err.message
-          : "Impossible de régler l'intensité des côtes."
+        extractErrorMessage(
+          err,
+          "Impossible de régler l'intensité des côtes."
+        )
       );
     }
   };
@@ -510,9 +529,10 @@ export function App() {
       setTelemetry(next);
     } catch (err: unknown) {
       setErrorBanner(
-        err instanceof Error
-          ? err.message
-          : "Impossible d'ajuster la puissance cible ERG."
+        extractErrorMessage(
+          err,
+          "Impossible d'ajuster la puissance cible ERG."
+        )
       );
     }
   };
@@ -523,9 +543,7 @@ export function App() {
       setTelemetry(next);
     } catch (err: unknown) {
       setErrorBanner(
-        err instanceof Error
-          ? err.message
-          : "Impossible de passer au bloc suivant."
+        extractErrorMessage(err, "Impossible de passer au bloc suivant.")
       );
     }
   };
@@ -557,17 +575,68 @@ export function App() {
   };
 
   const handleCacheRouteVideo = async (route: RouteSummary) => {
-    const updated = await velowayApi.cacheRouteVideo(route.id);
-    setRoutes((prev) =>
-      prev.map((item) => (item.id === updated.id ? updated : item))
-    );
-    setSelectedRoute((prev) =>
-      prev && prev.id === updated.id ? updated : prev
-    );
+    setDownloads((prev) => ({
+      ...prev,
+      [route.id]: {
+        catalogId: route.id,
+        status: "downloading",
+        progressPct: 0,
+        message: "Préparation du téléchargement…",
+      },
+    }));
+    try {
+      const updated = await velowayApi.cacheRouteVideo(route.id);
+      setRoutes((prev) =>
+        prev.map((item) => (item.id === updated.id ? updated : item))
+      );
+      setSelectedRoute((prev) =>
+        prev && prev.id === updated.id ? updated : prev
+      );
+      setDownloads((prev) => {
+        const next = { ...prev };
+        delete next[route.id];
+        return next;
+      });
+    } catch (err: unknown) {
+      const message = extractErrorMessage(
+        err,
+        "Impossible d'enregistrer la vidéo en local."
+      );
+      setDownloads((prev) => ({
+        ...prev,
+        [route.id]: {
+          catalogId: route.id,
+          status: "error",
+          progressPct: 0,
+          message,
+        },
+      }));
+      throw err;
+    }
+  };
+
+  const handleCatalogDownloadError = (catalogId: string, message: string) => {
+    setDownloads((prev) => ({
+      ...prev,
+      [catalogId]: {
+        catalogId,
+        status: "error",
+        progressPct: 0,
+        message,
+      },
+    }));
   };
 
   const handleDeleteRoute = async (route: RouteSummary) => {
     await velowayApi.deleteRoute(route.id);
+    setDownloads((prev) => {
+      if (!(route.id in prev)) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[route.id];
+      return next;
+    });
     setRoutes((prev) => prev.filter((item) => item.id !== route.id));
     await velowayApi.listRoutes().then(setRoutes).catch(() => undefined);
   };
@@ -610,9 +679,10 @@ export function App() {
       }
     } catch (err: unknown) {
       setUpdateStatusMsg(
-        err instanceof Error
-          ? err.message
-          : "Impossible de vérifier les mises à jour pour le moment."
+        extractErrorMessage(
+          err,
+          "Impossible de vérifier les mises à jour pour le moment."
+        )
       );
     } finally {
       setCheckingUpdate(false);
@@ -620,16 +690,20 @@ export function App() {
   };
 
   const handleInstallUpdate = async () => {
+    if (installingUpdate) {
+      return;
+    }
+    setUpdateDismissed(false);
     setInstallingUpdate(true);
     setUpdateProgress(null);
     setUpdateStatusMsg(null);
     try {
       await velowayApi.installUpdate();
     } catch (err: unknown) {
-      const message =
-        err instanceof Error
-          ? err.message
-          : "Impossible d'installer la mise à jour.";
+      const message = extractErrorMessage(
+        err,
+        "Impossible d'installer la mise à jour."
+      );
       setUpdateStatusMsg(message);
       setErrorBanner(message);
       setInstallingUpdate(false);
@@ -673,7 +747,10 @@ export function App() {
           onOpenSensors={() => setSensorDialogOpen(true)}
           onOpenCatalog={() => setCatalogOpen(true)}
           onOpenSettings={() => setSettingsOpen(true)}
-          onSelectRoute={(route) => setSelectedRoute(route)}
+          onSelectRoute={(route) => {
+            setStartRideError(null);
+            setSelectedRoute(route);
+          }}
           onToggleFavorite={(route) => void handleToggleFavorite(route)}
           onSelectHistory={handleSelectHistory}
           onDeleteHistory={handleDeleteHistory}
@@ -712,15 +789,24 @@ export function App() {
 
       <StartRideDialog
         route={selectedRoute}
+        sensors={sensors}
         defaultSlopeIntensityPct={profile.slopeIntensityPct}
         workouts={workouts}
         ftpWatts={profile.ftpWatts}
         starting={startingRide}
+        startError={startRideError}
+        installingUpdate={installingUpdate}
         ffmpegAvailable={ffmpegAvailable}
         cachingProgress={
           selectedRoute ? (downloads[selectedRoute.id] ?? null) : null
         }
-        onClose={() => setSelectedRoute(null)}
+        onClose={() => {
+          if (startingRide) {
+            return;
+          }
+          setStartRideError(null);
+          setSelectedRoute(null);
+        }}
         onStart={(route, ghost, pct, options) =>
           void handleStartRide(route, ghost, pct, options)
         }
@@ -734,6 +820,7 @@ export function App() {
         onClose={() => setCatalogOpen(false)}
         onRouteAdded={handleRouteAdded}
         onWorkoutImported={handleWorkoutImported}
+        onDownloadError={handleCatalogDownloadError}
       />
 
       <SettingsDialog
@@ -749,7 +836,11 @@ export function App() {
         updateProgress={updateProgress}
         onCheckForUpdate={() => void handleCheckForUpdate()}
         onInstallUpdate={() => void handleInstallUpdate()}
-        onClose={() => setSettingsOpen(false)}
+        onClose={() => {
+          if (!installingUpdate) {
+            setSettingsOpen(false);
+          }
+        }}
         onSave={handleSaveProfile}
       />
 
