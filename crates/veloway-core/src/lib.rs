@@ -88,11 +88,12 @@ pub use video_cache::{
     begin_route_operation, cache_and_optimize_route_video,
     cache_and_optimize_route_video_with_cancel, cancel_route_video_download,
     cancel_route_video_download_with_token, cleanup_stale_temp_files, is_ffmpeg_available,
-    is_ffmpeg_available_in, needs_video_transcode, optimize_local_video_file, parse_ffprobe_output,
-    parse_youtube_video_id, probe_video_duration_secs, resolve_ffprobe_bin_for_routes,
-    route_cancel_error, route_needs_local_preparation, sort_pending_preload_routes,
-    terminate_active_video_processes, tools_dir_for_routes, ForegroundPreloadGuard,
-    RouteCancelGuard, RouteCancelToken, VideoPreloader, VideoStreamProbe,
+    is_ffmpeg_available_in, is_relevant_route_watch_event, is_storage_full_error,
+    needs_video_transcode, optimize_local_video_file, parse_ffprobe_output, parse_youtube_video_id,
+    probe_video_duration_secs, resolve_ffprobe_bin_for_routes, route_cancel_error,
+    route_needs_local_preparation, sort_pending_preload_routes, terminate_active_video_processes,
+    tools_dir_for_routes, ForegroundPreloadGuard, RouteCancelGuard, RouteCancelToken,
+    VideoPreloader, VideoStreamProbe,
 };
 pub use workout::{
     all_workouts, builtin_workouts, find_workout, find_workout_with_storage, parse_zwo_workout,

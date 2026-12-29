@@ -433,6 +433,7 @@ fn spawn_engine_loop(state: SharedState) -> JoinHandle<()> {
             }
 
             if matches!(telemetry.state, RideState::Running | RideState::Paused) {
+                state.preloader.mark_ride_active_sync();
                 if last_debug_log_at
                     .is_none_or(|ts| now.saturating_duration_since(ts) >= Duration::from_secs(1))
                 {
@@ -512,6 +513,14 @@ fn spawn_panoramax_lookahead(state: SharedState) -> JoinHandle<()> {
     })
 }
 
+fn is_relevant_route_watch_event(event: &notify::Event) -> bool {
+    let is_mutation = matches!(
+        event.kind,
+        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+    );
+    veloway_core::is_relevant_route_watch_event(is_mutation, &event.paths)
+}
+
 fn spawn_routes_watcher(
     state: SharedState,
 ) -> (Option<RecommendedWatcher>, Option<JoinHandle<()>>) {
@@ -520,11 +529,7 @@ fn spawn_routes_watcher(
 
     let watcher_result = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         if let Ok(event) = res {
-            let relevant = matches!(
-                event.kind,
-                EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
-            );
-            if relevant {
+            if is_relevant_route_watch_event(&event) {
                 let _ = tx.send(());
             }
         }
@@ -663,8 +668,20 @@ async fn cache_route_video(
     State(state): State<SharedState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<RouteSummary>, ApiError> {
-    let _preload_guard = state.preloader.begin_foreground(&id).await;
     let cancel_guard = begin_route_operation(&id);
+    let _preload_guard = state.preloader.begin_foreground(&id).await;
+    if cancel_guard.is_cancelled() {
+        let err = route_cancel_error();
+        let _ = state.event_tx.send(ServerEvent::DownloadProgress {
+            data: DownloadProgress {
+                catalog_id: id.clone(),
+                status: DownloadStatus::Error,
+                progress_pct: 0.0,
+                message: err.to_string(),
+            },
+        });
+        return Err(ApiError(err));
+    }
     let cancel_token = cancel_guard.token();
     let event_tx = state.event_tx.clone();
     let error_emitted = Arc::new(AtomicBool::new(false));
@@ -838,7 +855,7 @@ async fn delete_route(
     State(state): State<SharedState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    state.preloader.notify_route_deleted(&id).await;
+    state.preloader.notify_route_deleted(&id).await?;
     state.library.delete_route(&id)?;
     let _ = state.event_tx.send(ServerEvent::RoutesChanged);
     Ok(StatusCode::NO_CONTENT)
@@ -1051,8 +1068,20 @@ async fn install_catalog(
     State(state): State<SharedState>,
     Json(req): Json<InstallCatalogRequest>,
 ) -> Result<Json<RouteSummary>, ApiError> {
-    let _preload_guard = state.preloader.begin_foreground(&req.catalog_id).await;
     let cancel_guard = begin_route_operation(&req.catalog_id);
+    let _preload_guard = state.preloader.begin_foreground(&req.catalog_id).await;
+    if cancel_guard.is_cancelled() {
+        let err = route_cancel_error();
+        let _ = state.event_tx.send(ServerEvent::DownloadProgress {
+            data: DownloadProgress {
+                catalog_id: req.catalog_id.clone(),
+                status: DownloadStatus::Error,
+                progress_pct: 0.0,
+                message: err.to_string(),
+            },
+        });
+        return Err(ApiError(err));
+    }
     let cancel_token = cancel_guard.token();
     let entry = if let Some(preset) = curated_catalog_entries()
         .into_iter()

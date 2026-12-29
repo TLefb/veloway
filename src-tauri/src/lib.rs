@@ -188,8 +188,21 @@ async fn cache_route_video(
     state: State<'_, AppState>,
     route_id: String,
 ) -> Result<RouteSummary, String> {
-    let _preload_guard = state.preloader.begin_foreground(&route_id).await;
     let cancel_guard = begin_route_operation(&route_id);
+    let _preload_guard = state.preloader.begin_foreground(&route_id).await;
+    if cancel_guard.is_cancelled() {
+        let msg = route_cancel_error().to_string();
+        let _ = app.emit(
+            EVENT_DOWNLOAD_PROGRESS,
+            DownloadProgress {
+                catalog_id: route_id.clone(),
+                status: DownloadStatus::Error,
+                progress_pct: 0.0,
+                message: msg.clone(),
+            },
+        );
+        return Err(msg);
+    }
     let cancel_token = cancel_guard.token();
     let library = state.current_library();
     let progress_app = app.clone();
@@ -238,8 +251,9 @@ async fn cache_route_video(
 }
 
 #[tauri::command]
-async fn cancel_route_video(state: State<'_, AppState>, route_id: String) {
+async fn cancel_route_video(state: State<'_, AppState>, route_id: String) -> Result<(), String> {
     state.preloader.cancel_route(&route_id).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -437,7 +451,11 @@ async fn delete_route(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), String> {
-    state.preloader.notify_route_deleted(&id).await;
+    state
+        .preloader
+        .notify_route_deleted(&id)
+        .await
+        .map_err(|e| e.to_string())?;
     let library = state.current_library();
     library.delete_route(&id).map_err(|e| e.to_string())?;
     let _ = app.emit(EVENT_ROUTES_CHANGED, ());
@@ -710,8 +728,21 @@ async fn install_catalog_route(
     state: State<'_, AppState>,
     catalog_id: String,
 ) -> Result<RouteSummary, String> {
-    let _preload_guard = state.preloader.begin_foreground(&catalog_id).await;
     let cancel_guard = begin_route_operation(&catalog_id);
+    let _preload_guard = state.preloader.begin_foreground(&catalog_id).await;
+    if cancel_guard.is_cancelled() {
+        let msg = route_cancel_error().to_string();
+        let _ = app.emit(
+            EVENT_DOWNLOAD_PROGRESS,
+            DownloadProgress {
+                catalog_id: catalog_id.clone(),
+                status: DownloadStatus::Error,
+                progress_pct: 0.0,
+                message: msg.clone(),
+            },
+        );
+        return Err(msg);
+    }
     let cancel_token = cancel_guard.token();
     let library = state.current_library();
     let cached_entry = {
@@ -875,13 +906,23 @@ async fn import_gpx_streetview(
     Ok(summary)
 }
 
+fn is_relevant_route_watch_event(event: &Event) -> bool {
+    let is_mutation = matches!(
+        event.kind,
+        notify::EventKind::Create(_) | notify::EventKind::Modify(_) | notify::EventKind::Remove(_)
+    );
+    veloway_core::is_relevant_route_watch_event(is_mutation, &event.paths)
+}
+
 fn create_routes_watcher(
     routes_dir: &Path,
     notify_signal: Arc<Notify>,
 ) -> Option<RecommendedWatcher> {
     let mut watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
-        if matches!(result, Ok(event) if !event.kind.is_access()) {
-            notify_signal.notify_one();
+        if let Ok(event) = result {
+            if is_relevant_route_watch_event(&event) {
+                notify_signal.notify_one();
+            }
         }
     })
     .ok()?;
@@ -1039,7 +1080,9 @@ pub fn run() {
                             sensors_for_tick.set_ride_active(
                                 telemetry.state == RideState::Running && !telemetry.auto_paused,
                             );
-                            if !matches!(telemetry.state, RideState::Running | RideState::Paused) {
+                            if matches!(telemetry.state, RideState::Running | RideState::Paused) {
+                                preloader_for_tick.mark_ride_active_sync();
+                            } else {
                                 preloader_for_tick.set_ride_inactive();
                             }
                             if let Some(cmd) = trainer_cmd {
@@ -1077,10 +1120,18 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 loop {
                     routes_notify.notified().await;
+                    let max_deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
                     loop {
+                        let idle_deadline =
+                            tokio::time::Instant::now() + Duration::from_millis(400);
+                        let sleep_until = idle_deadline.min(max_deadline);
                         tokio::select! {
-                            _ = routes_notify.notified() => {}
-                            _ = tokio::time::sleep(Duration::from_millis(400)) => {
+                            _ = routes_notify.notified() => {
+                                if tokio::time::Instant::now() >= max_deadline {
+                                    break;
+                                }
+                            }
+                            _ = tokio::time::sleep_until(sleep_until) => {
                                 break;
                             }
                         }
@@ -1090,32 +1141,12 @@ pub fn run() {
                 }
             });
 
-            let preloader_for_loop = preloader.clone();
+            let routes_dir_for_seed = shared_routes_dir.clone();
             let routes_dir_for_preload = shared_routes_dir.clone();
             let storage_for_preload = storage.clone();
+            let app_for_seed = app.handle().clone();
             let app_for_preload_progress = app.handle().clone();
             let app_for_preload_ready = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                let _ = preloader_for_loop.spawn_loop(
-                    move || {
-                        let dir = routes_dir_for_preload
-                            .read()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone();
-                        RouteLibrary::new(dir)
-                    },
-                    move || storage_for_preload.load_favorites().unwrap_or_default(),
-                    move |progress| {
-                        let _ = app_for_preload_progress.emit(EVENT_DOWNLOAD_PROGRESS, progress);
-                    },
-                    move |_route_id| {
-                        let _ = app_for_preload_ready.emit(EVENT_ROUTES_CHANGED, ());
-                    },
-                );
-            });
-
-            let routes_dir_for_seed = shared_routes_dir.clone();
-            let app_for_seed = app.handle().clone();
             let preloader_for_seed = preloader.clone();
             tauri::async_runtime::spawn(async move {
                 let dir = routes_dir_for_seed
@@ -1143,6 +1174,22 @@ pub fn run() {
                         let _ = app_for_seed.emit(EVENT_ROUTES_CHANGED, ());
                     }
                 }
+                let _ = preloader_for_seed.spawn_loop(
+                    move || {
+                        let dir = routes_dir_for_preload
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        RouteLibrary::new(dir)
+                    },
+                    move || storage_for_preload.load_favorites().unwrap_or_default(),
+                    move |progress| {
+                        let _ = app_for_preload_progress.emit(EVENT_DOWNLOAD_PROGRESS, progress);
+                    },
+                    move |_route_id| {
+                        let _ = app_for_preload_ready.emit(EVENT_ROUTES_CHANGED, ());
+                    },
+                );
                 preloader_for_seed.trigger_scan();
             });
 
